@@ -150,6 +150,18 @@ pub struct IssuePatch {
     pub sort_order: std.FieldPatch<f64> = .Unchanged
 }
 
+/// A batch change to several issues in one transaction.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct IssueBatch {
+    pub issues: Vec<str>
+    pub changes: Option<IssuePatch> = .None
+    pub sort_orders: Vec<f64> = []
+    pub add_labels: Vec<str> = []
+    pub remove_labels: Vec<str> = []
+    pub delete: bool = false
+}
+
 /// Filters for listing issues. Unset filters match everything.
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields)

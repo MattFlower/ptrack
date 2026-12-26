@@ -27,7 +27,7 @@ priv struct SessionInfo { me: Option<str>, logins: bool }
 
 priv const COOKIE: str = "ptrack_session"
 
-priv const ROUTES: [(http.Method, str); 37] = [
+priv const ROUTES: [(http.Method, str); 38] = [
     (.Get, "/"),
     (.Get, "/app.css"),
     (.Get, "/app.js"),
@@ -65,6 +65,7 @@ priv const ROUTES: [(http.Method, str); 37] = [
     (.Get, "/images/{id}"),
     (.Post, "/graphql"),
     (.Delete, "/api/attachments/{id}"),
+    (.Post, "/api/issues/batch"),
 ]
 
 /// The most a request may carry, for the routes that take images. MCP sends them as base64.
@@ -299,6 +300,7 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
             http.Response.bytes(200, move image.data).with_content_type(kind)
         }
         36 => { remove_attachment(me, id_param(req, 0)?)?; done() }
+        37 => { batch_issues(me, body<IssueBatch>(req)?)?; done() }
         _ => fail not_found("There is nothing at this address."),
     }
 }

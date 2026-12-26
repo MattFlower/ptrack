@@ -625,3 +625,61 @@ test "images nobody uses are removed after a week" {
         assert read_image(used)?.mime == "image/png" && read_image(said)?.mime == "image/png"
     }
 }
+
+test "batch changes update, label and delete several issues atomically" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let _ = create_named(.User, "Grace", .None)?
+        let _ = create_named(.Project, "Launch", .None)?
+        let _ = create_issue("ada", NewIssue { title: "One", labels: ["Bug", "Feature"] })?
+        let _ = create_issue("ada", NewIssue { title: "Two", labels: ["Bug"] })?
+        let _ = create_issue("ada", NewIssue { title: "Three", labels: ["Chore"] })?
+        provide { Web([]) } {
+            let rev0 = revision()?
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1","pt-1","PT-2"],"changes":{"status":"done","priority":"high","assignee":"Grace","project":"Launch","estimate":5,"due_date":"2026-05-01"}}"#).status == 200
+            assert revision()? == rev0 + 1
+            for id in ["PT-1", "PT-2"] {
+                let d = get_issue(id)?
+                assert d.issue.status == "done" && d.issue.completed_at.is_some()
+                assert d.issue.priority == "high" && d.issue.assignee == .Some("Grace")
+                assert d.issue.project == .Some("Launch") && d.issue.estimate == .Some(5)
+                assert d.issue.due_date == .Some("2026-05-01")
+                assert d.activity.len() == 7
+            }
+            assert get_issue("PT-3")?.issue.status == "todo"
+
+            // Adding and removing labels keeps each issue's other labels and skips untouched issues.
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1","PT-2","PT-3"],"add_labels":["Bug"],"remove_labels":["Chore"]}"#).status == 200
+            assert get_issue("PT-1")?.issue.labels == ["Bug", "Feature"]
+            assert get_issue("PT-2")?.issue.labels == ["Bug"]
+            assert get_issue("PT-3")?.issue.labels == ["Bug"]
+            assert get_issue("PT-1")?.activity.len() == 7
+            assert get_issue("PT-2")?.activity.len() == 7
+            assert get_issue("PT-3")?.activity.len() == 2
+
+            // Per-issue sort_orders preserve dragged block order cleanly.
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-3","PT-1"],"changes":{"status":"todo"},"sort_orders":[1.25,1.75]}"#).status == 200
+            assert get_issue("PT-3")?.issue.sort_order == 1.25 && get_issue("PT-1")?.issue.sort_order == 1.75
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1","PT-2"],"sort_orders":[1.0]}"#).status == 422
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1"," PT-1 "],"sort_orders":[1.25,9.75]}"#).status == 422
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1"],"changes":{"sort_order":1.0},"sort_orders":[1.0]}"#).status == 422
+
+            // Any error rolls back the entire batch.
+            let rev1 = revision()?
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1","PT-99"],"changes":{"priority":"low"}}"#).status == 404
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1","PT-2"],"changes":{"parent":"PT-2"}}"#).status == 422
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":[],"changes":{"priority":"low"}}"#).status == 422
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1"],"delete":true,"changes":{"priority":"low"}}"#).status == 422
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1"],"changes":{"labels":[]},"add_labels":["Bug"]}"#).status == 422
+            assert revision()? == rev1
+            assert get_issue("PT-1")?.issue.priority == "high" && get_issue("PT-1")?.issue.parent is .None
+
+            // Batch delete removes all listed issues in one revision.
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1","PT-3"],"delete":true}"#).status == 200
+            assert revision()? == rev1 + 1
+            assert list_issues(IssueFilter {})?.len() == 1
+            assert list_issues(IssueFilter {})?[0].identifier == "PT-2"
+        }
+    }
+}
