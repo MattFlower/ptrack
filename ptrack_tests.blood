@@ -662,6 +662,7 @@ test "batch changes update, label and delete several issues atomically" {
             assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-3","PT-1"],"changes":{"status":"todo"},"sort_orders":[1.25,1.75]}"#).status == 200
             assert get_issue("PT-3")?.issue.sort_order == 1.25 && get_issue("PT-1")?.issue.sort_order == 1.75
             assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1","PT-2"],"sort_orders":[1.0]}"#).status == 422
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1"," PT-1 "],"sort_orders":[1.25,9.75]}"#).status == 422
             assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1"],"changes":{"sort_order":1.0},"sort_orders":[1.0]}"#).status == 422
 
             // Any error rolls back the entire batch.

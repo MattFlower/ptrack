@@ -577,7 +577,10 @@ function dropZone(el, status, list) {
       const payload = { changes }
       if (view.sort === 'manual') {
         const a = rest[at - 1], b = rest[at], n = ids.length
-        payload.sort_orders = ids.map((_, k) => a && b ? a.sort_order + (b.sort_order - a.sort_order) * (k + 1) / (n + 1) : a ? a.sort_order + k + 1 : b ? b.sort_order - (n - k) : k)
+        payload.sort_orders = ids.map((_, k) => {
+          if (a && b) { const t = (k + 1) / (n + 1); return a.sort_order * (1 - t) + b.sort_order * t }
+          return a ? a.sort_order + k + 1 : b ? b.sort_order - (n - k) : k
+        })
       }
       batch(ids, payload)
     }
@@ -627,9 +630,14 @@ function selectAll() {
   render()
 }
 function scrollCursor() { const el = document.querySelector('#issues .cursor'); if (el) el.scrollIntoView({ block: 'nearest' }) }
+function blurChk() {
+  const el = document.activeElement
+  if (el && el.dataset && el.dataset.chk && $('issues').contains(el)) el.blur()
+}
 function shiftMove(delta) {
   const list = shown()
   if (!list.length) return
+  blurChk()
   const at = list.findIndex((x) => x.identifier === cursor)
   if (at < 0) {
     const first = list[delta > 0 ? 0 : list.length - 1].identifier
@@ -783,12 +791,11 @@ function renderFilters() {
 // ---- Issue panel ----
 
 async function openIssue(id, push = true) {
-  try { detail = await api('GET', 'issues/' + id) } catch (e) { toast(e.message); return }
   if (selected.size) selected.clear()
   rangeBase = null
-  cursor = detail.issue.identifier
-  anchor = cursor
-  if (push && location.pathname !== '/issue/' + cursor) history.pushState(null, '', '/issue/' + cursor)
+  try { detail = await api('GET', 'issues/' + id) } catch (e) { toast(e.message); return }
+  if (!selected.size) { cursor = detail.issue.identifier; anchor = cursor }
+  if (push && location.pathname !== '/issue/' + detail.issue.identifier) history.pushState(null, '', '/issue/' + detail.issue.identifier)
   render(); $('panel').scrollTop = 0
 }
 function closeIssue(push = true) {
@@ -1098,7 +1105,11 @@ function openCtx(e, clicked) {
     },
     free: (name) => getList().some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : {
       text: 'Create “' + name + '”',
-      run: async () => { if (await act(() => api('POST', path, { name }))) await apply(getTargets(), { [key]: name }) },
+      run: async () => {
+        const picked = getTargets()
+        if (!picked.length) return
+        if (await act(() => api('POST', path, { name }))) await apply(picked, { [key]: name })
+      },
     },
   })
 
@@ -1225,19 +1236,23 @@ function openCtx(e, clicked) {
       if (!o) return
       if (!spec.keepOpen) { closeCtx(); o.run(); return }
       subQueue = subQueue.then(async () => {
-        if (!subEl || !subEl.isConnected) return
         await o.run()
         if (o.clearInput) input.value = ''
-        if (subEl && subEl.isConnected) { drawSub(); input.focus({ preventScroll: true }) }
+        if (subEl && subEl.isConnected) { drawSub(true); input.focus({ preventScroll: true }) }
       })
     }
 
-    function drawSub() {
+    function drawSub(keepHighlight = false) {
+      const prevText = keepHighlight && filtered[subAt] ? filtered[subAt].text : null
       const raw = spec.options()
       const words = input.value.toLowerCase().split(/\s+/).filter(Boolean)
       filtered = raw.filter((o) => words.every((w) => o.text.toLowerCase().includes(w))).slice(0, 60)
       const extra = spec.free && input.value.trim() && spec.free(input.value.trim())
       if (extra) filtered = [...filtered, extra]
+      if (prevText !== null) {
+        const same = filtered.findIndex((o) => o.text === prevText)
+        if (same >= 0) subAt = same
+      }
       subAt = Math.min(subAt, Math.max(0, filtered.length - 1))
       listBox.replaceChildren(...(filtered.length ? filtered.map((o, n) =>
         h('button.ctx-opt' + (n === subAt ? '.at' : ''), {
@@ -1248,7 +1263,7 @@ function openCtx(e, clicked) {
       ) : [h('div.ctx-opt.faint', null, 'Nothing matches')]))
       if (listBox.children[subAt]) listBox.children[subAt].scrollIntoView({ block: 'nearest' })
     }
-    redrawSub = drawSub
+    redrawSub = () => drawSub(true)
 
     input.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -1303,7 +1318,11 @@ function openCtx(e, clicked) {
 
   const inside = (ev) => ev.target instanceof Node && (menuEl.contains(ev.target) || (subEl && subEl.contains(ev.target)))
   const onDown = (ev) => { if (!inside(ev)) closeCtx() }
-  const onScroll = (ev) => { if (!inside(ev)) closeCtx() }
+  const onScroll = (ev) => {
+    if (subEl && ev.target instanceof Node && subEl.contains(ev.target)) return
+    if (ev.target === menuEl) { closeSub(); return }
+    closeCtx()
+  }
   const onFocus = (ev) => { if (!inside(ev)) closeCtx() }
   const onResize = () => closeCtx()
   const onKey = (ev) => {
@@ -1561,6 +1580,7 @@ addEventListener('keydown', (e) => {
   const list = shown(), at = list.findIndex((i) => i.identifier === cursor), t = targets()
   const move = (n) => {
     if (!list.length) return
+    blurChk()
     rangeBase = null
     cursor = list[Math.max(0, Math.min(list.length - 1, at < 0 ? 0 : at + n))].identifier
     anchor = cursor

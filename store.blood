@@ -491,7 +491,9 @@ pub fn batch_issues(actor: str, input: IssueBatch) needs { sql.Db } fails { Erro
         let orders: Vec<f64> = []
         for idx in 0..input.issues.len() {
             let id = issue_id_in(input.issues[idx])?
-            if !ids.any({ x => x == id }) {
+            if ids.any({ x => x == id }) {
+                if !input.sort_orders.is_empty() { fail invalid("Each issue can only appear once when sort_orders is given.") }
+            } else {
                 ids.push(id)
                 if !input.sort_orders.is_empty() { orders.push(input.sort_orders[idx]) }
             }
