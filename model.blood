@@ -156,6 +156,7 @@ pub struct IssuePatch {
 pub struct IssueBatch {
     pub issues: Vec<str>
     pub changes: Option<IssuePatch> = .None
+    pub sort_orders: Vec<f64> = []
     pub add_labels: Vec<str> = []
     pub remove_labels: Vec<str> = []
     pub delete: bool = false

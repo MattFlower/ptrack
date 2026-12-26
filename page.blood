@@ -89,10 +89,15 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .lane > h2:hover .chk, .lane > h2:focus-within .chk { opacity: 1; }
 .chk[aria-checked="true"] .box, .chk[aria-checked="mixed"] .box { background: var(--teal); border-color: var(--teal); }
 .chk svg { width: 11px; height: 11px; display: block; }
-.lane > h2 .chk { width: 0; margin-right: -10px; overflow: hidden; }
-.card .chk { width: 0; margin-right: -8px; overflow: hidden; }
-.lane > h2:hover .chk, .lane > h2:focus-within .chk, .lane > h2 .chk[aria-checked="true"], .lane > h2 .chk[aria-checked="mixed"],
-.card:hover .chk, .card:focus-within .chk, .card .chk[aria-checked="true"] { width: 18px; margin-right: 0; }
+@media (hover: hover) and (pointer: fine) {
+  .lane > h2 .chk { width: 0; margin-right: -10px; overflow: hidden; }
+  .card .chk { width: 0; margin-right: -8px; overflow: hidden; }
+  .lane > h2:hover .chk, .lane > h2:focus-within .chk, .lane > h2 .chk[aria-checked="true"], .lane > h2 .chk[aria-checked="mixed"],
+  .card:hover .chk, .card:focus-within .chk, .card .chk[aria-checked="true"] { width: 18px; margin-right: 0; }
+}
+@media (hover: none) {
+  .chk { opacity: 1; }
+}
 .id { font: 12px var(--mono); color: var(--soft); white-space: nowrap; }
 .row .id { width: 62px; flex: none; }
 .name { flex: 1; min-width: 60px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -225,7 +230,7 @@ dialog > .actions { margin-top: 20px; } .manage-keys .secret + .actions { margin
 #selbar .btn { padding: 4px 9px; font-size: 13px; }
 body.has-sel #toast { bottom: 72px; }
 .ctx, .ctx-sub { position: fixed; z-index: 30; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); font-size: 13.5px; }
-.ctx { min-width: 220px; padding: 5px; user-select: none; }
+.ctx { min-width: 220px; max-height: calc(100vh - 16px); overflow-y: auto; padding: 5px; user-select: none; }
 .ctx-head { padding: 4px 9px 5px; font-size: 11.5px; font-weight: 600; color: var(--soft); }
 .ctx-item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 6px 9px; border-radius: 6px; color: var(--ink); white-space: nowrap; }
 .ctx-item.at { background: var(--teal-wash); }
@@ -263,7 +268,7 @@ const RELATION = { blocks: 'Blocks', blocked_by: 'Blocked by', related: 'Related
 const HUES = ['var(--amber)', '#7a6bb0', '#3c6e9e', '#a34a72']
 const $ = (id) => document.getElementById(id)
 
-let ws = null, detail = null, cursor = null, anchor = null, dragging = null, drafts = {}, ctx = null
+let ws = null, detail = null, cursor = null, anchor = null, rangeBase = null, dragging = null, drafts = {}, ctx = null
 const selected = new Set()
 const view = Object.assign({ board: false, sort: 'manual', team: '', project: '', assignee: '', label: '', priority: '', show: 'active' }, load('ptrack.view'))
 let query = ''
@@ -559,42 +564,63 @@ function dropZone(el, status, list) {
     if (!dragging || !dragging.length) return
     const ids = dragging, moving = new Set(ids), rest = list.filter((i) => !moving.has(i.identifier))
     const over = e.target.closest('[data-id]')
-    let at = over ? rest.findIndex((i) => i.identifier === over.dataset.id) : -1
-    if (at < 0) at = rest.length
+    const rawAt = over ? list.findIndex((i) => i.identifier === over.dataset.id) : -1
+    const at = rawAt < 0 ? rest.length : list.slice(0, rawAt).filter((i) => !moving.has(i.identifier)).length
     const changes = { status }
-    if (view.sort === 'manual') {
-      const a = rest[at - 1], b = rest[at]
-      changes.sort_order = a && b ? (a.sort_order + b.sort_order) / 2 : a ? a.sort_order + 1 : b ? b.sort_order - 1 : 0
+    if (ids.length === 1) {
+      if (view.sort === 'manual') {
+        const a = rest[at - 1], b = rest[at]
+        changes.sort_order = a && b ? (a.sort_order + b.sort_order) / 2 : a ? a.sort_order + 1 : b ? b.sort_order - 1 : 0
+      }
+      patch(ids[0], changes)
+    } else {
+      const payload = { changes }
+      if (view.sort === 'manual') {
+        const a = rest[at - 1], b = rest[at], n = ids.length
+        payload.sort_orders = ids.map((_, k) => a && b ? a.sort_order + (b.sort_order - a.sort_order) * (k + 1) / (n + 1) : a ? a.sort_order + k + 1 : b ? b.sort_order - (n - k) : k)
+      }
+      batch(ids, payload)
     }
-    if (ids.length === 1) patch(ids[0], changes)
-    else batch(ids, { changes })
   })
 }
 
-function selectRange(fromId, toId) {
+function applyRange(fromId, toId) {
   const list = shown()
   const a = list.findIndex((x) => x.identifier === fromId), b = list.findIndex((x) => x.identifier === toId)
   if (b < 0) return
+  if (rangeBase === null) rangeBase = new Set(selected)
+  selected.clear()
+  for (const id of rangeBase) selected.add(id)
   const lo = a < 0 ? b : Math.min(a, b), hi = a < 0 ? b : Math.max(a, b)
   for (let k = lo; k <= hi; k++) selected.add(list[k].identifier)
 }
 function toggleSelect(id, shift) {
   closeCtx()
-  if (shift && (anchor || cursor)) { selectRange(anchor || cursor, id); cursor = id }
-  else { if (selected.has(id)) selected.delete(id); else selected.add(id); cursor = id; anchor = id }
+  if (shift && (anchor || cursor)) {
+    const start = anchor || cursor
+    if (!anchor) anchor = start
+    applyRange(start, id)
+    cursor = id
+  } else {
+    rangeBase = null
+    if (selected.has(id)) selected.delete(id); else selected.add(id)
+    cursor = id; anchor = id
+  }
   render()
 }
 function toggleGroup(list) {
   closeCtx()
+  rangeBase = null
   const allOn = list.length > 0 && list.every((i) => selected.has(i.identifier))
   for (const i of list) { if (allOn) selected.delete(i.identifier); else selected.add(i.identifier) }
   if (list.length) { cursor = list[0].identifier; anchor = cursor }
   render()
 }
-function clearSelection() { if (!selected.size) return; selected.clear(); render() }
+function clearSelection() { rangeBase = null; if (!selected.size) return; selected.clear(); render() }
 function selectAll() {
   const list = shown()
   if (!list.length) return
+  rangeBase = null
   for (const i of list) selected.add(i.identifier)
   if (!cursor) cursor = list[0].identifier
   anchor = cursor
@@ -607,29 +633,25 @@ function shiftMove(delta) {
   const at = list.findIndex((x) => x.identifier === cursor)
   if (at < 0) {
     const first = list[delta > 0 ? 0 : list.length - 1].identifier
+    rangeBase = new Set(selected)
     selected.add(first); cursor = first; anchor = first
     render(); scrollCursor(); return
   }
   const nextAt = Math.max(0, Math.min(list.length - 1, at + delta))
-  if (!selected.has(list[at].identifier)) {
+  if (rangeBase === null) {
     anchor = list[at].identifier
-    selected.add(list[at].identifier)
-    selected.add(list[nextAt].identifier)
-    cursor = list[nextAt].identifier
-  } else if (nextAt !== at) {
-    const anchorAt = list.findIndex((x) => x.identifier === anchor)
-    const a = anchorAt < 0 ? at : anchorAt
-    if (anchorAt < 0) anchor = list[at].identifier
-    if (Math.abs(nextAt - a) < Math.abs(at - a)) selected.delete(list[at].identifier)
-    selected.add(list[nextAt].identifier)
-    cursor = list[nextAt].identifier
+    rangeBase = new Set(selected)
+  } else if (!anchor || !list.some((x) => x.identifier === anchor)) {
+    anchor = list[at].identifier
   }
+  applyRange(anchor, list[nextAt].identifier)
+  cursor = list[nextAt].identifier
   render(); scrollCursor()
 }
 
-function checkBox(state, label, onclick) {
+function checkBox(state, label, key, onclick) {
   const icon = state === 'true' ? svg('M3.2 8.2 6.5 11.5 13 4.5') : state === 'mixed' ? svg('M3.5 8h9') : null
-  return h('button.chk', { type: 'button', role: 'checkbox', 'aria-checked': state, 'aria-label': label,
+  return h('button.chk', { type: 'button', role: 'checkbox', 'aria-checked': state, 'aria-label': label, 'data-chk': key,
     onclick: (e) => { e.stopPropagation(); e.preventDefault(); try { getSelection().removeAllRanges() } catch {}; onclick(e) } },
     h('span.box', null, icon))
 }
@@ -639,8 +661,10 @@ function render() {
   renderBar(); renderFilters()
   const all = groups(), box = $('issues'), flat = all.flatMap(([, l]) => l)
   const top = box.scrollTop, lanes = [...box.querySelectorAll('.lane > div')].map((l) => l.scrollTop), left = box.scrollLeft
+  const focusedChk = document.activeElement && box.contains(document.activeElement) ? document.activeElement.dataset.chk : null
   const visibleIds = new Set(flat.map((i) => i.identifier))
   for (const id of [...selected]) if (!visibleIds.has(id)) selected.delete(id)
+  if (rangeBase) for (const id of [...rangeBase]) if (!visibleIds.has(id)) rangeBase.delete(id)
   if (cursor && !visibleIds.has(cursor)) cursor = null
   if (anchor && !visibleIds.has(anchor)) anchor = null
   box.className = view.board ? 'board' : ''
@@ -657,30 +681,36 @@ function render() {
   }))
   box.scrollTop = top; box.scrollLeft = left
   box.querySelectorAll('.lane > div').forEach((l, n) => { l.scrollTop = lanes[n] || 0 })
+  if (focusedChk) {
+    const nextChk = box.querySelector('[data-chk="' + CSS.escape(focusedChk) + '"]')
+    if (nextChk) nextChk.focus({ preventScroll: true })
+  }
   renderSelBar()
   renderPanel()
+  if (ctx) ctx.sync(visibleIds)
 }
 function heading(s, list) {
   const n = list.filter((i) => selected.has(i.identifier)).length
   const state = n === 0 ? 'false' : n === list.length ? 'true' : 'mixed'
-  return h('h2', null, list.length > 0 && checkBox(state, 'Select all in ' + nameOf(s), () => toggleGroup(list)), track(s), nameOf(s), h('span.count', null, String(list.length)), h('button.add', { title: 'New issue in ' + nameOf(s), 'aria-label': 'New issue in ' + nameOf(s), onclick: () => compose({ status: s }) }, '+'))
+  return h('h2', null, list.length > 0 && checkBox(state, 'Select all in ' + nameOf(s), 'g:' + s, () => toggleGroup(list)), track(s), nameOf(s), h('span.count', null, String(list.length)), h('button.add', { title: 'New issue in ' + nameOf(s), 'aria-label': 'New issue in ' + nameOf(s), onclick: () => compose({ status: s }) }, '+'))
 }
 const pick = (i) => (e) => {
   closeCtx()
   if (e.shiftKey) { e.preventDefault(); try { getSelection().removeAllRanges() } catch {}; toggleSelect(i.identifier, true); return }
   if (e.metaKey || e.ctrlKey) { e.preventDefault(); toggleSelect(i.identifier, false); return }
   if (selected.size) selected.clear()
+  rangeBase = null
   anchor = i.identifier
   openIssue(i.identifier)
 }
 const mark = (i) => (selected.has(i.identifier) ? '.selected' : '') + (i.identifier === cursor ? '.cursor' : '') + (finished(i) ? '.finished' : '')
 const small = (i, fn, kid, label) => h('button', { 'aria-label': label, onclick: (e) => { e.stopPropagation(); fn(i) } }, kid)
 const row = (i) => h('div.row' + mark(i), { 'data-id': i.identifier, onclick: pick(i), oncontextmenu: (e) => openCtx(e, i), ...drag(i) },
-  checkBox(selected.has(i.identifier) ? 'true' : 'false', 'Select ' + i.identifier, (e) => toggleSelect(i.identifier, e.shiftKey)),
+  checkBox(selected.has(i.identifier) ? 'true' : 'false', 'Select ' + i.identifier, 'i:' + i.identifier, (e) => toggleSelect(i.identifier, e.shiftKey)),
   small(i, choosePriority, prio(i.priority), 'Priority: ' + PRIORITY[i.priority]), h('span.id', null, i.identifier), small(i, chooseStatus, track(i.status), 'Status: ' + nameOf(i.status)),
   h('span.name', { title: i.title }, i.title), h('span.meta', null, facts(i)), small(i, chooseAssignee, who(i.assignee), 'Assignee: ' + (i.assignee || 'nobody')))
 const card = (i) => h('div.card' + mark(i), { 'data-id': i.identifier, onclick: pick(i), oncontextmenu: (e) => openCtx(e, i), ...drag(i) },
-  h('div.top', null, checkBox(selected.has(i.identifier) ? 'true' : 'false', 'Select ' + i.identifier, (e) => toggleSelect(i.identifier, e.shiftKey)), prio(i.priority), h('span.id', null, i.identifier), who(i.assignee)), h('div.name', null, i.title), h('div.meta', null, facts(i)))
+  h('div.top', null, checkBox(selected.has(i.identifier) ? 'true' : 'false', 'Select ' + i.identifier, 'i:' + i.identifier, (e) => toggleSelect(i.identifier, e.shiftKey)), prio(i.priority), h('span.id', null, i.identifier), who(i.assignee)), h('div.name', null, i.title), h('div.meta', null, facts(i)))
 function renderSelBar() {
   const bar = $('selbar'), list = shown().filter((i) => selected.has(i.identifier))
   document.body.classList.toggle('has-sel', list.length > 0)
@@ -754,7 +784,10 @@ function renderFilters() {
 
 async function openIssue(id, push = true) {
   try { detail = await api('GET', 'issues/' + id) } catch (e) { toast(e.message); return }
+  if (selected.size) selected.clear()
+  rangeBase = null
   cursor = detail.issue.identifier
+  anchor = cursor
   if (push && location.pathname !== '/issue/' + cursor) history.pushState(null, '', '/issue/' + cursor)
   render(); $('panel').scrollTop = 0
 }
@@ -1036,17 +1069,22 @@ function openCtx(e, clicked) {
   e.preventDefault()
   e.stopPropagation()
   closeCtx()
-  let targetIds
+  let targetIds, fromSel = false
   if (selected.has(clicked.identifier)) {
+    fromSel = true
     targetIds = shown().filter((x) => selected.has(x.identifier)).map((x) => x.identifier)
   } else {
     if (selected.size) selected.clear()
+    rangeBase = null
     cursor = clicked.identifier
     anchor = clicked.identifier
     render()
     targetIds = [clicked.identifier]
   }
-  const getTargets = () => targetIds.map(issue).filter(Boolean)
+  const getTargets = () => {
+    const visibleIds = new Set(shown().map((x) => x.identifier))
+    return targetIds.filter((id) => visibleIds.has(id) && (!fromSel || selected.has(id))).map(issue).filter(Boolean)
+  }
   const multi = targetIds.length > 1
 
   const namedSub = (key, path, getList, blank, placeholder, icon) => ({
@@ -1105,12 +1143,9 @@ function openCtx(e, clicked) {
             mark: st === 'all' ? '✓' : st === 'some' ? '−' : '',
             run: async () => {
               const cur = getTargets()
-              if (cur.length === 1) {
-                const next = st === 'all' ? cur[0].labels.filter((n) => n !== x.name) : [...cur[0].labels, x.name]
-                await patch(cur[0].identifier, { labels: next })
-              } else {
-                await batch(cur.map((i) => i.identifier), st === 'all' ? { remove_labels: [x.name] } : { add_labels: [x.name] })
-              }
+              if (!cur.length) { closeCtx(); return }
+              const now = labelState(cur, x.name)
+              await batch(cur.map((i) => i.identifier), now === 'all' ? { remove_labels: [x.name] } : { add_labels: [x.name] })
             },
           }
         })
@@ -1121,8 +1156,8 @@ function openCtx(e, clicked) {
           let made
           if (!await act(async () => { made = await api('POST', 'labels', { name }) })) return
           const cur = getTargets()
-          if (cur.length === 1) await patch(cur[0].identifier, { labels: [...cur[0].labels, made.name] })
-          else await batch(cur.map((i) => i.identifier), { add_labels: [made.name] })
+          if (!cur.length) { closeCtx(); return }
+          await batch(cur.map((i) => i.identifier), { add_labels: [made.name] })
         },
         clearInput: true,
       },
@@ -1156,13 +1191,14 @@ function openCtx(e, clicked) {
   ]
 
   const menuEl = h('div.ctx', { role: 'menu', tabindex: -1 })
-  if (multi) menuEl.append(h('div.ctx-head', null, targetIds.length + ' selected'))
+  const headEl = multi ? h('div.ctx-head', null, targetIds.length + ' selected') : null
+  if (headEl) menuEl.append(headEl)
 
   const actItems = []
-  let activeMain = -1, subEl = null, subIdx = -1
+  let activeMain = -1, subEl = null, subIdx = -1, redrawSub = null, subQueue = Promise.resolve()
 
   function closeSub() {
-    if (subEl) { subEl.remove(); subEl = null; subIdx = -1 }
+    if (subEl) { subEl.remove(); subEl = null; subIdx = -1; redrawSub = null }
   }
 
   function highlightMain(idx) {
@@ -1185,12 +1221,15 @@ function openCtx(e, clicked) {
     const listBox = h('div.ctx-list', { role: 'menu' })
     subEl = h('div.ctx-sub', { onmouseenter: () => input.focus({ preventScroll: true }) }, input, listBox)
 
-    const pickOpt = async (o) => {
+    const pickOpt = (o) => {
       if (!o) return
       if (!spec.keepOpen) { closeCtx(); o.run(); return }
-      await o.run()
-      if (o.clearInput) input.value = ''
-      if (subEl && subEl.isConnected) { drawSub(); input.focus({ preventScroll: true }) }
+      subQueue = subQueue.then(async () => {
+        if (!subEl || !subEl.isConnected) return
+        await o.run()
+        if (o.clearInput) input.value = ''
+        if (subEl && subEl.isConnected) { drawSub(); input.focus({ preventScroll: true }) }
+      })
     }
 
     function drawSub() {
@@ -1209,6 +1248,7 @@ function openCtx(e, clicked) {
       ) : [h('div.ctx-opt.faint', null, 'Nothing matches')]))
       if (listBox.children[subAt]) listBox.children[subAt].scrollIntoView({ block: 'nearest' })
     }
+    redrawSub = drawSub
 
     input.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -1264,10 +1304,19 @@ function openCtx(e, clicked) {
   const inside = (ev) => ev.target instanceof Node && (menuEl.contains(ev.target) || (subEl && subEl.contains(ev.target)))
   const onDown = (ev) => { if (!inside(ev)) closeCtx() }
   const onScroll = (ev) => { if (!inside(ev)) closeCtx() }
+  const onFocus = (ev) => { if (!inside(ev)) closeCtx() }
   const onResize = () => closeCtx()
   const onKey = (ev) => {
     if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeCtx(); return }
+    if (ev.key === 'Tab') { closeCtx(); return }
     if (subEl && ev.target instanceof Node && subEl.contains(ev.target)) return
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && (ev.key === 'Backspace' || ev.key === 'Delete')) {
+      ev.preventDefault(); ev.stopPropagation()
+      const list = getTargets()
+      closeCtx()
+      remove(list)
+      return
+    }
     if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
       ev.preventDefault(); ev.stopPropagation()
       const next = activeMain < 0 ? (ev.key === 'ArrowDown' ? 0 : actItems.length - 1) : (activeMain + (ev.key === 'ArrowDown' ? 1 : -1) + actItems.length) % actItems.length
@@ -1288,14 +1337,26 @@ function openCtx(e, clicked) {
   }
   addEventListener('pointerdown', onDown, true)
   addEventListener('scroll', onScroll, true)
+  document.addEventListener('focusin', onFocus, true)
   addEventListener('resize', onResize)
   addEventListener('keydown', onKey, true)
   ctx = {
+    sync(visibleIds) {
+      targetIds = targetIds.filter((id) => visibleIds.has(id) && (!fromSel || selected.has(id)))
+      if (!targetIds.length) { closeCtx(); return }
+      if (headEl) headEl.textContent = targetIds.length + ' selected'
+      for (const a of actItems) {
+        if (a.item.icon === IC.copy) a.el.querySelector('.ctx-lbl').textContent = targetIds.length > 1 ? 'Copy ' + targetIds.length + ' IDs' : 'Copy ID'
+        if (a.item.icon === IC.del) a.el.querySelector('.ctx-lbl').textContent = targetIds.length > 1 ? 'Delete ' + targetIds.length + ' issues' : 'Delete'
+      }
+      if (redrawSub) redrawSub()
+    },
     cleanup() {
       closeSub()
       menuEl.remove()
       removeEventListener('pointerdown', onDown, true)
       removeEventListener('scroll', onScroll, true)
+      document.removeEventListener('focusin', onFocus, true)
       removeEventListener('resize', onResize)
       removeEventListener('keydown', onKey, true)
     },
@@ -1500,6 +1561,7 @@ addEventListener('keydown', (e) => {
   const list = shown(), at = list.findIndex((i) => i.identifier === cursor), t = targets()
   const move = (n) => {
     if (!list.length) return
+    rangeBase = null
     cursor = list[Math.max(0, Math.min(list.length - 1, at < 0 ? 0 : at + n))].identifier
     anchor = cursor
     if (detail && !selected.size) openIssue(cursor); else render()

@@ -478,16 +478,23 @@ priv fn apply_issue_patch_in(id: i64, patch: IssuePatch) needs { sql.Db } fails 
 /// Applies the same change, label additions/removals or deletion to several issues in one transaction.
 pub fn batch_issues(actor: str, input: IssueBatch) needs { sql.Db } fails { Error } {
     if input.issues.is_empty() { fail invalid("Choose at least one issue.") }
-    if input.delete && (input.changes is .Some(_) || !input.add_labels.is_empty() || !input.remove_labels.is_empty()) {
+    if input.delete && (input.changes is .Some(_) || !input.sort_orders.is_empty() || !input.add_labels.is_empty() || !input.remove_labels.is_empty()) {
         fail invalid("Can't delete issues and change them at the same time.")
+    }
+    if !input.sort_orders.is_empty() && input.sort_orders.len() != input.issues.len() {
+        fail invalid("sort_orders must have one value for each issue.")
     }
     let tx = begin()?
     errdefer rollback(tx)
     provide { sql.InTx(tx) } {
         let ids: Vec<i64> = []
-        for raw in input.issues {
-            let id = issue_id_in(raw)?
-            if !ids.any({ x => x == id }) { ids.push(id) }
+        let orders: Vec<f64> = []
+        for idx in 0..input.issues.len() {
+            let id = issue_id_in(input.issues[idx])?
+            if !ids.any({ x => x == id }) {
+                ids.push(id)
+                if !input.sort_orders.is_empty() { orders.push(input.sort_orders[idx]) }
+            }
         }
         if input.delete {
             for id in ids {
@@ -501,12 +508,20 @@ pub fn batch_issues(actor: str, input: IssueBatch) needs { sql.Db } fails { Erro
             if input.changes is .Some(p) && !(p.labels is .Unchanged) && (!add_ids.is_empty() || !remove_ids.is_empty()) {
                 fail invalid("Use either labels or add_labels and remove_labels, not both.")
             }
-            for id in ids {
+            if input.changes is .Some(p) && !(p.sort_order is .Unchanged) && !orders.is_empty() {
+                fail invalid("Use either sort_order or sort_orders, not both.")
+            }
+            for idx in 0..ids.len() {
+                let id = ids[idx]
                 let before = issue_by_id_in(id)?
                 let touched = false
                 if input.changes is .Some(p) {
                     apply_issue_patch_in(id, p)?
                     touched = true
+                }
+                if !orders.is_empty() {
+                    let order = orders[idx]
+                    run_in(sql"UPDATE issues SET sort_order = $order WHERE id = $id")?
                 }
                 for label in remove_ids {
                     run_in(sql"DELETE FROM issue_labels WHERE issue_id = $id AND label_id = $label")?
