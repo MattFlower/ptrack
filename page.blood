@@ -19,6 +19,7 @@ const PAGE_HTML: str = r###"<!doctype html>
 <div id="filters"></div>
 <div id="stage"><main id="issues" tabindex="-1"></main><aside id="panel" hidden></aside></div>
 <main id="gate" hidden></main>
+<div id="selbar" role="region" aria-label="Selected issues" hidden></div>
 <div id="toast" role="status" aria-live="polite" hidden></div>
 <noscript>ptrack needs JavaScript.</noscript>
 <script src="/app.js"></script>
@@ -29,14 +30,14 @@ const PAGE_HTML: str = r###"<!doctype html>
 const PAGE_CSS: str = r###"
 :root {
   --ground: #e9eeec; --sheet: #fbfcfb; --sunk: #f0f4f2; --ink: #18302e; --soft: #58706c; --rule: #cfdad6;
-  --teal: #1f6b66; --teal-wash: #d5e7e3; --amber: #c07a16; --clay: #b8462e; --on-teal: #fff;
+  --teal: #1f6b66; --teal-wash: #d5e7e3; --sel: #e2f0ed; --sel-cur: #c5e0db; --amber: #c07a16; --clay: #b8462e; --on-teal: #fff;
   --shadow: 0 12px 40px #18302e33;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --ground: #10201f; --sheet: #182b29; --sunk: #1e3431; --ink: #e2ece9; --soft: #92aaa5; --rule: #2b4340;
-    --teal: #6fc0b6; --teal-wash: #22433f; --amber: #f3b562; --clay: #f08a6e; --on-teal: #0c1c1b; --shadow: 0 12px 40px #0009;
+    --teal: #6fc0b6; --teal-wash: #22433f; --sel: #1c3835; --sel-cur: #28514c; --amber: #f3b562; --clay: #f08a6e; --on-teal: #0c1c1b; --shadow: 0 12px 40px #0009;
   }
 }
 * { box-sizing: border-box; }
@@ -75,7 +76,23 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .row { display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 5px 14px; border-bottom: 1px solid var(--rule); cursor: default; }
 .row > button { display: flex; align-items: center; min-height: 24px; flex: none; }
 .row:hover { background: var(--sunk); }
+.row.selected { background: var(--sel); }
 .row.cursor { background: var(--teal-wash); }
+.row.selected.cursor { background: var(--sel-cur); box-shadow: inset 3px 0 0 var(--teal); }
+.chk { display: inline-grid; place-items: center; width: 18px; height: 18px; flex: none; border-radius: 4px; opacity: 0; transition: opacity .1s; }
+.chk .box { display: grid; place-items: center; width: 15px; height: 15px; border: 1.5px solid var(--soft); border-radius: 4px; background: var(--sheet); color: var(--on-teal); transition: background .1s, border-color .1s; }
+.chk:hover .box { border-color: var(--teal); }
+.chk[aria-checked="true"], .chk[aria-checked="mixed"],
+.row:hover .chk, .row:focus-within .chk,
+.card:hover .chk, .card:focus-within .chk,
+.group > h2:hover .chk, .group > h2:focus-within .chk,
+.lane > h2:hover .chk, .lane > h2:focus-within .chk { opacity: 1; }
+.chk[aria-checked="true"] .box, .chk[aria-checked="mixed"] .box { background: var(--teal); border-color: var(--teal); }
+.chk svg { width: 11px; height: 11px; display: block; }
+.lane > h2 .chk { width: 0; margin-right: -10px; overflow: hidden; }
+.card .chk { width: 0; margin-right: -8px; overflow: hidden; }
+.lane > h2:hover .chk, .lane > h2:focus-within .chk, .lane > h2 .chk[aria-checked="true"], .lane > h2 .chk[aria-checked="mixed"],
+.card:hover .chk, .card:focus-within .chk, .card .chk[aria-checked="true"] { width: 18px; margin-right: 0; }
 .id { font: 12px var(--mono); color: var(--soft); white-space: nowrap; }
 .row .id { width: 62px; flex: none; }
 .name { flex: 1; min-width: 60px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -113,7 +130,9 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .lane.over { border-color: var(--teal); background: var(--teal-wash); }
 .card { padding: 9px 10px; margin-bottom: 7px; background: var(--ground); border: 1px solid transparent; border-radius: 7px; cursor: grab; }
 .card:hover { border-color: var(--rule); }
+.card.selected { background: var(--sel); border-color: var(--teal); }
 .card.cursor { border-color: var(--teal); }
+.card.selected.cursor { background: var(--sel-cur); box-shadow: 0 0 0 1px var(--teal); }
 .card .top { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .card .top .who { margin-left: auto; }
 .card .name { white-space: normal; overflow-wrap: anywhere; }
@@ -200,7 +219,33 @@ dialog > .actions { margin-top: 20px; } .manage-keys .secret + .actions { margin
 .form label input { font-size: 14px; color: var(--ink); }
 .wrong { color: var(--clay); min-height: 1.45em; margin: 0; }
 .secret { display: block; padding: 10px; background: var(--ground); border-radius: 6px; font: 12.5px/1.5 var(--mono); overflow-wrap: anywhere; user-select: all; }
-#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: 90vw; padding: 10px 16px; border-radius: 8px; background: var(--ink); color: var(--ground); box-shadow: var(--shadow); z-index: 20; }
+#selbar { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 15; display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 12px; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); max-width: calc(100vw - 24px); overflow-x: auto; }
+#selbar .sel-n { font-size: 13px; font-weight: 600; white-space: nowrap; }
+#selbar .sel-sep { width: 1px; height: 18px; background: var(--rule); flex: none; margin: 0 2px; }
+#selbar .btn { padding: 4px 9px; font-size: 13px; }
+body.has-sel #toast { bottom: 72px; }
+.ctx, .ctx-sub { position: fixed; z-index: 30; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--shadow); font-size: 13.5px; }
+.ctx { min-width: 220px; padding: 5px; user-select: none; }
+.ctx-head { padding: 4px 9px 5px; font-size: 11.5px; font-weight: 600; color: var(--soft); }
+.ctx-item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 6px 9px; border-radius: 6px; color: var(--ink); white-space: nowrap; }
+.ctx-item.at { background: var(--teal-wash); }
+.ctx-item.danger { color: var(--clay); }
+.ctx-ic { width: 15px; height: 15px; flex: none; color: var(--soft); display: grid; place-items: center; }
+.ctx-item.danger .ctx-ic { color: var(--clay); }
+.ctx-ic svg { width: 15px; height: 15px; display: block; }
+.ctx-lbl { flex: 1; }
+.ctx-key { color: var(--soft); font: 11.5px var(--mono); margin-left: 12px; }
+.ctx-arr { color: var(--soft); font-size: 10px; width: 10px; text-align: right; }
+.ctx-sep { height: 1px; background: var(--rule); margin: 4px 6px; }
+.ctx-sub { z-index: 31; width: 248px; max-height: min(380px, calc(100vh - 24px)); display: flex; flex-direction: column; overflow: hidden; }
+.ctx-sub input { width: 100%; border: 0; border-bottom: 1px solid var(--rule); border-radius: 0; padding: 9px 12px; font-size: 13px; background: transparent; outline: none; }
+.ctx-list { overflow: auto; padding: 5px; }
+.ctx-opt { display: flex; align-items: center; gap: 9px; width: 100%; padding: 6px 9px; border-radius: 6px; font-size: 13.5px; }
+.ctx-opt.at { background: var(--teal-wash); }
+.ctx-opt .ctx-txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx-opt .ctx-mark { color: var(--teal); font-weight: 700; font-size: 12px; min-width: 12px; text-align: center; }
+.ctx-opt .ctx-num { color: var(--soft); font: 11.5px var(--mono); min-width: 12px; text-align: right; }
+#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: 90vw; padding: 10px 16px; border-radius: 8px; background: var(--ink); color: var(--ground); box-shadow: var(--shadow); z-index: 40; }
 @media (max-width: 860px) {
   #panel { position: fixed; inset: 0; width: auto; border-radius: 0; z-index: 5; }
   .row .meta { display: none; }
@@ -218,7 +263,8 @@ const RELATION = { blocks: 'Blocks', blocked_by: 'Blocked by', related: 'Related
 const HUES = ['var(--amber)', '#7a6bb0', '#3c6e9e', '#a34a72']
 const $ = (id) => document.getElementById(id)
 
-let ws = null, detail = null, cursor = null, dragging = null, drafts = {}
+let ws = null, detail = null, cursor = null, anchor = null, dragging = null, drafts = {}, ctx = null
+const selected = new Set()
 const view = Object.assign({ board: false, sort: 'manual', team: '', project: '', assignee: '', label: '', priority: '', show: 'active' }, load('ptrack.view'))
 let query = ''
 
@@ -279,8 +325,33 @@ async function refresh() {
 }
 
 const patch = (id, changes) => act(() => api('PATCH', 'issues/' + id, changes))
+const batch = (ids, payload) => act(() => api('POST', 'issues/batch', { issues: ids, ...payload }))
 const issue = (id) => ws.issues.find((i) => i.identifier === id)
 const colorOf = (list, name) => (list.find((x) => x.name === name) || {}).color
+
+function svg(path, viewBox = '0 0 16 16') {
+  const ns = 'http://www.w3.org/2000/svg', el = document.createElementNS(ns, 'svg')
+  el.setAttribute('viewBox', viewBox); el.setAttribute('aria-hidden', 'true')
+  for (const d of Array.isArray(path) ? path : [path]) {
+    const p = document.createElementNS(ns, 'path')
+    p.setAttribute('d', d); p.setAttribute('fill', 'none'); p.setAttribute('stroke', 'currentColor')
+    p.setAttribute('stroke-width', '1.6'); p.setAttribute('stroke-linecap', 'round'); p.setAttribute('stroke-linejoin', 'round')
+    el.append(p)
+  }
+  return el
+}
+const IC = {
+  status: ['M8 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12Z', 'M8 2v12', 'M8 5h4.2', 'M8 8h5.5', 'M8 11h4.2'],
+  priority: ['M3 12V9.5', 'M8 12V6.5', 'M13 12V3.5'],
+  assignee: ['M8 7.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z', 'M3 13.5c.6-2.4 2.5-3.8 5-3.8s4.4 1.4 5 3.8'],
+  due: ['M2.5 4.5h11v9h-11Z', 'M5.5 2.5v3', 'M10.5 2.5v3', 'M2.5 7.5h11'],
+  labels: ['M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1 1 0 0 1 0 1.4l-4.3 4.3a1 1 0 0 1-1.4 0Z', 'M5.8 5.8h.01'],
+  project: ['M8 2 13.5 5v6L8 14 2.5 11V5Z', 'M2.5 5 8 8l5.5-3', 'M8 8v6'],
+  estimate: ['M8 2.8 13.5 13h-11Z'],
+  parent: ['M8 3.5v9', 'M4.5 7 8 3.5 11.5 7'],
+  copy: ['M5.5 5.5h8v8h-8Z', 'M10.5 5.5v-3h-8v8h3'],
+  del: ['M3 4.5h10', 'M6 4.5V3h4v1.5', 'M4.5 4.5l.7 9h5.6l.7-9'],
+}
 
 // ---- Small pieces ----
 
@@ -305,6 +376,8 @@ function who(name) {
 }
 const tag = (name) => h('span.tag', { color: colorOf(ws.labels, name) }, name)
 const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10) }
+function offsetDate(days) { const d = new Date(); d.setDate(d.getDate() + days); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10) }
+const shortDate = (iso) => new Date(iso + 'T00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 function due(i) {
   if (!i.due_date) return null
   const text = new Date(i.due_date + 'T00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
@@ -468,7 +541,12 @@ function facts(i) {
 function drag(i) {
   return {
     draggable: 'true',
-    ondragstart: (e) => { dragging = i.identifier; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', i.identifier) },
+    ondragstart: (e) => {
+      closeCtx()
+      dragging = selected.has(i.identifier) && selected.size > 1 ? shown().filter((x) => selected.has(x.identifier)).map((x) => x.identifier) : [i.identifier]
+      e.dataTransfer.effectAllowed = 'move'
+      e.dataTransfer.setData('text/plain', dragging.join(', '))
+    },
     ondragend: () => { dragging = null; document.querySelectorAll('.over').forEach((x) => x.classList.remove('over')) },
   }
 }
@@ -478,8 +556,8 @@ function dropZone(el, status, list) {
   el.addEventListener('dragleave', (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove('over') })
   el.addEventListener('drop', (e) => {
     e.preventDefault()
-    if (!dragging) return
-    const id = dragging, rest = list.filter((i) => i.identifier !== id)
+    if (!dragging || !dragging.length) return
+    const ids = dragging, moving = new Set(ids), rest = list.filter((i) => !moving.has(i.identifier))
     const over = e.target.closest('[data-id]')
     let at = over ? rest.findIndex((i) => i.identifier === over.dataset.id) : -1
     if (at < 0) at = rest.length
@@ -488,8 +566,72 @@ function dropZone(el, status, list) {
       const a = rest[at - 1], b = rest[at]
       changes.sort_order = a && b ? (a.sort_order + b.sort_order) / 2 : a ? a.sort_order + 1 : b ? b.sort_order - 1 : 0
     }
-    patch(id, changes)
+    if (ids.length === 1) patch(ids[0], changes)
+    else batch(ids, { changes })
   })
+}
+
+function selectRange(fromId, toId) {
+  const list = shown()
+  const a = list.findIndex((x) => x.identifier === fromId), b = list.findIndex((x) => x.identifier === toId)
+  if (b < 0) return
+  const lo = a < 0 ? b : Math.min(a, b), hi = a < 0 ? b : Math.max(a, b)
+  for (let k = lo; k <= hi; k++) selected.add(list[k].identifier)
+}
+function toggleSelect(id, shift) {
+  closeCtx()
+  if (shift && (anchor || cursor)) { selectRange(anchor || cursor, id); cursor = id }
+  else { if (selected.has(id)) selected.delete(id); else selected.add(id); cursor = id; anchor = id }
+  render()
+}
+function toggleGroup(list) {
+  closeCtx()
+  const allOn = list.length > 0 && list.every((i) => selected.has(i.identifier))
+  for (const i of list) { if (allOn) selected.delete(i.identifier); else selected.add(i.identifier) }
+  if (list.length) { cursor = list[0].identifier; anchor = cursor }
+  render()
+}
+function clearSelection() { if (!selected.size) return; selected.clear(); render() }
+function selectAll() {
+  const list = shown()
+  if (!list.length) return
+  for (const i of list) selected.add(i.identifier)
+  if (!cursor) cursor = list[0].identifier
+  anchor = cursor
+  render()
+}
+function scrollCursor() { const el = document.querySelector('#issues .cursor'); if (el) el.scrollIntoView({ block: 'nearest' }) }
+function shiftMove(delta) {
+  const list = shown()
+  if (!list.length) return
+  const at = list.findIndex((x) => x.identifier === cursor)
+  if (at < 0) {
+    const first = list[delta > 0 ? 0 : list.length - 1].identifier
+    selected.add(first); cursor = first; anchor = first
+    render(); scrollCursor(); return
+  }
+  const nextAt = Math.max(0, Math.min(list.length - 1, at + delta))
+  if (!selected.has(list[at].identifier)) {
+    anchor = list[at].identifier
+    selected.add(list[at].identifier)
+    selected.add(list[nextAt].identifier)
+    cursor = list[nextAt].identifier
+  } else if (nextAt !== at) {
+    const anchorAt = list.findIndex((x) => x.identifier === anchor)
+    const a = anchorAt < 0 ? at : anchorAt
+    if (anchorAt < 0) anchor = list[at].identifier
+    if (Math.abs(nextAt - a) < Math.abs(at - a)) selected.delete(list[at].identifier)
+    selected.add(list[nextAt].identifier)
+    cursor = list[nextAt].identifier
+  }
+  render(); scrollCursor()
+}
+
+function checkBox(state, label, onclick) {
+  const icon = state === 'true' ? svg('M3.2 8.2 6.5 11.5 13 4.5') : state === 'mixed' ? svg('M3.5 8h9') : null
+  return h('button.chk', { type: 'button', role: 'checkbox', 'aria-checked': state, 'aria-label': label,
+    onclick: (e) => { e.stopPropagation(); e.preventDefault(); try { getSelection().removeAllRanges() } catch {}; onclick(e) } },
+    h('span.box', null, icon))
 }
 
 function render() {
@@ -497,7 +639,10 @@ function render() {
   renderBar(); renderFilters()
   const all = groups(), box = $('issues'), flat = all.flatMap(([, l]) => l)
   const top = box.scrollTop, lanes = [...box.querySelectorAll('.lane > div')].map((l) => l.scrollTop), left = box.scrollLeft
-  if (cursor && !flat.some((i) => i.identifier === cursor)) cursor = null
+  const visibleIds = new Set(flat.map((i) => i.identifier))
+  for (const id of [...selected]) if (!visibleIds.has(id)) selected.delete(id)
+  if (cursor && !visibleIds.has(cursor)) cursor = null
+  if (anchor && !visibleIds.has(anchor)) anchor = null
   box.className = view.board ? 'board' : ''
   if (view.board) box.replaceChildren(...all.map(([s, list]) => {
     const lane = h('section.lane', { 'aria-label': nameOf(s) }, heading(s, list), h('div', null, list.map(card)))
@@ -512,17 +657,51 @@ function render() {
   }))
   box.scrollTop = top; box.scrollLeft = left
   box.querySelectorAll('.lane > div').forEach((l, n) => { l.scrollTop = lanes[n] || 0 })
+  renderSelBar()
   renderPanel()
 }
-const heading = (s, list) => h('h2', null, track(s), nameOf(s), h('span.count', null, String(list.length)), h('button.add', { title: 'New issue in ' + nameOf(s), 'aria-label': 'New issue in ' + nameOf(s), onclick: () => compose({ status: s }) }, '+'))
-const pick = (i) => () => openIssue(i.identifier)
-const mark = (i) => (i.identifier === cursor ? '.cursor' : '') + (finished(i) ? '.finished' : '')
+function heading(s, list) {
+  const n = list.filter((i) => selected.has(i.identifier)).length
+  const state = n === 0 ? 'false' : n === list.length ? 'true' : 'mixed'
+  return h('h2', null, list.length > 0 && checkBox(state, 'Select all in ' + nameOf(s), () => toggleGroup(list)), track(s), nameOf(s), h('span.count', null, String(list.length)), h('button.add', { title: 'New issue in ' + nameOf(s), 'aria-label': 'New issue in ' + nameOf(s), onclick: () => compose({ status: s }) }, '+'))
+}
+const pick = (i) => (e) => {
+  closeCtx()
+  if (e.shiftKey) { e.preventDefault(); try { getSelection().removeAllRanges() } catch {}; toggleSelect(i.identifier, true); return }
+  if (e.metaKey || e.ctrlKey) { e.preventDefault(); toggleSelect(i.identifier, false); return }
+  if (selected.size) selected.clear()
+  anchor = i.identifier
+  openIssue(i.identifier)
+}
+const mark = (i) => (selected.has(i.identifier) ? '.selected' : '') + (i.identifier === cursor ? '.cursor' : '') + (finished(i) ? '.finished' : '')
 const small = (i, fn, kid, label) => h('button', { 'aria-label': label, onclick: (e) => { e.stopPropagation(); fn(i) } }, kid)
-const row = (i) => h('div.row' + mark(i), { 'data-id': i.identifier, onclick: pick(i), ...drag(i) },
+const row = (i) => h('div.row' + mark(i), { 'data-id': i.identifier, onclick: pick(i), oncontextmenu: (e) => openCtx(e, i), ...drag(i) },
+  checkBox(selected.has(i.identifier) ? 'true' : 'false', 'Select ' + i.identifier, (e) => toggleSelect(i.identifier, e.shiftKey)),
   small(i, choosePriority, prio(i.priority), 'Priority: ' + PRIORITY[i.priority]), h('span.id', null, i.identifier), small(i, chooseStatus, track(i.status), 'Status: ' + nameOf(i.status)),
   h('span.name', { title: i.title }, i.title), h('span.meta', null, facts(i)), small(i, chooseAssignee, who(i.assignee), 'Assignee: ' + (i.assignee || 'nobody')))
-const card = (i) => h('div.card' + mark(i), { 'data-id': i.identifier, onclick: pick(i), ...drag(i) },
-  h('div.top', null, prio(i.priority), h('span.id', null, i.identifier), who(i.assignee)), h('div.name', null, i.title), h('div.meta', null, facts(i)))
+const card = (i) => h('div.card' + mark(i), { 'data-id': i.identifier, onclick: pick(i), oncontextmenu: (e) => openCtx(e, i), ...drag(i) },
+  h('div.top', null, checkBox(selected.has(i.identifier) ? 'true' : 'false', 'Select ' + i.identifier, (e) => toggleSelect(i.identifier, e.shiftKey)), prio(i.priority), h('span.id', null, i.identifier), who(i.assignee)), h('div.name', null, i.title), h('div.meta', null, facts(i)))
+function renderSelBar() {
+  const bar = $('selbar'), list = shown().filter((i) => selected.has(i.identifier))
+  document.body.classList.toggle('has-sel', list.length > 0)
+  bar.hidden = !list.length
+  if (!list.length) { bar.replaceChildren(); return }
+  const btn = (label, tip, fn, cls = '') => h('button.btn' + cls, { type: 'button', title: tip, onclick: () => fn(list) }, label)
+  bar.replaceChildren(
+    h('span.sel-n', null, list.length + ' selected'),
+    h('button.x', { type: 'button', title: 'Clear selection (Esc)', 'aria-label': 'Clear selection', onclick: clearSelection }, '×'),
+    h('span.sel-sep'),
+    btn('Status', 'Status (S)', chooseStatus),
+    btn('Priority', 'Priority (P)', choosePriority),
+    btn('Assignee', 'Assignee (A)', chooseAssignee),
+    btn('Labels', 'Labels (L)', chooseLabels),
+    btn('Project', 'Project (Shift+P)', chooseProject),
+    btn('Due date', 'Due date (Shift+D)', chooseDue),
+    btn('Estimate', 'Estimate (Shift+E)', chooseEstimate),
+    btn('Parent', 'Set parent', chooseParent),
+    btn('Copy IDs', 'Copy IDs', copyIds),
+    btn('Delete', 'Delete selected (⌘⌫)', remove, '.danger'))
+}
 function emptyState() {
   if (!ws.issues.length) return h('div.empty', null, h('p', null, 'Nothing tracked yet. Write down the first thing you need to do.'), h('button.btn.main', { onclick: () => compose() }, 'New issue'))
   return h('div.empty', null, h('p', null, 'No issues match. Finished issues are hidden unless you show them.'), h('button.btn', { onclick: clearFilters }, 'Show everything'))
@@ -687,34 +866,52 @@ function commentBox(i) {
   }
   return h('div', null, box, h('div.actions', null, h('button.btn', { onclick: send }, 'Comment'), takeImages(box)))
 }
-async function copy(text) { try { await navigator.clipboard.writeText(text); toast('Copied ' + text) } catch { toast("The browser didn't allow copying.") } }
-function remove(i) {
-  if (!confirm('Delete ' + i.identifier + ' for good, with its comments and history?')) return
-  act(async () => { await api('DELETE', 'issues/' + i.identifier); if (detail && detail.issue.identifier === i.identifier) closeIssue() })
+async function copy(text, said) { try { await navigator.clipboard.writeText(text); toast(said || 'Copied ' + text) } catch { toast("The browser didn't allow copying.") } }
+function copyIds(t) {
+  const list = asList(t)
+  if (!list.length) return
+  const text = list.map((x) => x.identifier).join(', ')
+  copy(text, list.length > 1 ? 'Copied ' + list.length + ' issue IDs' : 'Copied ' + text)
+}
+function remove(t) {
+  const list = asList(t)
+  if (!list.length) return
+  const label = list.length === 1 ? list[0].identifier : list.length + ' issues'
+  if (!confirm('Delete ' + label + ' for good, with ' + (list.length === 1 ? 'its' : 'their') + ' comments and history?')) return
+  const ids = list.map((x) => x.identifier)
+  act(async () => {
+    if (ids.length === 1) await api('DELETE', 'issues/' + ids[0])
+    else await api('POST', 'issues/batch', { issues: ids, delete: true })
+    for (const id of ids) selected.delete(id)
+    if (detail && ids.includes(detail.issue.identifier)) closeIssue()
+  }).then((ok) => { if (ok && ids.length > 1) toast('Deleted ' + ids.length + ' issues') })
 }
 
 // ---- Dialogs ----
 
 function dialog(kind, ...kids) {
+  closeCtx()
   const back = document.activeElement
   const el = h('dialog' + kind, { onclose: () => { if ($('toast').parentNode === el) document.body.append($('toast')); el.remove(); if (back && back.isConnected) back.focus({ preventScroll: true }) }, onmousedown: (e) => { if (e.target === el) { const r = el.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) el.close() } } }, ...kids)
   document.body.append(el); el.showModal()
   return el
 }
 /**
- * A searchable menu. Options are { text, icon, hint, on, run }. With `multi` it stays open and
- * toggles. `free(text)` can offer one more option built from what was typed.
+ * A searchable menu. Options are { text, icon, hint, num, on, mark, toggle, run }. With `multi` it
+ * stays open and toggles. `free(text)` can offer one more option built from what was typed.
  */
-function menu(placeholder, options, { multi = false, free = null, done = null } = {}) {
+function menu(placeholder, options, { multi = false, nums = false, free = null, done = null } = {}) {
   let at = Math.max(0, options.findIndex((o) => o.on)), list = options
   const box = h('div.opts', { role: 'listbox' })
   const input = h('input', { placeholder, 'aria-label': placeholder, oninput: () => { at = 0; draw() } })
   const el = dialog('.menu', input, box)
-  if (multi) el.addEventListener('close', () => done(options.filter((o) => o.on)))
+  if (multi) el.addEventListener('close', () => done(options))
   const choose = async (o) => {
     if (!o) return
     if (!multi) { el.close(); o.run(); return }
-    if (o.make) { const made = await o.make(); if (!made) return; options.push(made); input.value = '' } else o.on = !o.on
+    if (o.make) { const made = await o.make(); if (!made) return; options.push(made); input.value = '' }
+    else if (o.toggle) o.toggle(o)
+    else o.on = !o.on
     draw()
   }
   function draw() {
@@ -723,42 +920,386 @@ function menu(placeholder, options, { multi = false, free = null, done = null } 
     const extra = free && input.value.trim() && free(input.value.trim())
     if (extra) list = [...list, extra]
     at = Math.min(at, Math.max(0, list.length - 1))
-    box.replaceChildren(...(list.length ? list.map((o, n) => h('button.opt' + (n === at ? '.at' : ''), { role: 'option', tabindex: -1, 'aria-selected': String(n === at), onclick: () => choose(o), onmousemove: () => { if (at !== n) { at = n; [...box.children].forEach((c, k) => c.classList.toggle('at', k === at)) } } }, o.icon, h('span', null, o.text), h('span.hint', null, o.on ? '✓' : o.hint || ''))) : [h('div.opt.faint', null, 'Nothing matches')]))
+    const hintOf = (o) => {
+      const m = o.mark !== undefined ? o.mark : (o.on ? '✓' : '')
+      const h2 = o.num || o.hint || ''
+      return m && h2 ? m + '  ' + h2 : m || h2
+    }
+    box.replaceChildren(...(list.length ? list.map((o, n) => h('button.opt' + (n === at ? '.at' : ''), { role: 'option', tabindex: -1, 'aria-selected': String(n === at), onclick: () => choose(o), onmousemove: () => { if (at !== n) { at = n; [...box.children].forEach((c, k) => c.classList.toggle('at', k === at)) } } }, o.icon, h('span', null, o.text), h('span.hint', null, hintOf(o)))) : [h('div.opt.faint', null, 'Nothing matches')]))
     if (box.children[at]) box.children[at].scrollIntoView({ block: 'nearest' })
   }
   input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); at = (at + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % (list.length || 1); draw() }
     if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); choose(list[at]) }
+    if (nums && !multi && !input.value && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const hit = options.find((o) => o.num === e.key)
+      if (hit) { e.preventDefault(); choose(hit) }
+    }
   })
   draw(); input.focus()
 }
 
-/** Each chooser takes an issue, or a draft with its own `set` function while composing. */
-const setter = (i) => i.set || ((changes) => patch(i.identifier, changes))
-const chooseStatus = (i) => menu('Set status', ws.statuses.map((s) => ({ text: s.name, icon: track(s.key), on: i.status === s.key, run: () => setter(i)({ status: s.key }) })))
-const choosePriority = (i) => menu('Set priority', Object.entries(PRIORITY).map(([v, text]) => ({ text, icon: prio(v), on: i.priority === v, run: () => setter(i)({ priority: v }) })))
-function chooseNamed(i, key, path, list, blank, icon) {
-  const make = (name) => list.some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : { text: 'Create “' + name + '”', run: async () => { if (await act(() => api('POST', path, { name }))) setter(i)({ [key]: name }) } }
-  menu('Find or create', [{ text: blank, icon: icon && icon(null), on: !i[key], run: () => setter(i)({ [key]: null }) }, ...list.map((x) => ({ text: x.name, icon: icon && icon(x.name), on: i[key] === x.name, run: () => setter(i)({ [key]: x.name }) }))], { free: make })
+/** Each chooser takes one issue, an array of selected issues, or a compose draft with `.set`. */
+const asList = (t) => Array.isArray(t) ? t : [t]
+const targets = () => {
+  const picked = shown().filter((i) => selected.has(i.identifier))
+  if (picked.length) return picked
+  const one = cursor && issue(cursor)
+  return one ? [one] : []
 }
-const chooseAssignee = (i) => chooseNamed(i, 'assignee', 'users', ws.users, 'Nobody', who)
-const chooseProject = (i) => chooseNamed(i, 'project', 'projects', ws.projects, 'No project')
-function chooseLabels(i) {
-  const option = (x, on) => ({ text: x.name, icon: h('span.tag', { color: x.color }), on })
-  menu('Find or create labels, then press Escape', ws.labels.map((x) => option(x, i.labels.includes(x.name))), {
+function shared(t, fn) {
+  const list = asList(t)
+  if (!list.length) return undefined
+  const v = fn(list[0])
+  return list.every((x) => fn(x) === v) ? v : undefined
+}
+function apply(t, changes) {
+  if (!Array.isArray(t) && t.set) { t.set(changes); return Promise.resolve(true) }
+  const list = asList(t)
+  if (list.length === 1) return patch(list[0].identifier, changes)
+  return batch(list.map((x) => x.identifier), { changes })
+}
+const suffix = (t) => Array.isArray(t) && t.length > 1 ? ' (' + t.length + ' issues)' : ''
+
+const chooseStatus = (t) => {
+  const cur = shared(t, (i) => i.status)
+  menu('Set status' + suffix(t), ws.statuses.map((s, n) => ({ text: s.name, icon: track(s.key), on: cur === s.key, num: n < 9 ? String(n + 1) : '', run: () => apply(t, { status: s.key }) })), { nums: true })
+}
+const choosePriority = (t) => {
+  const cur = shared(t, (i) => i.priority)
+  menu('Set priority' + suffix(t), Object.entries(PRIORITY).map(([v, text], n) => ({ text, icon: prio(v), on: cur === v, num: String(n), run: () => apply(t, { priority: v }) })), { nums: true })
+}
+function chooseNamed(t, key, path, list, blank, icon, title) {
+  const cur = shared(t, (i) => i[key] || null)
+  const make = (name) => list.some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : { text: 'Create “' + name + '”', run: async () => { if (await act(() => api('POST', path, { name }))) apply(t, { [key]: name }) } }
+  menu(title + suffix(t), [{ text: blank, icon: icon && icon(null), on: cur === null, run: () => apply(t, { [key]: null }) }, ...list.map((x) => ({ text: x.name, icon: icon && icon(x.name), on: cur === x.name, run: () => apply(t, { [key]: x.name }) }))], { free: make })
+}
+const chooseAssignee = (t) => chooseNamed(t, 'assignee', 'users', ws.users, 'Nobody', who, 'Assign to')
+const chooseProject = (t) => chooseNamed(t, 'project', 'projects', ws.projects, 'No project', null, 'Set project')
+function labelState(list, name) {
+  const n = list.filter((i) => i.labels.includes(name)).length
+  return n === list.length && list.length ? 'all' : n > 0 ? 'some' : 'none'
+}
+function chooseLabels(t) {
+  const list = asList(t), draft = !Array.isArray(t) && !!t.set
+  const option = (x, init, state = init) => ({
+    text: x.name, icon: h('span.tag', { color: x.color }), init, state,
+    get on() { return this.state === 'all' },
+    get mark() { return this.state === 'all' ? '✓' : this.state === 'some' ? '−' : '' },
+    toggle(o) { o.state = o.state === 'all' ? 'none' : 'all' },
+  })
+  const opts = ws.labels.map((x) => option(x, labelState(list, x.name)))
+  menu('Find or create labels' + suffix(t) + ', then press Escape', opts, {
     multi: true,
-    free: (name) => ws.labels.some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : { text: 'Create “' + name + '”', make: async () => { let made; await act(async () => { made = await api('POST', 'labels', { name }) }); return made && option(made, true) } },
-    done: (picked) => { const names = picked.map((o) => o.text); if (names.slice().sort().join('\n') !== i.labels.slice().sort().join('\n')) setter(i)({ labels: names }) },
+    free: (name) => ws.labels.some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : { text: 'Create “' + name + '”', make: async () => { let made; await act(async () => { made = await api('POST', 'labels', { name }) }); return made && option(made, 'none', 'all') } },
+    done: (all) => {
+      if (draft || list.length === 1) {
+        const names = all.filter((o) => o.state === 'all').map((o) => o.text)
+        if (names.slice().sort().join('\n') !== list[0].labels.slice().sort().join('\n')) apply(t, { labels: names })
+      } else {
+        const add = all.filter((o) => o.state === 'all' && o.init !== 'all').map((o) => o.text)
+        const rem = all.filter((o) => o.state === 'none' && o.init !== 'none').map((o) => o.text)
+        if (add.length || rem.length) batch(list.map((i) => i.identifier), { add_labels: add, remove_labels: rem })
+      }
+    },
   })
 }
-const issueOptions = (i, run) => ws.issues.filter((o) => o.identifier !== i.identifier).map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), on: false, run: () => run(o.identifier) }))
-const chooseParent = (i) => menu('Choose a parent issue', [{ text: 'No parent', on: !i.parent, run: () => setter(i)({ parent: null }) }, ...issueOptions(i, (id) => setter(i)({ parent: id }))])
+const issueOptions = (t, run) => {
+  const skip = new Set(asList(t).map((x) => x.identifier).filter(Boolean))
+  return ws.issues.filter((o) => !skip.has(o.identifier)).map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), on: false, run: () => run(o.identifier) }))
+}
+const chooseParent = (t) => {
+  const cur = shared(t, (i) => i.parent || null)
+  menu('Choose a parent issue' + suffix(t), [{ text: 'No parent', on: cur === null, run: () => apply(t, { parent: null }) }, ...issueOptions(t, (id) => apply(t, { parent: id }))])
+}
 const chooseLink = (i) => menu('How are they linked?', ['blocks', 'blocked_by', 'related', 'duplicate_of'].map((kind) => ({ text: RELATION[kind], run: () => menu(i.identifier + ' ' + RELATION[kind].toLowerCase() + '…', issueOptions(i, (id) => act(() => api('POST', 'issues/' + i.identifier + '/relations', { kind, issue: id })))) })))
-const chooseEstimate = (i) => menu('Points, or type a number', [{ text: 'No estimate', on: i.estimate === null, run: () => setter(i)({ estimate: null }) }, ...[1, 2, 3, 5, 8, 13].map((n) => ({ text: String(n), on: i.estimate === n, run: () => setter(i)({ estimate: n }) }))], { free: (t) => /^\d{1,4}$/.test(t) && ![1, 2, 3, 5, 8, 13].includes(+t) ? { text: t + ' points', run: () => setter(i)({ estimate: +t }) } : null })
-function chooseDue(i) {
-  const input = h('input', { type: 'date', 'aria-label': 'Due date', value: i.due_date || '' })
-  const el = dialog('', h('h2', null, 'Due date'), h('form.form', { onsubmit: (e) => { e.preventDefault(); el.close(); setter(i)({ due_date: input.value || null }) } }, input, h('div.actions', null, h('button.btn.main', null, 'Save'), h('button.btn', { type: 'button', onclick: () => { el.close(); setter(i)({ due_date: null }) } }, 'No date'))))
+const chooseEstimate = (t) => {
+  const cur = shared(t, (i) => i.estimate)
+  menu('Points, or type a number' + suffix(t), [{ text: 'No estimate', on: cur === null, run: () => apply(t, { estimate: null }) }, ...[1, 2, 3, 5, 8, 13].map((n) => ({ text: String(n), on: cur === n, run: () => apply(t, { estimate: n }) }))], { free: (s) => /^\d{1,4}$/.test(s) && ![1, 2, 3, 5, 8, 13].includes(+s) ? { text: s + ' points', run: () => apply(t, { estimate: +s }) } : null })
+}
+function chooseDue(t) {
+  const cur = shared(t, (i) => i.due_date || null)
+  const input = h('input', { type: 'date', 'aria-label': 'Due date', value: cur || '' })
+  const el = dialog('', h('h2', null, 'Due date' + suffix(t)), h('form.form', { onsubmit: (e) => { e.preventDefault(); el.close(); apply(t, { due_date: input.value || null }) } }, input, h('div.actions', null, h('button.btn.main', null, 'Save'), h('button.btn', { type: 'button', onclick: () => { el.close(); apply(t, { due_date: null }) } }, 'No date'))))
   input.focus()
+}
+
+// ---- Right-click context menu ----
+
+function closeCtx() {
+  if (!ctx) return
+  ctx.cleanup()
+  ctx = null
+}
+
+function openCtx(e, clicked) {
+  e.preventDefault()
+  e.stopPropagation()
+  closeCtx()
+  let targetIds
+  if (selected.has(clicked.identifier)) {
+    targetIds = shown().filter((x) => selected.has(x.identifier)).map((x) => x.identifier)
+  } else {
+    if (selected.size) selected.clear()
+    cursor = clicked.identifier
+    anchor = clicked.identifier
+    render()
+    targetIds = [clicked.identifier]
+  }
+  const getTargets = () => targetIds.map(issue).filter(Boolean)
+  const multi = targetIds.length > 1
+
+  const namedSub = (key, path, getList, blank, placeholder, icon) => ({
+    placeholder,
+    options: () => {
+      const list = getTargets(), cur = shared(list, (i) => i[key] || null)
+      return [
+        { text: blank, icon: icon && icon(null), mark: cur === null ? '✓' : '', run: () => apply(list, { [key]: null }) },
+        ...getList().map((x) => ({ text: x.name, icon: icon && icon(x.name), mark: cur === x.name ? '✓' : '', run: () => apply(list, { [key]: x.name }) })),
+      ]
+    },
+    free: (name) => getList().some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : {
+      text: 'Create “' + name + '”',
+      run: async () => { if (await act(() => api('POST', path, { name }))) await apply(getTargets(), { [key]: name }) },
+    },
+  })
+
+  const items = [
+    { key: 's', label: 'Status', icon: IC.status, shortcut: 'S', sub: () => ({
+      placeholder: 'Change status…', nums: true,
+      options: () => {
+        const list = getTargets(), cur = shared(list, (i) => i.status)
+        return ws.statuses.map((s, n) => ({ text: s.name, icon: track(s.key), mark: cur === s.key ? '✓' : '', num: n < 9 ? String(n + 1) : '', run: () => apply(list, { status: s.key }) }))
+      },
+    }) },
+    { key: 'p', label: 'Priority', icon: IC.priority, shortcut: 'P', sub: () => ({
+      placeholder: 'Set priority…', nums: true,
+      options: () => {
+        const list = getTargets(), cur = shared(list, (i) => i.priority)
+        return Object.entries(PRIORITY).map(([v, text], n) => ({ text, icon: prio(v), mark: cur === v ? '✓' : '', num: String(n), run: () => apply(list, { priority: v }) }))
+      },
+    }) },
+    { key: 'a', label: 'Assignee', icon: IC.assignee, shortcut: 'A', sub: () => namedSub('assignee', 'users', () => ws.users, 'Nobody', 'Assign to…', who) },
+    { key: 'd', label: 'Due date', icon: IC.due, shortcut: '⇧D', sub: () => ({
+      placeholder: 'Set due date…',
+      options: () => {
+        const list = getTargets(), cur = shared(list, (i) => i.due_date || null)
+        const d0 = today(), d1 = offsetDate(1), d7 = offsetDate(7)
+        return [
+          { text: 'Today', mark: cur === d0 ? '✓' : '', num: shortDate(d0), run: () => apply(list, { due_date: d0 }) },
+          { text: 'Tomorrow', mark: cur === d1 ? '✓' : '', num: shortDate(d1), run: () => apply(list, { due_date: d1 }) },
+          { text: 'In 1 week', mark: cur === d7 ? '✓' : '', num: shortDate(d7), run: () => apply(list, { due_date: d7 }) },
+          { text: 'Custom date…', run: () => chooseDue(list) },
+          { text: 'No due date', mark: cur === null ? '✓' : '', run: () => apply(list, { due_date: null }) },
+        ]
+      },
+    }) },
+    { key: 'l', label: 'Labels', icon: IC.labels, shortcut: 'L', sub: () => ({
+      placeholder: 'Add or remove labels…', keepOpen: true,
+      options: () => {
+        const list = getTargets()
+        return ws.labels.map((x) => {
+          const st = labelState(list, x.name)
+          return {
+            text: x.name, icon: h('span.tag', { color: x.color }),
+            mark: st === 'all' ? '✓' : st === 'some' ? '−' : '',
+            run: async () => {
+              const cur = getTargets()
+              if (cur.length === 1) {
+                const next = st === 'all' ? cur[0].labels.filter((n) => n !== x.name) : [...cur[0].labels, x.name]
+                await patch(cur[0].identifier, { labels: next })
+              } else {
+                await batch(cur.map((i) => i.identifier), st === 'all' ? { remove_labels: [x.name] } : { add_labels: [x.name] })
+              }
+            },
+          }
+        })
+      },
+      free: (name) => ws.labels.some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : {
+        text: 'Create “' + name + '”',
+        run: async () => {
+          let made
+          if (!await act(async () => { made = await api('POST', 'labels', { name }) })) return
+          const cur = getTargets()
+          if (cur.length === 1) await patch(cur[0].identifier, { labels: [...cur[0].labels, made.name] })
+          else await batch(cur.map((i) => i.identifier), { add_labels: [made.name] })
+        },
+        clearInput: true,
+      },
+    }) },
+    { key: 'P', label: 'Project', icon: IC.project, shortcut: '⇧P', sub: () => namedSub('project', 'projects', () => ws.projects, 'No project', 'Set project…') },
+    { key: 'E', label: 'Estimate', icon: IC.estimate, shortcut: '⇧E', sub: () => ({
+      placeholder: 'Points, or type a number…',
+      options: () => {
+        const list = getTargets(), cur = shared(list, (i) => i.estimate)
+        return [
+          { text: 'No estimate', mark: cur === null ? '✓' : '', run: () => apply(list, { estimate: null }) },
+          ...[1, 2, 3, 5, 8, 13].map((n) => ({ text: String(n), mark: cur === n ? '✓' : '', run: () => apply(list, { estimate: n }) })),
+        ]
+      },
+      free: (s) => /^\d{1,4}$/.test(s) && ![1, 2, 3, 5, 8, 13].includes(+s) ? { text: s + ' points', run: () => apply(getTargets(), { estimate: +s }) } : null,
+    }) },
+    { label: 'Parent', icon: IC.parent, sub: () => ({
+      placeholder: 'Choose a parent issue…',
+      options: () => {
+        const list = getTargets(), cur = shared(list, (i) => i.parent || null)
+        return [
+          { text: 'No parent', mark: cur === null ? '✓' : '', run: () => apply(list, { parent: null }) },
+          ...issueOptions(list, (id) => apply(list, { parent: id })),
+        ]
+      },
+    }) },
+    { sep: true },
+    { label: multi ? 'Copy ' + targetIds.length + ' IDs' : 'Copy ID', icon: IC.copy, run: () => copyIds(getTargets()) },
+    { sep: true },
+    { label: multi ? 'Delete ' + targetIds.length + ' issues' : 'Delete', icon: IC.del, shortcut: '⌘⌫', danger: true, run: () => remove(getTargets()) },
+  ]
+
+  const menuEl = h('div.ctx', { role: 'menu', tabindex: -1 })
+  if (multi) menuEl.append(h('div.ctx-head', null, targetIds.length + ' selected'))
+
+  const actItems = []
+  let activeMain = -1, subEl = null, subIdx = -1
+
+  function closeSub() {
+    if (subEl) { subEl.remove(); subEl = null; subIdx = -1 }
+  }
+
+  function highlightMain(idx) {
+    activeMain = idx
+    actItems.forEach((a, k) => a.el.classList.toggle('at', k === activeMain))
+  }
+
+  function openSub(idx, focusInput = false) {
+    const entry = actItems[idx]
+    if (!entry || !entry.item.sub) { closeSub(); return }
+    if (subIdx === idx && subEl) {
+      if (focusInput) { const inp = subEl.querySelector('input'); if (inp) inp.focus() }
+      return
+    }
+    closeSub()
+    subIdx = idx
+    const spec = entry.item.sub()
+    let subAt = Math.max(0, spec.options().findIndex((o) => o.mark === '✓')), filtered = []
+    const input = h('input', { placeholder: spec.placeholder, 'aria-label': spec.placeholder, oninput: () => { subAt = 0; drawSub() } })
+    const listBox = h('div.ctx-list', { role: 'menu' })
+    subEl = h('div.ctx-sub', { onmouseenter: () => input.focus({ preventScroll: true }) }, input, listBox)
+
+    const pickOpt = async (o) => {
+      if (!o) return
+      if (!spec.keepOpen) { closeCtx(); o.run(); return }
+      await o.run()
+      if (o.clearInput) input.value = ''
+      if (subEl && subEl.isConnected) { drawSub(); input.focus({ preventScroll: true }) }
+    }
+
+    function drawSub() {
+      const raw = spec.options()
+      const words = input.value.toLowerCase().split(/\s+/).filter(Boolean)
+      filtered = raw.filter((o) => words.every((w) => o.text.toLowerCase().includes(w))).slice(0, 60)
+      const extra = spec.free && input.value.trim() && spec.free(input.value.trim())
+      if (extra) filtered = [...filtered, extra]
+      subAt = Math.min(subAt, Math.max(0, filtered.length - 1))
+      listBox.replaceChildren(...(filtered.length ? filtered.map((o, n) =>
+        h('button.ctx-opt' + (n === subAt ? '.at' : ''), {
+          type: 'button', role: 'menuitem', tabindex: -1,
+          onclick: () => pickOpt(o),
+          onmousemove: () => { if (subAt !== n) { subAt = n; [...listBox.children].forEach((c, k) => c.classList.toggle('at', k === subAt)) } },
+        }, o.icon, h('span.ctx-txt', null, o.text), o.mark && h('span.ctx-mark', null, o.mark), o.num && h('span.ctx-num', null, o.num))
+      ) : [h('div.ctx-opt.faint', null, 'Nothing matches')]))
+      if (listBox.children[subAt]) listBox.children[subAt].scrollIntoView({ block: 'nearest' })
+    }
+
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault(); e.stopPropagation()
+        subAt = (subAt + (e.key === 'ArrowDown' ? 1 : -1) + filtered.length) % (filtered.length || 1)
+        drawSub()
+      } else if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault(); e.stopPropagation(); pickOpt(filtered[subAt])
+      } else if (e.key === 'ArrowLeft' && !input.value) {
+        e.preventDefault(); e.stopPropagation(); closeSub(); menuEl.focus()
+      } else if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation(); closeCtx()
+      } else if (spec.nums && !input.value && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const hit = filtered.find((o) => o.num === e.key)
+        if (hit) { e.preventDefault(); e.stopPropagation(); pickOpt(hit) }
+      }
+    })
+
+    document.body.append(subEl)
+    drawSub()
+    const mr = menuEl.getBoundingClientRect(), ir = entry.el.getBoundingClientRect(), sr = subEl.getBoundingClientRect()
+    let left = mr.right + 4
+    if (left + sr.width > innerWidth - 8) left = Math.max(8, mr.left - sr.width - 4)
+    let top = ir.top - 5
+    if (top + sr.height > innerHeight - 8) top = Math.max(8, innerHeight - sr.height - 8)
+    subEl.style.left = left + 'px'
+    subEl.style.top = top + 'px'
+    if (focusInput) input.focus()
+  }
+
+  for (const item of items) {
+    if (item.sep) { menuEl.append(h('div.ctx-sep')); continue }
+    const idx = actItems.length
+    const btn = h('button.ctx-item' + (item.danger ? '.danger' : ''), {
+      type: 'button', role: 'menuitem', tabindex: -1,
+      onmouseenter: () => { highlightMain(idx); if (item.sub) openSub(idx, false); else closeSub() },
+      onclick: () => { if (item.sub) { highlightMain(idx); openSub(idx, true) } else { closeCtx(); item.run() } },
+    }, h('span.ctx-ic', null, svg(item.icon)), h('span.ctx-lbl', null, item.label),
+      item.shortcut && h('span.ctx-key', null, item.shortcut),
+      item.sub && h('span.ctx-arr', null, '▸'))
+    actItems.push({ item, el: btn })
+    menuEl.append(btn)
+  }
+
+  document.body.append(menuEl)
+  const r = menuEl.getBoundingClientRect()
+  const x = Math.max(8, Math.min(e.clientX, innerWidth - r.width - 8))
+  const y = Math.max(8, Math.min(e.clientY, innerHeight - r.height - 8))
+  menuEl.style.left = x + 'px'
+  menuEl.style.top = y + 'px'
+  menuEl.focus()
+
+  const inside = (ev) => ev.target instanceof Node && (menuEl.contains(ev.target) || (subEl && subEl.contains(ev.target)))
+  const onDown = (ev) => { if (!inside(ev)) closeCtx() }
+  const onScroll = (ev) => { if (!inside(ev)) closeCtx() }
+  const onResize = () => closeCtx()
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeCtx(); return }
+    if (subEl && ev.target instanceof Node && subEl.contains(ev.target)) return
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault(); ev.stopPropagation()
+      const next = activeMain < 0 ? (ev.key === 'ArrowDown' ? 0 : actItems.length - 1) : (activeMain + (ev.key === 'ArrowDown' ? 1 : -1) + actItems.length) % actItems.length
+      highlightMain(next); closeSub(); return
+    }
+    if ((ev.key === 'ArrowRight' || ev.key === 'Enter') && activeMain >= 0) {
+      ev.preventDefault(); ev.stopPropagation()
+      const entry = actItems[activeMain]
+      if (entry.item.sub) openSub(activeMain, true)
+      else { closeCtx(); entry.item.run() }
+      return
+    }
+    if (!ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      let hit = actItems.findIndex((a) => a.item.key === ev.key)
+      if (hit < 0) hit = actItems.findIndex((a) => a.item.key && a.item.key.toLowerCase() === ev.key.toLowerCase())
+      if (hit >= 0) { ev.preventDefault(); ev.stopPropagation(); highlightMain(hit); openSub(hit, true) }
+    }
+  }
+  addEventListener('pointerdown', onDown, true)
+  addEventListener('scroll', onScroll, true)
+  addEventListener('resize', onResize)
+  addEventListener('keydown', onKey, true)
+  ctx = {
+    cleanup() {
+      closeSub()
+      menuEl.remove()
+      removeEventListener('pointerdown', onDown, true)
+      removeEventListener('scroll', onScroll, true)
+      removeEventListener('resize', onResize)
+      removeEventListener('keydown', onKey, true)
+    },
+  }
 }
 
 function compose(start = {}) {
@@ -909,32 +1450,83 @@ function changePassword() {
   old.focus()
 }
 
-const KEYS = [['C', 'New issue'], ['/', 'Search'], ['J / K', 'Move down / up'], ['Enter', 'Open issue'], ['S', 'Status'], ['P', 'Priority'], ['A', 'Assignee'], ['L', 'Labels'], ['B', 'Switch list and board'], ['Esc', 'Close'], ['⌘K / Ctrl K', 'Commands'], ['?', 'This help']]
+const KEYS = [
+  ['C', 'New issue'], ['/', 'Search'],
+  ['J / K', 'Move down / up'], ['⇧↑ / ⇧↓', 'Select range'],
+  ['X', 'Select issue'], ['⌘A / Ctrl A', 'Select all'],
+  ['Enter', 'Open issue'], ['Esc', 'Clear selection / Close'],
+  ['S', 'Status'], ['P', 'Priority'],
+  ['A', 'Assignee'], ['L', 'Labels'],
+  ['⇧P', 'Project'], ['⇧D', 'Due date'],
+  ['⇧E', 'Estimate'], ['⌘⌫', 'Delete selected'],
+  ['B', 'Switch list and board'], ['⌘K / Ctrl K', 'Commands'],
+  ['?', 'This help'],
+]
 const help = () => dialog('', h('h2', null, 'Keyboard shortcuts'), h('div.keys', null, KEYS.map(([k, t]) => h('div', null, t, h('kbd', null, k)))))
 function commands() {
-  const i = cursor && issue(cursor)
-  const on = i ? [['Set status of ', chooseStatus, 'S'], ['Set priority of ', choosePriority, 'P'], ['Assign ', chooseAssignee, 'A'], ['Label ', chooseLabels, 'L'], ['Set project of ', chooseProject], ['Set due date of ', chooseDue], ['Link ', chooseLink]].map(([t, fn, hint]) => ({ text: t + i.identifier, hint, run: () => fn(i) })) : []
-  menu('Type a command or find an issue', [...on, { text: 'New issue', hint: 'C', run: () => compose() }, { text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }, { text: 'Clear filters and show everything', run: clearFilters }, { text: 'Set up teams, statuses, people, projects and labels', run: manage }, { text: 'Your account and API keys', run: account }, { text: 'Sign out', run: signOut }, { text: 'Keyboard shortcuts', hint: '?', run: help },
+  const list = targets(), multi = list.length > 1, whoText = multi ? list.length + ' issues' : list.length === 1 ? list[0].identifier : ''
+  const on = list.length ? [
+    ['Set status of ', chooseStatus, 'S'], ['Set priority of ', choosePriority, 'P'],
+    ['Assign ', chooseAssignee, 'A'], ['Label ', chooseLabels, 'L'],
+    ['Set project of ', chooseProject, '⇧P'], ['Set due date of ', chooseDue, '⇧D'],
+    ['Set estimate of ', chooseEstimate, '⇧E'], ['Set parent of ', chooseParent],
+    ...(!multi ? [['Link ', (t) => chooseLink(t[0])]] : []),
+    ['Copy ID' + (multi ? 's of ' : ' of '), copyIds],
+    ['Delete ', remove, '⌘⌫'],
+  ].map(([t, fn, hint]) => ({ text: t + whoText, hint, run: () => fn(list) })) : []
+  const selCmds = selected.size ? [{ text: 'Clear selection', hint: 'Esc', run: clearSelection }] : []
+  menu('Type a command or find an issue', [...on, ...selCmds, { text: 'New issue', hint: 'C', run: () => compose() }, { text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }, { text: 'Clear filters and show everything', run: clearFilters }, { text: 'Set up teams, statuses, people, projects and labels', run: manage }, { text: 'Your account and API keys', run: account }, { text: 'Sign out', run: signOut }, { text: 'Keyboard shortcuts', hint: '?', run: help },
     ...ws.issues.map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), run: () => openIssue(o.identifier) }))])
 }
 
 addEventListener('keydown', (e) => {
   if (!ws || e.isComposing) return
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); if (!document.querySelector('dialog[open]')) commands(); return }
-  if (document.querySelector('dialog[open]') || e.metaKey || e.ctrlKey || e.altKey) return
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); closeCtx(); if (!document.querySelector('dialog[open]')) commands(); return }
+  if (ctx || document.querySelector('dialog[open]')) return
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)
-  if (e.key === 'Escape') { if (typing) e.target.blur(); else if (detail) closeIssue(); return }
+  if ((e.metaKey || e.ctrlKey) && !typing && !e.altKey) {
+    if (e.key.toLowerCase() === 'a') { e.preventDefault(); selectAll(); return }
+    if (e.key === 'Backspace' || e.key === 'Delete') { const t = targets(); if (t.length) { e.preventDefault(); remove(t) } return }
+    return
+  }
+  if (e.altKey) return
+  if (e.key === 'Escape') {
+    if (typing) e.target.blur()
+    else if (selected.size) clearSelection()
+    else if (detail) closeIssue()
+    return
+  }
   if (typing) return
-  const list = shown(), at = list.findIndex((i) => i.identifier === cursor), i = cursor && issue(cursor)
+  const list = shown(), at = list.findIndex((i) => i.identifier === cursor), t = targets()
   const move = (n) => {
     if (!list.length) return
     cursor = list[Math.max(0, Math.min(list.length - 1, at < 0 ? 0 : at + n))].identifier
-    if (detail) openIssue(cursor); else render()
-    const el = document.querySelector('#issues .cursor'); if (el) el.scrollIntoView({ block: 'nearest' })
+    anchor = cursor
+    if (detail && !selected.size) openIssue(cursor); else render()
+    scrollCursor()
   }
-  const keys = { c: () => compose(), '/': () => $('search').focus(), j: () => move(1), ArrowDown: () => move(1), k: () => move(-1), ArrowUp: () => move(-1), b: () => setBoard(!view.board), '?': help,
-    s: () => i && chooseStatus(i), p: () => i && choosePriority(i), a: () => i && chooseAssignee(i), l: () => i && chooseLabels(i) }
-  if (e.key === 'Enter' && i && !e.target.closest('button, a, [role=button]')) { e.preventDefault(); openIssue(cursor); return }
+  if (e.shiftKey) {
+    const shifted = {
+      ArrowDown: () => shiftMove(1), J: () => shiftMove(1),
+      ArrowUp: () => shiftMove(-1), K: () => shiftMove(-1),
+      P: () => t.length && chooseProject(t),
+      D: () => t.length && chooseDue(t),
+      E: () => t.length && chooseEstimate(t),
+      '?': help,
+    }
+    const run = shifted[e.key]
+    if (run) { e.preventDefault(); run() }
+    return
+  }
+  const keys = {
+    c: () => compose(), '/': () => $('search').focus(),
+    j: () => move(1), ArrowDown: () => move(1), k: () => move(-1), ArrowUp: () => move(-1),
+    x: () => { const id = cursor || (list[0] && list[0].identifier); if (id) toggleSelect(id, false) },
+    b: () => setBoard(!view.board), '?': help,
+    s: () => t.length && chooseStatus(t), p: () => t.length && choosePriority(t),
+    a: () => t.length && chooseAssignee(t), l: () => t.length && chooseLabels(t),
+  }
+  if (e.key === 'Enter' && cursor && issue(cursor) && !e.target.closest('button, a, [role=button]')) { e.preventDefault(); openIssue(cursor); return }
   const run = keys[e.key]
   if (run) { e.preventDefault(); run() }
 })
