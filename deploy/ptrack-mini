@@ -173,7 +173,12 @@ install_it() {
   case "$PORT" in ""|*[!0-9]*) die "--port needs a number" ;; esac
   [ "$(uname -m)" = arm64 ] || die "Apple Container needs a Mac with Apple silicon."
   need_container
-  container image inspect "$IMAGE" >/dev/null 2>&1 || container image pull "$IMAGE"
+  # Installing again also updates, so fetch a published image even when an older copy is here.
+  case "$IMAGE" in
+    */*) container image pull "$IMAGE" || container image inspect "$IMAGE" >/dev/null ;;
+    *) container image inspect "$IMAGE" >/dev/null 2>&1 || die "There is no local image named $IMAGE." ;;
+  esac
+  if is_running; then backup; fi
   save_config
   if [ "$0" != "$SELF" ]; then cp "$0" "$SELF"; chmod 755 "$SELF"; fi
   start

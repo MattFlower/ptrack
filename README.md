@@ -25,7 +25,7 @@ bash ptrack-mini install
 
 That downloads the image, asks for your name and a password, starts ptrack at <http://localhost:7878>, and adds a login item that starts it again after a restart or a crash. The mini has to log in by itself for that to work after a power cut: turn on automatic login in System Settings > Users & Groups.
 
-The script copies itself to `~/.ptrack/ptrack-mini`. Use that copy from then on:
+The script copies itself to `~/.ptrack/ptrack-mini`. Use that copy from then on. To get a newer script, run the two lines above again; that keeps your issues and settings, and updates ptrack too.
 
 | Command | What it does |
 |---|---|
