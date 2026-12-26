@@ -105,10 +105,34 @@ CREATE TABLE api_keys(
 );
 "#
 
+// Statuses people can change. Issues keep the key of their status.
+priv const SCHEMA_V4: str = r#"
+CREATE TABLE statuses(
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    position INTEGER NOT NULL
+);
+INSERT INTO statuses(key, name, kind, position) VALUES
+    ('backlog', 'Backlog', 'backlog', 0),
+    ('todo', 'Todo', 'unstarted', 0),
+    ('in_progress', 'In progress', 'started', 0),
+    ('in_review', 'In review', 'started', 1),
+    ('done', 'Done', 'completed', 0),
+    ('canceled', 'Canceled', 'canceled', 0);
+CREATE INDEX issues_status ON issues(status);
+"#
+
+// The data comes last so that reading the other columns doesn't have to pass over it.
+priv const SCHEMA_V5: str = "CREATE TABLE images(id TEXT PRIMARY KEY, mime TEXT NOT NULL, source TEXT UNIQUE, created_at TEXT NOT NULL, data BLOB NOT NULL)"
+
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate([
         sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
         sql.Migration { version: 2, name: "imports", up: SCHEMA_V2 },
         sql.Migration { version: 3, name: "logins", up: SCHEMA_V3 },
+        sql.Migration { version: 4, name: "statuses", up: SCHEMA_V4 },
+        sql.Migration { version: 5, name: "images", up: SCHEMA_V5 },
     ])?
 }

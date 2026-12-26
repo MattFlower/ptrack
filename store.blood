@@ -17,8 +17,8 @@ priv const ISSUE_COLUMNS: str = r#"SELECT t.key || '-' || i.number AS identifier
  (SELECT group_concat(name, char(31)) FROM (SELECT l.name AS name FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = i.id ORDER BY l.name)) AS labels,
  i.estimate, i.due_date,
  (SELECT count(*) FROM issues c WHERE c.parent_id = i.id) AS children,
- (SELECT count(*) FROM issues c WHERE c.parent_id = i.id AND c.status IN ('done', 'canceled')) AS children_done,
- (SELECT count(*) FROM relations r JOIN issues b ON b.id = r.issue_id WHERE r.other_id = i.id AND r.kind = 'blocks' AND b.status NOT IN ('done', 'canceled')) AS blocked_by,
+ (SELECT count(*) FROM issues c WHERE c.parent_id = i.id AND c.status IN (SELECT key FROM statuses WHERE kind IN ('completed', 'canceled'))) AS children_done,
+ (SELECT count(*) FROM relations r JOIN issues b ON b.id = r.issue_id WHERE r.other_id = i.id AND r.kind = 'blocks' AND b.status NOT IN (SELECT key FROM statuses WHERE kind IN ('completed', 'canceled'))) AS blocked_by,
  i.sort_order, i.created_at, i.updated_at, i.completed_at
  FROM issues i JOIN teams t ON t.id = i.team_id
  LEFT JOIN users u ON u.id = i.assignee_id
@@ -242,7 +242,7 @@ pub fn list_issues(filter: IssueFilter) -> Vec<Issue> needs { sql.Db } fails { E
     }
     if !filter.status.is_empty() {
         let wanted: Vec<str> = []
-        for s in filter.status { wanted.push(one_of("status", s, STATUSES)?) }
+        for s in filter.status { wanted.push(status_in(s)?) }
         parts.push(sql"i.status IN ${sql.list(wanted)}")
     }
     if filter.priority is .Some(p) {
@@ -294,6 +294,7 @@ pub fn workspace(me: str) -> Workspace needs { sql.Db } fails { Error } {
         users: list_users()?,
         projects: list_projects()?,
         labels: list_labels()?,
+        statuses: list_statuses()?,
         issues: list_issues(IssueFilter {})?,
     }
 }
@@ -328,7 +329,7 @@ pub fn create_issue(actor: str, input: NewIssue) -> Issue needs { sql.Db } fails
 priv fn create_issue_in(actor: str, input: NewIssue) -> Issue needs { sql.Db } fails { Error } {
     let title = clean("A title", input.title, MAX_TITLE)?
     let description = clean_body("The description", input.description ?? "")?
-    let status = one_of("status", input.status ?? "todo", STATUSES)?
+    let status = if input.status is .Some(s) { status_in(s)? } else { first_status_in()? }
     let priority = one_of("priority", input.priority ?? "none", PRIORITIES)?
     let assignee = optional_id_in("users", "person", input.assignee)?
     let project = optional_id_in("projects", "project", input.project)?
@@ -347,7 +348,7 @@ priv fn create_issue_in(actor: str, input: NewIssue) -> Issue needs { sql.Db } f
     }
     let number = sql"UPDATE teams SET next_number = next_number + 1 WHERE id = $team RETURNING next_number - 1 AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     let order = sql"SELECT COALESCE(MIN(sort_order), 0.0) - 1.0 FROM issues".scalar<f64>() catch { e => fail storage(e) }
-    let finished = is_finished(status)
+    let finished = finishes_in(status)?
     let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, parent_id, estimate, due_date, sort_order, created_at, updated_at, completed_at) VALUES($team, ${number.n}, $title, $description, $status, $priority, $assignee, $project, $parent, $estimate, $due, $order, ${sql.frag(NOW)}, ${sql.frag(NOW)}, CASE WHEN $finished THEN ${sql.frag(NOW)} END) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     set_labels_in(row.n, input.labels)?
     log_in(row.n, actor, "created", .None, .None)?
@@ -356,8 +357,6 @@ priv fn create_issue_in(actor: str, input: NewIssue) -> Issue needs { sql.Db } f
 
 @derive(sql.Row)
 priv struct NumberRow { n: i64 }
-
-priv fn is_finished(status: str) -> bool { status == "done" || status == "canceled" }
 
 priv fn set_labels_in(id: i64, names: [str]) needs { sql.Db } fails { Error } {
     run_in(sql"DELETE FROM issue_labels WHERE issue_id = $id")?
@@ -411,11 +410,11 @@ priv fn update_issue_in(actor: str, identifier: str, patch: IssuePatch) -> Issue
     }
     match patch.status {
         .Set(value) => {
-            let status = one_of("status", value, STATUSES)?
+            let status = status_in(value)?
             run_in(sql"UPDATE issues SET status = $status WHERE id = $id")?
-            if is_finished(status) && !is_finished(before.status) {
-                run_in(sql"UPDATE issues SET completed_at = ${sql.frag(NOW)} WHERE id = $id")?
-            } else if !is_finished(status) {
+            if finishes_in(status)? {
+                run_in(sql"UPDATE issues SET completed_at = COALESCE(completed_at, ${sql.frag(NOW)}) WHERE id = $id")?
+            } else {
                 run_in(sql"UPDATE issues SET completed_at = NULL WHERE id = $id")?
             }
         }

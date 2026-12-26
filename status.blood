@@ -1,0 +1,180 @@
+/// The statuses issues move through. People can name them as they like, because a status's kind
+/// alone decides whether an issue is waiting, under way or finished.
+///
+/// Issues, history and agents refer to a status by its key, which is its name in lower case with
+/// underscores: "In review" is `in_review`.
+namespace ptrack
+
+pub const STATUS_KINDS: [str; 5] = ["backlog", "unstarted", "started", "completed", "canceled"]
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Status { pub id: i64, pub key: str, pub name: str, pub kind: str, pub issues: i64 }
+
+/// Changes to a status. `position` counts from 0 among the statuses of the same kind.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct StatusPatch {
+    pub name: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub position: Option<u64> = .None
+}
+
+/// Every status, in the order work moves through them.
+pub fn list_statuses() -> Vec<Status> needs { sql.Db } fails { Error } {
+    sql"SELECT s.id, s.key, s.name, s.kind, (SELECT count(*) FROM issues i WHERE i.status = s.key) AS issues FROM statuses s ORDER BY CASE s.kind WHEN 'backlog' THEN 0 WHEN 'unstarted' THEN 1 WHEN 'started' THEN 2 WHEN 'completed' THEN 3 ELSE 4 END, s.position, s.id".query_as<Status>() catch { e => fail storage(e) }
+}
+
+/// The key for a status name, or an empty string when nothing in the name can be used.
+priv fn status_key(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128 {
+            if gap && out.len() > 0 { out.push_byte('_') }
+            gap = false
+            out.push_byte(c)
+        } else {
+            gap = true
+        }
+    }
+    std.text.from_utf8(out.view_of().to_vec()) ?? ""
+}
+
+/// Checks a status given by key or by name and returns its key.
+priv fn status_in(value: str) -> str needs { sql.Db } fails { Error } {
+    let key = status_key(value)
+    let known: Vec<str> = []
+    for s in list_statuses()? {
+        if s.key == key { return key }
+        known.push(s.key.clone())
+    }
+    fail invalid("Unknown status \"$value\". Use one of: ${join(known) ?? ""}.")
+}
+
+/// Where an issue starts when nobody says.
+priv fn first_status_in() -> str needs { sql.Db } fails { Error } {
+    sql"SELECT key FROM statuses WHERE kind = 'unstarted' ORDER BY position, id LIMIT 1".scalar<str>() catch { e => fail storage(e) }
+}
+
+priv fn finishes_in(key: str) -> bool needs { sql.Db } fails { Error } {
+    let n = sql"SELECT count(*) FROM statuses WHERE key = $key AND kind IN ('completed', 'canceled')".scalar<i64>() catch { e => fail storage(e) }
+    n > 0
+}
+
+priv fn status_by_id_in(id: i64) -> Status needs { sql.Db } fails { Error } {
+    for s in list_statuses()? { if s.id == id { return s.clone() } }
+    fail not_found("That status no longer exists.")
+}
+
+priv fn new_status_key(name: str) -> str fails { Error } {
+    let key = status_key(name)
+    if key.is_empty() { fail invalid("A status name needs at least one letter or number.") }
+    key
+}
+
+pub fn create_status(name: str, kind: str) -> Status needs { sql.Db } fails { Error } {
+    let label = clean("A status name", name, MAX_NAME)?
+    let sort = one_of("kind of status", kind, STATUS_KINDS)?
+    let tx = begin()?
+    errdefer rollback(tx)
+    let made = provide { sql.InTx(tx) } { insert_status_in(label, sort)? }
+    commit(tx)?
+    made
+}
+
+/// The position after the last status of a kind.
+priv fn next_place_in(kind: str) -> i64 needs { sql.Db } fails { Error } {
+    sql"SELECT COALESCE(MAX(position), -1) + 1 FROM statuses WHERE kind = $kind".scalar<i64>() catch { e => fail storage(e) }
+}
+
+priv fn insert_status_in(name: str, kind: str) -> Status needs { sql.Db } fails { Error } {
+    let key = new_status_key(name)?
+    let place = next_place_in(kind)?
+    sql"INSERT INTO statuses(key, name, kind, position) VALUES($key, $name, $kind, $place) RETURNING id, key, name, kind, 0 AS issues".returning_one<Status>() catch {
+        sql.Error.UniqueViolation => fail Error.Conflict { message: "There is already a status named \"$name\"." }
+        e => fail storage(e)
+    }
+}
+
+/// New issues, work in progress and finished work each need a status to go to.
+priv fn check_not_last_in(s: Status) needs { sql.Db } fails { Error } {
+    if s.kind == "backlog" || s.kind == "canceled" { return }
+    let kind = s.kind.clone()
+    let same = sql"SELECT count(*) FROM statuses WHERE kind = $kind".scalar<i64>() catch { e => fail storage(e) }
+    if same < 2 { fail Error.Conflict { message: "\"${s.name}\" is the only ${s.kind} status. Add another one first." } }
+}
+
+pub fn change_status(id: i64, patch: StatusPatch) -> Status needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    let out = provide { sql.InTx(tx) } { change_status_in(id, patch)? }
+    commit(tx)?
+    out
+}
+
+priv fn change_status_in(id: i64, patch: StatusPatch) -> Status needs { sql.Db } fails { Error } {
+    let now = status_by_id_in(id)?
+    if patch.name is .Some(raw) {
+        let name = clean("A status name", raw, MAX_NAME)?
+        let key = new_status_key(name)?
+        let old = now.key.clone()
+        let _ = sql"UPDATE statuses SET name = $name, key = $key WHERE id = $id".exec() catch {
+            sql.Error.UniqueViolation => fail Error.Conflict { message: "There is already a status named \"$name\"." }
+            e => fail storage(e)
+        }
+        if key != old {
+            run_in(sql"UPDATE issues SET status = $key WHERE status = $old")?
+            run_in(sql"UPDATE activity SET old_value = $key WHERE field = 'status' AND old_value = $old")?
+            run_in(sql"UPDATE activity SET new_value = $key WHERE field = 'status' AND new_value = $old")?
+            now.key = key
+        }
+    }
+    if patch.kind is .Some(raw) {
+        let kind = one_of("kind of status", raw, STATUS_KINDS)?
+        if kind != now.kind {
+            check_not_last_in(now)?
+            let place = next_place_in(kind)?
+            run_in(sql"UPDATE statuses SET position = $place, kind = $kind WHERE id = $id")?
+            let key = now.key.clone()
+            if finishes_in(key)? {
+                run_in(sql"UPDATE issues SET completed_at = COALESCE(completed_at, ${sql.frag(NOW)}) WHERE status = $key")?
+            } else {
+                run_in(sql"UPDATE issues SET completed_at = NULL WHERE status = $key")?
+            }
+            now.kind = kind
+        }
+    }
+    if patch.position is .Some(wanted) {
+        let order: Vec<i64> = []
+        for s in list_statuses()? { if s.kind == now.kind && s.id != id { order.push(s.id) } }
+        let at = if wanted < order.len() { wanted } else { order.len() }
+        order.insert(at, id) ?? ()
+        for i in 0..order.len() {
+            let (which, place) = (order[i], i.to_i64())
+            run_in(sql"UPDATE statuses SET position = $place WHERE id = $which")?
+        }
+    }
+    status_by_id_in(id)?
+}
+
+/// Deletes a status. If issues still have it, `move_to` says which status they get instead.
+pub fn delete_status(actor: str, id: i64, move_to: Option<str>) needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    provide { sql.InTx(tx) } {
+        let old = status_by_id_in(id)?
+        check_not_last_in(old)?
+        if old.issues > 0 {
+            let .Some(wanted) = move_to else { fail Error.Conflict { message: "${old.issues} issues still have the status \"${old.name}\". Choose where to move them." } }
+            let target = status_in(wanted)?
+            if target == old.key { fail invalid("Choose a different status to move the issues to.") }
+            for i in list_issues(IssueFilter { status: [old.key.clone()] })? {
+                let _ = update_issue_in(actor, i.identifier, IssuePatch { status: .Set(target.clone()) })?
+            }
+        }
+        run_in(sql"DELETE FROM statuses WHERE id = $id")?
+    }
+    commit(tx)?
+}

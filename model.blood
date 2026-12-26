@@ -22,7 +22,6 @@ pub fn Error.message(e: Error) -> str {
     }
 }
 
-pub const STATUSES: [str; 6] = ["backlog", "todo", "in_progress", "in_review", "done", "canceled"]
 pub const PRIORITIES: [str; 5] = ["none", "urgent", "high", "medium", "low"]
 pub const RELATION_KINDS: [str; 4] = ["blocks", "blocked_by", "related", "duplicate_of"]
 
@@ -106,6 +105,7 @@ pub struct Workspace {
     pub users: Vec<Named>
     pub projects: Vec<Named>
     pub labels: Vec<Named>
+    pub statuses: Vec<Status>
     pub issues: Vec<Issue>
 }
 

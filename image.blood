@@ -1,0 +1,52 @@
+/// Images in descriptions and comments. They live in the database, so one file holds everything
+/// and every backup is complete. Text refers to one as `![name](/images/ID)`.
+namespace ptrack
+
+pub const MAX_IMAGE: u64 = 20_971_520
+/// Agents get images inside a message, where model APIs refuse anything much bigger.
+priv const MAX_SHOWN_IMAGE: u64 = 3_500_000
+
+@derive(sql.Row)
+pub struct StoredImage { pub mime: str, pub data: Vec<u8> }
+
+@derive(std.Json, Eq, Show)
+pub struct NewImage { pub url: str }
+
+/// What kind of image `data` is, judged by its first bytes. Only formats that can't carry scripts
+/// are accepted, because ptrack serves them from its own address.
+pub fn image_type(data: [u8]) -> Option<str> {
+    if data.len() < 12 { return .None }
+    if data[0] == 137 && data[1..6] == b"PNG\r\n" { return .Some("image/png") }
+    if data[0] == 255 && data[1] == 216 && data[2] == 255 { return .Some("image/jpeg") }
+    if data[..4] == b"GIF8" { return .Some("image/gif") }
+    if data[..4] == b"RIFF" && data[8..12] == b"WEBP" { return .Some("image/webp") }
+    .None
+}
+
+/// Stores an image and returns its id. `source` is the address it was copied from, if any.
+pub fn add_image(data: [u8], source: Option<str>) -> str needs { sql.Db, std.sys.Random } fails { Error } {
+    if data.len() > MAX_IMAGE { fail invalid("That image is too big. The limit is 20 MB.") }
+    let .Some(mime) = image_type(data) else { fail invalid("That isn't an image ptrack can show. Use PNG, JPEG, GIF or WebP.") }
+    // The id is random so that it can't be guessed.
+    let id = random_hex(16)?
+    let bytes = data.to_vec()
+    run_in(sql"INSERT INTO images(id, mime, source, created_at, data) VALUES($id, $mime, $source, ${sql.frag(NOW)}, $bytes)")?
+    id
+}
+
+/// Reads an image by id or by its address in ptrack.
+pub fn read_image(name: str) -> StoredImage needs { sql.Db } fails { Error } {
+    let id = name.trim()
+    if (try id.find("/images/")).ok() is .Some(at) { id = id[at + 8..].clone() }
+    let found = sql"SELECT mime, data FROM images WHERE id = $id".query_opt<StoredImage>() catch { e => fail storage(e) }
+    match move found {
+        .Some(image) => image,
+        .None => fail not_found("There is no image \"$name\"."),
+    }
+}
+
+/// Removes images that no issue or comment mentions. New ones are left alone for a week, because
+/// they may be part of something still being written.
+pub fn sweep_images() needs { sql.Db } fails { Error } {
+    run_in(sql"DELETE FROM images WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days') AND NOT EXISTS (SELECT 1 FROM issues WHERE instr(description, images.id) > 0) AND NOT EXISTS (SELECT 1 FROM comments WHERE instr(body, images.id) > 0)")?
+}

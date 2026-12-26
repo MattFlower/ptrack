@@ -187,13 +187,15 @@ test "other websites cannot reach the web API" {
 }
 
 test "every MCP tool in the catalog runs" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let calls: Vec<(str, str)> = [
             ("get_workspace", "{}"),
             ("create_person", r#"{"name":"Grace"}"#),
             ("create_project", r#"{"name":"Launch"}"#),
             ("create_label", r#"{"name":"Docs"}"#),
+            ("create_status", r#"{"name":"Blocked","kind":"backlog"}"#),
+            ("add_image", r#"{"data":"iVBORw0KGgoAAAAA"}"#),
             ("create_team", r#"{"key":"WEB","name":"Website"}"#),
             ("create_issue", r#"{"title":"One","assignee":"Grace","project":"Launch","labels":["Docs"]}"#),
             ("create_issue", r#"{"title":"Two"}"#),
@@ -208,7 +210,7 @@ test "every MCP tool in the catalog runs" {
         for c in calls { let _ = call_tool("claude", c.0, c.1)? }
         let catalog = tool_catalog()?
         for t in catalog.tools() {
-            assert calls.any({ c => c.0 == t.name })
+            assert t.name == "view_image" || calls.any({ c => c.0 == t.name })
         }
         assert get_issue("PT-1")?.comments[0].author == "claude"
         assert (try call_tool("claude", "list_issues", r#"{"asignee":"Grace"}"#)) is .Err(Error.Invalid { .. })
@@ -216,7 +218,7 @@ test "every MCP tool in the catalog runs" {
 }
 
 test "MCP lists say when there are more issues" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let _ = quick("A")?
         let _ = quick("B")?
@@ -253,30 +255,41 @@ layer LinearApi.Sample: LinearApi {
             else if body.contains("users(") { r#"{"id":"u1","name":"Sam Lee","displayName":"sam"},{"id":"u2","name":"Sam Lee","displayName":"sam2"}"# }
             else if body.contains("projects(") { r##"{"id":"p1","name":"Launch","color":"#112233"}"## }
             else if body.contains("issueLabels(") { r##"{"id":"l1","name":"Bug","color":"#ff0000","parent":null},{"id":"l2","name":"API","color":"#00ff00","parent":{"name":"Area"}}"## }
-            else if body.contains("comments(") { r#"{"body":"second","createdAt":"2025-01-03T00:00:00.000Z","editedAt":null,"issue":{"id":"i1"},"user":null,"externalUser":null,"botActor":{"name":"GitHub"}},{"body":"first ![](https://uploads.linear.app/x)","createdAt":"2025-01-02T00:00:00.000Z","editedAt":null,"issue":{"id":"i1"},"user":{"id":"u2"},"externalUser":null,"botActor":null},{"body":"on a project","createdAt":"2025-01-02T00:00:00.000Z","editedAt":null,"issue":null,"user":null,"externalUser":null,"botActor":null}"# }
+            else if body.contains("comments(") { r#"{"body":"second","createdAt":"2025-01-03T00:00:00.000Z","editedAt":null,"issue":{"id":"i1"},"user":null,"externalUser":null,"botActor":{"name":"GitHub"}},{"body":"first ![](https://uploads.linear.app/w/shot) ![](https://uploads.linear.app/w/lost)","createdAt":"2025-01-02T00:00:00.000Z","editedAt":null,"issue":{"id":"i1"},"user":{"id":"u2"},"externalUser":null,"botActor":null},{"body":"on a project","createdAt":"2025-01-02T00:00:00.000Z","editedAt":null,"issue":null,"user":null,"externalUser":null,"botActor":null}"# }
             else if body.contains("issueRelations(") { r#"{"kind":"blocks","issue":{"id":"i1"},"relatedIssue":{"id":"i2"}},{"kind":"similar","issue":{"id":"i1"},"relatedIssue":{"id":"i2"}}"# }
             else if body.contains("attachments(") { r#"{"title":"PR [1]","url":"https://example.com/1","issue":{"id":"i1"}}"# }
-            else if body.contains(r#""after":"next""#) { r#"{"id":"i1","number":7,"title":"Parent","description":"Text","priority":1,"estimate":2.5,"dueDate":"2025-02-01","sortOrder":-3.5,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-05T00:00:00.000Z","completedAt":null,"canceledAt":null,"trashed":null,"labelIds":["l1","l2"],"team":{"id":"t1"},"state":{"name":"Code Review","kind":"started"},"assignee":{"id":"u1"},"creator":{"id":"u2"},"project":{"id":"p1"},"parent":null},{"id":"i3","number":1,"title":"Trash","priority":0,"sortOrder":1,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-01T00:00:00.000Z","trashed":true,"labelIds":[],"team":{"id":"t1"},"state":{"name":"Todo","kind":"unstarted"}}"# }
+            else if body.contains(r#""after":"next""#) { r#"{"id":"i1","number":7,"title":"Parent","description":"See [ENG-9](https://linear.app/acme/issue/ENG-9/child), [the child](<https://linear.app/acme/issue/ENG-9/child>) and https://linear.app/acme/issue/ENG-9/child.\n\n![shot.png](https://uploads.linear.app/w/shot?signature=abc)\n\n[plan.pdf](https://uploads.linear.app/w/plan) https://linear.app/acme/issue/ENG-404/gone","priority":1,"estimate":2.5,"dueDate":"2025-02-01","sortOrder":-3.5,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-05T00:00:00.000Z","completedAt":null,"canceledAt":null,"trashed":null,"labelIds":["l1","l2"],"team":{"id":"t1"},"state":{"name":"Code Review","kind":"started"},"assignee":{"id":"u1"},"creator":{"id":"u2"},"project":{"id":"p1"},"parent":null},{"id":"i3","number":1,"title":"Trash","priority":0,"sortOrder":1,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-01T00:00:00.000Z","trashed":true,"labelIds":[],"team":{"id":"t1"},"state":{"name":"Todo","kind":"unstarted"}}"# }
             else {
                 last = r#""pageInfo":{"hasNextPage":true,"endCursor":"next"}}}}"#
                 r#"{"id":"i2","number":9,"title":"Child","description":null,"priority":0,"estimate":null,"dueDate":null,"sortOrder":2,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-04T00:00:00.000Z","completedAt":"2025-01-04T00:00:00.000Z","canceledAt":null,"trashed":null,"labelIds":[],"team":{"id":"t1"},"state":{"name":"Shipped","kind":"completed"},"assignee":null,"creator":null,"project":null,"parent":{"id":"i1"}},{"id":"i4","number":1,"title":"Other team","priority":0,"sortOrder":1,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-01T00:00:00.000Z","labelIds":[],"team":{"id":"t2"},"state":{"name":"Todo","kind":"unstarted"}}"#
             }
         "{\"data\":{\"page\":{\"nodes\":[$nodes],$last"
     }
+
+    fn download(url: str) -> Vec<u8> fails { Error } {
+        match url {
+            "https://uploads.linear.app/w/shot" => PNG.to_vec(),
+            "https://uploads.linear.app/w/plan" => b"%PDF-1.7 not an image".to_vec(),
+            _ => fail not_found("404"),
+        }
+    }
 }
 
 test "a Linear import keeps identifiers, dates, people, links and comments" {
-    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, LinearApi.Sample } {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
         let data = read_linear()?
         let trial = import_linear(data, [], true)?
         assert trial.issues == 3
+        assert trial.images == 1 && trial.left.len() == 2
         assert list_issues(IssueFilter {})?.is_empty()
+        assert sql"SELECT count(*) FROM images".scalar<i64>()? == 0 && list_statuses()?.len() == 6
 
         let done = import_linear(data, ["eng"], false)?
-        assert done.issues == 2 && done.comments == 2 && done.links == 1 && done.deleted == 1 && done.files == 1
+        assert done.issues == 2 && done.comments == 2 && done.links == 1 && done.deleted == 1 && done.images == 1 && done.left.len() == 2
+        assert done.statuses == ["Shipped", "Code Review"]
         let top = get_issue("ENG-7")?
-        assert top.issue.status == "in_review"
+        assert top.issue.status == "code_review"
         assert top.issue.priority == "urgent"
         assert top.issue.assignee == .Some("Sam Lee")
         assert top.issue.project == .Some("Launch")
@@ -285,6 +298,13 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
         assert top.issue.created_at == "2025-01-01T00:00:00.000Z"
         assert top.issue.updated_at == "2025-01-05T00:00:00.000Z"
         assert top.issue.description.contains("[PR (1)](https://example.com/1)")
+        assert top.issue.description.starts_with("See ENG-9, the child (ENG-9) and ENG-9.\n\n![shot.png](/images/")
+        assert top.issue.description.contains("[plan.pdf](https://uploads.linear.app/w/plan) https://linear.app/acme/issue/ENG-404/gone")
+        // One file used twice is stored once.
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        assert top.issue.description.contains("(/images/$copy)")
+        assert top.comments[0].body == "first ![](/images/$copy) ![](https://uploads.linear.app/w/lost)"
+        assert read_image("/images/$copy")?.data == PNG.to_vec()
         assert top.comments[0].author == "Sam Lee (sam2)"
         assert top.comments[1].author == "GitHub"
         assert top.activity[0].actor == "Sam Lee (sam2)"
@@ -303,7 +323,7 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
 }
 
 test "a Linear import stops when an identifier is already taken" {
-    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, LinearApi.Sample } {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
         let _ = create_team("OPS", "Mine")?
         let _ = create_issue("ada", NewIssue { title: "Mine", team: .Some("OPS") })?
@@ -322,7 +342,7 @@ test "nothing but the page and the sign-in is open to strangers" {
             assert send("", .Get, "/api/session", "").body_text()? == r#"{"me":null,"logins":true}"#
             for i in 0..ROUTES.len() {
                 let (method, path) = ROUTES[i]
-                let open = !path.starts_with("/api") && path != "/mcp"
+                let open = !path.starts_with("/api") && !path.starts_with("/images") && path != "/mcp"
                 if path == "/api/session" && method != .Delete { continue }
                 let got = send("", method, path.replace("{id}", "1").replace("{kind}", "labels"), "{}").status
                 assert got == (if open { 200 } else { 401 })
@@ -479,4 +499,128 @@ test "login commands are parsed" {
     assert parse_args(["user", "list"])?.mode == .UserList
     assert (try parse_args(["user", "add"])).is_err()
     assert (try parse_args(["user", "promote", "x"])).is_err()
+}
+
+/// As much of a PNG file as ptrack looks at.
+priv const PNG: [u8; 12] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]
+
+priv fn status_keys() -> Vec<str> needs { sql.Db } fails { Error } { [s.key.clone() for s in list_statuses()?] }
+
+test "statuses can be added, renamed, moved and deleted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        provide { Web([]) } {
+            assert status_keys()? == ["backlog", "todo", "in_progress", "in_review", "done", "canceled"]
+            let made = send(me, .Post, "/api/statuses", r#"{"name":"Blocked","kind":"backlog"}"#)
+            assert made.status == 201
+            let blocked = made.json<Status>()?
+            assert blocked.key == "blocked" && list_statuses()?[1].name == "Blocked"
+            assert send(me, .Post, "/api/statuses", r#"{"name":"BLOCKED!","kind":"started"}"#).status == 409
+            assert send(me, .Post, "/api/statuses", r#"{"name":"!!","kind":"started"}"#).status == 422
+            assert send(me, .Post, "/api/statuses", r#"{"name":"QA","kind":"testing"}"#).status == 422
+
+            // Issues take a status by key or by name, and follow a rename with their history.
+            let _ = quick("Stuck")?
+            let _ = update_issue("ada", "PT-1", IssuePatch { status: .Set("Blocked") })?
+            assert send(me, .Patch, "/api/statuses/${blocked.id}", r#"{"name":"On hold"}"#).json<Status>()?.key == "on_hold"
+            let detail = get_issue("PT-1")?
+            assert detail.issue.status == "on_hold"
+            assert detail.activity[1].new_value == .Some("on_hold")
+            assert list_issues(IssueFilter { status: ["on hold"] })?.len() == 1
+            assert (try update_issue("ada", "PT-1", IssuePatch { status: .Set("blocked") })) is .Err(Error.Invalid { .. })
+
+            // The kind decides whether an issue is finished.
+            let _ = change_status(blocked.id, StatusPatch { kind: .Some("completed") })?
+            assert get_issue("PT-1")?.issue.completed_at is .Some(_)
+            let _ = change_status(blocked.id, StatusPatch { kind: .Some("started") })?
+            assert get_issue("PT-1")?.issue.completed_at is .None
+
+            let _ = change_status(blocked.id, StatusPatch { position: .Some(0) })?
+            assert status_keys()? == ["backlog", "todo", "on_hold", "in_progress", "in_review", "done", "canceled"]
+            let _ = change_status(blocked.id, StatusPatch { position: .Some(9) })?
+            assert status_keys()?[4] == "on_hold"
+
+            // A status in use needs somewhere for its issues to go.
+            let path = "/api/statuses/${blocked.id}"
+            assert send(me, .Delete, path, "").status == 409
+            assert send(me, .Delete, "$path?move_to=on_hold", "").status == 422
+            assert send(me, .Delete, "$path?move_to=done", "").status == 200
+            assert get_issue("PT-1")?.issue.status == "done" && get_issue("PT-1")?.issue.completed_at is .Some(_)
+            assert send(me, .Delete, path, "").status == 404
+
+            // There is always a way to start and finish.
+            for s in list_statuses()? {
+                if s.key == "todo" || s.key == "done" {
+                    assert (try delete_status("ada", s.id, .Some("in_progress"))) is .Err(Error.Conflict { .. })
+                    assert (try change_status(s.id, StatusPatch { kind: .Some("backlog") })) is .Err(Error.Conflict { .. })
+                }
+            }
+            assert send(me, .Get, "/api/workspace", "").body_text()?.contains(r#""statuses":[{"id":1,"key":"backlog""#)
+        }
+    }
+}
+
+test "new issues start in the first unstarted status" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let ready = create_status("Ready", "unstarted")?
+        assert quick("A")?.status == "todo"
+        let _ = change_status(ready.id, StatusPatch { position: .Some(0) })?
+        assert quick("B")?.status == "ready"
+    }
+}
+
+test "images are stored once uploaded and shown only to people who are signed in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let key = create_key(session_caller(me)?, "agent")?.key
+        provide { Web([]) } {
+            let post = http.TestReq.post("/api/images").host("localhost").body_bytes(PNG)
+            assert http.call_req(post.clone()).status == 401
+            let made = http.call_req(post.header("Cookie", "ptrack_session=$me"))
+            assert made.status == 201
+            let url = made.json<NewImage>()?.url
+            assert url.len() == 40
+
+            let shown = send(me, .Get, url, "")
+            assert shown.status == 200 && shown.body.view_of() == PNG
+            assert shown.header("content-type") == .Some("image/png")
+            assert (shown.header("cache-control") ?? "").contains("immutable")
+            assert shown.header("x-content-type-options") == .Some("nosniff")
+            assert send("", .Get, url, "").status == 401
+            let lost = send(me, .Get, "/images/0123", "")
+            assert lost.status == 404 && lost.header("cache-control") == .Some("no-store")
+
+            // A script dressed up as a picture is refused.
+            for bad in ["<svg xmlns='http://www.w3.org/2000/svg'/>", "<html><script>1</script>", ""] {
+                assert http.call_req(http.TestReq.post("/api/images").host("localhost").body_text(bad).header("Content-Type", "image/png").bearer(key)).status == 422
+            }
+
+            // An agent sees the picture itself.
+            let ask = http.TestReq.post("/mcp").host("mini").bearer(key)
+            let view = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"view_image\",\"arguments\":{\"image\":\"$url\"}}}"
+            let seen = http.call_req(ask.clone().body_json(view)).body_text()?
+            assert seen.contains(r#""type":"image""#) && seen.contains("iVBORw0KGgoAAAAA") && seen.contains("image/png")
+            assert http.call_req(ask.clone().body_json(view.replace(url, "/images/nope"))).body_text()?.contains(r#""isError":true"#)
+        }
+    }
+}
+
+test "images nobody uses are removed after a week" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let used = add_image(PNG, .None)?
+        let said = add_image(PNG, .None)?
+        let lost = add_image(PNG, .None)?
+        let _ = create_issue("ada", NewIssue { title: "A", description: .Some("![](/images/$used)") })?
+        let _ = add_comment("ada", "PT-1", "![](/images/$said)")?
+        sweep_images()?
+        assert read_image(lost)?.mime == "image/png"
+        run_in(sql"UPDATE images SET created_at = '0001-01-01T00:00:00.000Z'")?
+        sweep_images()?
+        assert (try read_image(lost)) is .Err(Error.NotFound { .. })
+        assert read_image(used)?.mime == "image/png" && read_image(said)?.mime == "image/png"
+    }
 }

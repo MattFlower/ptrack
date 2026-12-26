@@ -16,6 +16,8 @@ priv struct TeamBody { key: str, name: str }
 @derive(std.Json)
 priv struct NamedBody { name: str, color: Option<str> = .None }
 @derive(std.Json)
+priv struct StatusBody { name: str, kind: str }
+@derive(std.Json)
 priv struct SignInBody { name: str, password: str }
 @derive(std.Json)
 priv struct PasswordBody { current: str, password: str }
@@ -25,7 +27,7 @@ priv struct SessionInfo { me: Option<str>, logins: bool }
 
 priv const COOKIE: str = "ptrack_session"
 
-priv const ROUTES: [(http.Method, str); 30] = [
+priv const ROUTES: [(http.Method, str); 35] = [
     (.Get, "/"),
     (.Get, "/app.css"),
     (.Get, "/app.js"),
@@ -56,13 +58,27 @@ priv const ROUTES: [(http.Method, str); 30] = [
     (.Post, "/api/keys"),
     (.Delete, "/api/keys/{id}"),
     (.Post, "/mcp"),
+    (.Post, "/api/statuses"),
+    (.Patch, "/api/statuses/{id}"),
+    (.Delete, "/api/statuses/{id}"),
+    (.Post, "/api/images"),
+    (.Get, "/images/{id}"),
 ]
+
+/// The most a request may carry, for the routes that take images. MCP sends them as base64.
+priv fn body_limit(route: u64) -> Option<u64> {
+    match route {
+        29 => .Some(MAX_IMAGE / 3 * 4 + 65536),
+        33 => .Some(MAX_IMAGE),
+        _ => .None,
+    }
+}
 
 /// Serves ptrack. Besides localhost it answers browsers under the names in `hosts`.
 pub layer Web(hosts: Vec<str>): http.App needs { sql.Db, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..ROUTES.len() {
-            b.add(ROUTES[i].0, ROUTES[i].1, i.to_u32())?
+            b.add(ROUTES[i].0, ROUTES[i].1, i.to_u32(), http.RoutePolicy { max_body: body_limit(i) })?
         }
     }
 
@@ -80,8 +96,10 @@ pub layer Web(hosts: Vec<str>): http.App needs { sql.Db, std.sys.Random } {
             Error.Denied { message } => failure(401, message).with_header("WWW-Authenticate", "Bearer")
             Error.Storage { message } => failure(500, message)
         }
+        // An image never changes, and the page draws it again after every refresh.
+        let keep = req.route_id() == 34 && answer.status == 200
         answer
-            .with_header("Cache-Control", "no-store")
+            .with_header("Cache-Control", if keep { "private, max-age=31536000, immutable" } else { "no-store" })
             .with_header("X-Content-Type-Options", "nosniff")
             .with_header("Referrer-Policy", "no-referrer")
             .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
@@ -147,6 +165,13 @@ priv fn id_param(req: http.Request, at: u64) -> i64 fails { Error } {
         std.Malformed { .. } => fail invalid("That id isn't a number."),
         std.Overflow => fail invalid("That id isn't a number."),
     }
+}
+
+priv fn query_param(req: http.Request, name: str) -> Option<str> fails { Error } {
+    let raw = std.text.from_utf8(req.query().to_vec()) ?? ""
+    let pairs = http.parse_query_pairs(raw) catch { _ => fail invalid("That address isn't valid.") }
+    for p in pairs { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
 }
 
 priv fn kind_param(req: http.Request) -> NamedKind fails { Error } {
@@ -233,6 +258,18 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
                 .Some(bytes) => http.Response.bytes(200, move bytes).with_content_type("application/json"),
                 .None => http.Response.empty(202),
             }
+        }
+        30 => {
+            let input = body<StatusBody>(req)?
+            http.Response.json(201, create_status(input.name, input.kind)?)
+        }
+        31 => http.Response.json(200, change_status(id_param(req, 0)?, body<StatusPatch>(req)?)?),
+        32 => { delete_status(me, id_param(req, 0)?, query_param(req, "move_to")?)?; done() }
+        33 => http.Response.json(201, NewImage { url: "/images/${add_image(req.body_bytes(), .None)?}" }),
+        34 => {
+            let image = read_image(text_param(req, 0))?
+            let kind = image.mime.clone()
+            http.Response.bytes(200, move image.data).with_content_type(kind)
         }
         _ => fail not_found("There is nothing at this address."),
     }

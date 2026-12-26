@@ -211,6 +211,7 @@ pub fn main() -> u8 {
                             defer { std.sys.Net.close(move listener) ?? () }
                             let signals = std.sys.Signals.open([.Int, .Term])?
                             defer signals.close() ?? ()
+                            sweep_images()?
                             std.sys.Stdio.eprintln("ptrack is running at http://localhost:$port (database: $path)")
                             if !has_logins()? { std.sys.Stdio.eprintln("Nobody can sign in yet. Make a login with: ptrack user add NAME") }
                             provide { Web(hosts) } {

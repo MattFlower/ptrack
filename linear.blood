@@ -2,12 +2,15 @@
 ///
 /// Everything is read first and then written in one transaction, so an import either happens
 /// completely or not at all. Linear ids are remembered: a later run adds what is new and leaves
-/// issues that were already imported as they are in ptrack.
+/// issues that were already imported as they are in ptrack, except that it tries again to copy
+/// images it couldn't copy before.
 namespace ptrack
 
-/// Sends one GraphQL request body to Linear and returns the response body.
 pub service LinearApi {
+    /// Sends one GraphQL request body to Linear and returns the response body.
     fn send(body: str) -> str fails { Error }
+    /// Downloads a file that Linear stores.
+    fn download(url: str) -> Vec<u8> fails { Error }
 }
 
 /// Talks to Linear through `curl`, because Blood's own TLS is not audited yet. The key goes in on
@@ -29,6 +32,28 @@ pub layer LinearApi.Curl(key: str): LinearApi needs { std.sys.Process } {
         }
         if out.stdout.is_empty() { fail Error.Storage { message: "Couldn't reach Linear. ${out.stderr.trim()}" } }
         out.stdout.clone()
+    }
+
+    fn download(url: str) -> Vec<u8> fails { Error } {
+        // The key must never go to another site. If Linear redirects, curl drops the header.
+        if !url.starts_with(LINEAR_FILES) { fail invalid("That file isn't stored by Linear.") }
+        let cmd = std.sys.command("curl")
+        for a in ["-q", "--silent", "--show-error", "--fail", "--globoff", "--location", "--max-redirs", "3", "--proto", "=https", "--max-time", "120", "--retry", "4", "--max-filesize", "$MAX_IMAGE", "--config", "-", url.clone()] {
+            std.sys.arg(mut cmd, a)
+        }
+        let data = std.bytes.Bytes.new()
+        let end = try {
+            let child = std.sys.spawn_stdin(cmd)?
+            let _ = (try child.write_all("header = \"Authorization: $key\"\n")).ok()
+            child.close_stdin()
+            // If reading fails, curl can't finish either, and says so when it is closed.
+            while ((try child.read_some(mut data)).ok() ?? 0) > 0 {}
+            std.sys.PipeChild.close(move child)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Error.Storage { message: "curl failed: ${std.text.show(kind)}" }
+        }
+        if !(end.status is .Code { code } && code == 0) { fail Error.Storage { message: end.stderr.trim() } }
+        data.view_of().to_vec()
     }
 }
 
@@ -185,20 +210,193 @@ pub struct ImportSummary {
     pub deleted: u64 = 0
     pub comments: u64 = 0
     pub links: u64 = 0
-    /// Issues and comments that point at files stored by Linear.
-    pub files: u64 = 0
-    /// How each Linear status was translated, such as `QA -> in_progress`.
+    pub images: u64 = 0
+    /// Files that stay in Linear, each with the reason.
+    pub left: Vec<str> = []
+    /// Names of the statuses the import had to add.
     pub statuses: Vec<str> = []
 }
 
-priv fn linear_status(state: LinearState) -> str {
-    match state.kind {
+/// Finds the status with the same name as Linear's, or adds it.
+priv fn ensure_status_in(state: LinearState, mut added: Vec<str>) -> str needs { sql.Db } fails { Error } {
+    let kind = match state.kind {
         "triage" | "backlog" => "backlog",
-        "started" => if std.text.ascii_lower_str(state.name).contains("review") { "in_review" } else { "in_progress" },
-        "completed" => "done",
         "canceled" | "duplicate" => "canceled",
-        _ => "todo",
+        "started" | "completed" => state.kind.clone(),
+        _ => "unstarted",
     }
+    let name = tidy(state.name, MAX_NAME, kind)
+    if status_key(name).is_empty() { name = kind.clone() }
+    let key = status_key(name)
+    for s in list_statuses()? { if s.key == key { return key } }
+    let made = insert_status_in(name, kind)?
+    added.push(made.name.clone())
+    made.key
+}
+
+// ---- Files and links inside texts ----
+
+priv const LINEAR_FILES: str = "https://uploads.linear.app/"
+priv const LINEAR_SITE: str = "https://linear.app/"
+
+/// The length of the address that `text` starts with.
+priv fn url_len(text: str) -> u64 {
+    let n: u64 = 0
+    while n < text.len() {
+        let c = text.byte(n)
+        if c <= ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\\' { break }
+        n += 1
+    }
+    // Punctuation at the end belongs to the sentence.
+    while n > 0 {
+        let c = text.byte(n - 1)
+        if c != '.' && c != ',' && c != ';' && c != ':' && c != '!' && c != '?' && c != '*' && c != '_' { break }
+        n -= 1
+    }
+    n
+}
+
+/// The address without its query, which only holds a signature that expires.
+priv fn file_address(url: str) -> str { url[..url.find("?") ?? url.len()].clone() }
+
+/// Adds every file stored by Linear that `text` mentions to `into`, once.
+priv fn find_files(text: str, mut into: Vec<str>) {
+    let from: u64 = 0
+    while (try text[from..].find(LINEAR_FILES)).ok() is .Some(skip) {
+        let at = from + skip
+        let end = at + url_len(text[at..])
+        let file = file_address(text[at..end])
+        if !into.contains(file) { into.push(file) }
+        from = end
+    }
+}
+
+/// Points files that were copied at their copies.
+priv fn use_copies(text: str, copies: Map<str, str>) -> str {
+    let out = ""
+    let from: u64 = 0
+    while (try text[from..].find(LINEAR_FILES)).ok() is .Some(skip) {
+        let at = from + skip
+        let end = at + url_len(text[at..])
+        out.push(text[from..at])
+        match copies.get_cloned(file_address(text[at..end])) {
+            .Some(id) => out.push("/images/$id"),
+            .None => out.push(text[at..end]),
+        }
+        from = end
+    }
+    out.push(text[from..])
+    out
+}
+
+/// Turns links to Linear issues that ptrack has into plain identifiers, which ptrack links itself.
+priv fn use_identifiers_in(text: str) -> str needs { sql.Db } fails { Error } {
+    let out = ""
+    let from: u64 = 0
+    while (try text[from..].find(LINEAR_SITE)).ok() is .Some(skip) {
+        let at = from + skip
+        let end = at + url_len(text[at..])
+        out.push(text[from..at])
+        from = end
+        let url = text[at..end].clone()
+        let parts = url.split("/")
+        // https: / / linear.app / workspace / issue / ENG-7 / title
+        let name = if parts.len() > 5 && parts[4] == "issue" { parts[5].clone() } else { "" }
+        let known = !name.is_empty()
+        if known {
+            match try issue_id_in(name) {
+                .Ok(_) => {}
+                .Err(Error.Storage { message }) => fail Error.Storage { message }
+                .Err(_) => { known = false }
+            }
+        }
+        if !known {
+            out.push(text[at..end])
+            continue
+        }
+        let closed = false
+        if out.ends_with("<") && text[from..].starts_with(">") {
+            out = out[..out.len() - 1].clone()
+            from += 1
+        }
+        if out.ends_with("](") && text[from..].starts_with(")") {
+            let open = out.len() - 2
+            while open > 0 && out.byte(open) != '[' { open -= 1 }
+            if out.byte(open) == '[' {
+                let label = out[open + 1..out.len() - 2].clone()
+                out = out[..open].clone()
+                from += 1
+                closed = true
+                if label == name || label.starts_with("https://") { out.push(name) } else { out.push("$label ($name)") }
+            }
+        }
+        if !closed { out.push(name) }
+    }
+    out.push(text[from..])
+    out
+}
+
+@derive(sql.Row)
+priv struct TextRow { id: i64, text: str }
+
+/// Imported descriptions and comments that still mention Linear.
+priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails { Error } {
+    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(c.body, 'linear.app/') > 0" }
+        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(i.description, 'linear.app/') > 0" }
+    q.query_as<TextRow>() catch { e => fail storage(e) }
+}
+
+priv fn rewrite_texts_in(copies: Map<str, str>) needs { sql.Db } fails { Error } {
+    for comments in [false, true] {
+        for row in linear_texts_in(comments)? {
+            let (id, text) = (row.id, use_identifiers_in(use_copies(row.text, copies))?)
+            if text == row.text { continue }
+            if comments { run_in(sql"UPDATE comments SET body = $text WHERE id = $id")? } else { run_in(sql"UPDATE issues SET description = $text WHERE id = $id")? }
+        }
+    }
+}
+
+/// Linear ids of issues made by earlier runs, with their ptrack ids.
+priv fn imported_in() -> Map<str, i64> needs { sql.Db } fails { Error } {
+    let out: Map<str, i64> = Map.new()
+    let rows = sql"SELECT source, issue_id FROM imports".query_as<ImportRow>() catch { e => fail storage(e) }
+    for r in rows { out.insert(r.source.clone(), r.issue_id) }
+    out
+}
+
+/// Copies the images that the import needs and says which ptrack image each address became. This
+/// happens before the import's transaction, so that the database isn't locked while downloading.
+/// If the import then fails, a later run uses the same copies, or they are swept away.
+priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, dry_run: bool, mut left: Vec<str>) -> Map<str, str> needs { LinearApi, sql.Db, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let known = imported_in()?
+    let fresh: Set<str> = Set.new()
+    let files: Vec<str> = []
+    for i in data.issues {
+        if !teams.contains(i.team.id) || i.trashed == .Some(true) || known.contains(i.id) { continue }
+        fresh.insert(i.id.clone())
+        find_files(i.description ?? "", mut files)
+    }
+    for c in data.comments { if c.issue is .Some(issue) && fresh.contains(issue.id) { find_files(c.body, mut files) } }
+    for comments in [false, true] { for row in linear_texts_in(comments)? { find_files(row.text, mut files) } }
+
+    let out: Map<str, str> = Map.new()
+    for n in 0..files.len() {
+        let file = files[n].clone()
+        std.sys.Stdio.eprintln("  copying file ${n + 1} of ${files.len()}")
+        let earlier = sql"SELECT id FROM images WHERE source = $file".scalar_opt<str>() catch { e => fail storage(e) }
+        if earlier is .Some(id) { out.insert(file, id); continue }
+        let copied = try {
+            let bytes = LinearApi.download(file)?
+            if !dry_run { add_image(bytes, .Some(file.clone()))? }
+            else if image_type(bytes) is .None { fail invalid("It isn't an image ptrack can show.") }
+            else { "0" }
+        }
+        match copied {
+            .Ok(id) => { out.insert(file, id) }
+            .Err(e) => left.push("$file: ${e.message()}"),
+        }
+    }
+    out
 }
 
 /// Makes a Linear name acceptable to ptrack, which allows one line of limited length.
@@ -222,16 +420,19 @@ priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 n
 
 /// Imports `data`, limited to the teams with these keys unless `only` is empty. A dry run does all
 /// the work and then undoes it, so it reports exactly what a real run would do.
-pub fn import_linear(data: LinearData, only: [str], dry_run: bool) -> ImportSummary needs { sql.Db } fails { Error } {
+pub fn import_linear(data: LinearData, only: [str], dry_run: bool) -> ImportSummary needs { LinearApi, sql.Db, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let teams = wanted_teams(data, only)?
+    let left: Vec<str> = []
+    let copies = copy_images(data, teams, dry_run, mut left)?
     let tx = begin()?
     errdefer rollback(tx)
-    let out = provide { sql.InTx(tx) } { import_linear_in(data, only)? }
+    let out = provide { sql.InTx(tx) } { import_linear_in(data, teams, copies)? }
     if dry_run { rollback(tx) } else { commit(tx)? }
+    out.left = left
     out
 }
 
-priv fn import_linear_in(data: LinearData, only: [str]) -> ImportSummary needs { sql.Db } fails { Error } {
-    let out = ImportSummary {}
+priv fn wanted_teams(data: LinearData, only: [str]) -> Map<str, LinearTeam> fails { Error } {
     let teams: Map<str, LinearTeam> = Map.new()
     for t in data.teams {
         let wanted = only.len() == 0
@@ -241,6 +442,11 @@ priv fn import_linear_in(data: LinearData, only: [str]) -> ImportSummary needs {
     for key in only {
         if !data.teams.any({ t => t.key == std.text.ascii_upper_str(key) }) { fail not_found("Linear has no team with the key \"$key\" that this API key can see.") }
     }
+    teams
+}
+
+priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: Map<str, str>) -> ImportSummary needs { sql.Db } fails { Error } {
+    let out = ImportSummary { images: copies.len() }
     // Two people can share a name in Linear but not in ptrack.
     let people: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
@@ -261,9 +467,7 @@ priv fn import_linear_in(data: LinearData, only: [str]) -> ImportSummary needs {
     }
 
     // Linear id to ptrack id, for issues made now and by earlier runs.
-    let known: Map<str, i64> = Map.new()
-    let earlier = sql"SELECT source, issue_id FROM imports".query_as<ImportRow>() catch { e => fail storage(e) }
-    for r in earlier { known.insert(r.source.clone(), r.issue_id) }
+    let known = imported_in()?
     let fresh: Set<str> = Set.new()
     let clashes: Vec<str> = []
 
@@ -276,12 +480,9 @@ priv fn import_linear_in(data: LinearData, only: [str]) -> ImportSummary needs {
         let used = sql"SELECT count(*) FROM issues WHERE team_id = $team_id AND number = $number".scalar<i64>() catch { e => fail storage(e) }
         if used > 0 { clashes.push("${team.key}-$number"); continue }
 
-        let status = linear_status(i.state)
-        let note = "${i.state.name} -> $status"
-        if !out.statuses.contains(note) { out.statuses.push(note) }
+        let status = ensure_status_in(i.state, mut out.statuses)?
         let text = (i.description ?? "").clone()
         if attached.get_cloned(i.id) is .Some(list) { text = "${text.trim()}\n\n**Links from Linear**\n\n$list".trim() }
-        if text.contains("uploads.linear.app") { out.files += 1 }
         let id = insert_linear_issue_in(i, team_id, number, status, text, people, projects)?
         for label_id in i.label_ids {
             if labels.get_cloned(label_id) is .Some(l) {
@@ -331,9 +532,10 @@ priv fn import_linear_in(data: LinearData, only: [str]) -> ImportSummary needs {
         let created = c.created_at.clone()
         let edited = c.edited_at ?? created.clone()
         run_in(sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at) VALUES($id, $author, $body, $created, $edited)")?
-        if body.contains("uploads.linear.app") { out.files += 1 }
         out.comments += 1
     }
+    // This comes last, when every issue that a text may mention exists.
+    rewrite_texts_in(copies)?
     run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?
     out
 }
@@ -365,7 +567,7 @@ priv fn insert_linear_issue_in(i: LinearIssue, team: i64, number: i64, status: s
     let created = i.created_at.clone()
     let updated = i.updated_at.clone()
     let finished: Option<str> = .None
-    if is_finished(status) { finished = .Some((i.completed_at ?? i.canceled_at ?? i.updated_at).clone()) }
+    if finishes_in(status)? { finished = .Some((i.completed_at ?? i.canceled_at ?? i.updated_at).clone()) }
     let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, estimate, due_date, sort_order, created_at, updated_at, completed_at) VALUES($team, $number, $title, $text, $status, $priority, $assignee, $project, $estimate, $due, $order, $created, $updated, $finished) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     let creator = "Linear"
     if i.creator is .Some(u) { creator = people.get_cloned(u.id) ?? creator }
@@ -379,8 +581,9 @@ pub fn ImportSummary.report(s: ImportSummary, dry_run: bool) -> str {
     out.push("  ${s.issues} issues, ${s.comments} comments and ${s.links} links\n")
     if s.already > 0 { out.push("  ${s.already} issues were imported before and were left as they are\n") }
     if s.deleted > 0 { out.push("  ${s.deleted} deleted issues were skipped\n") }
-    if !s.statuses.is_empty() { out.push("Statuses:\n") }
-    for line in s.statuses { out.push("  $line\n") }
-    if s.files > 0 { out.push("${s.files} issues or comments point at files stored in Linear. ptrack doesn't copy files, so save those before you close your Linear account.\n") }
+    if s.images > 0 { out.push("  ${s.images} images\n") }
+    if !s.statuses.is_empty() { out.push("  new statuses: ${join(s.statuses) ?? ""}\n") }
+    if !s.left.is_empty() { out.push("These files stay in Linear, so save them yourself before you close your account:\n") }
+    for line in s.left { out.push("  $line\n") }
     out
 }
