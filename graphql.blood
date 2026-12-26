@@ -1,0 +1,717 @@
+/// A small GraphQL engine. It reads a schema, checks a request against it and turns the request
+/// into a plan, which `linear_api.blood` then carries out.
+///
+/// The whole request is checked first. A typo in what a mutation should return is reported
+/// before the mutation runs, so a program that corrects it and tries again doesn't create twice.
+///
+/// Two things a full implementation has are missing because nothing here needs them: interfaces
+/// and unions, and subscriptions.
+namespace ptrack
+
+/// Something wrong with a request, found before any of it ran.
+@derive(Eq, Show)
+pub struct GqlError { pub message: str, pub line: u64 = 0, pub syntax: bool = false }
+
+priv fn bad(message: str) -> GqlError { GqlError { message: message.clone() } }
+
+// ---- Words ----
+
+@derive(Copy, Eq, Show)
+priv enum TokenKind { Name, Mark, Number, Text, End }
+
+@derive(Eq, Show)
+priv struct Token { kind: TokenKind, text: str, line: u64 }
+
+priv fn is_name_byte(c: u8) -> bool { c == '_' || std.text.is_ascii_alnum(c) }
+
+priv fn read_tokens(src: str) -> Vec<Token> fails { GqlError } {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    let line: u64 = 1
+    let n = src.len()
+    while i < n {
+        let c = src.byte(i)
+        let start = i
+        if c == '\n' {
+            line += 1
+            i += 1
+        } else if c == ' ' || c == '\t' || c == '\r' || c == ',' {
+            i += 1
+        } else if c == '#' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+        } else if c == '"' {
+            let first = line
+            if src[i..].starts_with("\"\"\"") {
+                i += 3
+                while i < n && !src[i..].starts_with("\"\"\"") {
+                    if src.byte(i) == '\n' { line += 1 }
+                    i += if src[i..].starts_with("\\\"\"\"") { 4 } else { 1 }
+                }
+                if i >= n { fail GqlError { message: "A block of text is never closed.", line: first, syntax: true } }
+                out.push(Token { kind: .Text, text: block_text(src[start + 3..i]), line: first })
+                i += 3
+            } else {
+                i += 1
+                while i < n && src.byte(i) != '"' && src.byte(i) != '\n' { i += if src.byte(i) == '\\' { 2 } else { 1 } }
+                if i >= n || src.byte(i) != '"' { fail GqlError { message: "A text is never closed.", line, syntax: true } }
+                i += 1
+                // The escapes are the same as in JSON.
+                let text = std.json.decode<str>(src[start..i]) catch { _ => fail GqlError { message: "This text has an escape that isn't valid.", line, syntax: true } }
+                out.push(Token { kind: .Text, text, line })
+            }
+        } else if c == '-' || std.text.is_ascii_digit(c) {
+            i += 1
+            while i < n && (is_name_byte(src.byte(i)) || src.byte(i) == '.' || ((src.byte(i) == '+' || src.byte(i) == '-') && std.text.ascii_lower(src.byte(i - 1)) == 'e')) { i += 1 }
+            let text = src[start..i].clone()
+            if !((std.json.decode<std.json.Value>(text) ?? .Null) is .Number { .. }) { fail GqlError { message: "\"$text\" isn't a number.", line, syntax: true } }
+            out.push(Token { kind: .Number, text, line })
+        } else if is_name_byte(c) {
+            while i < n && is_name_byte(src.byte(i)) { i += 1 }
+            out.push(Token { kind: .Name, text: src[start..i].clone(), line })
+        } else if src[i..].starts_with("...") {
+            i += 3
+            out.push(Token { kind: .Mark, text: "...", line })
+        } else if "{}()[]:=!|&@$$".contains(src[i..i + std.text.scalar_len(c)]) {
+            i += 1
+            out.push(Token { kind: .Mark, text: src[start..i].clone(), line })
+        } else {
+            fail GqlError { message: "There is a character that doesn't belong here.", line, syntax: true }
+        }
+    }
+    out.push(Token { kind: .End, text: "", line })
+    out
+}
+
+/// The text of a `"""block"""`, without the indentation its lines share.
+priv fn block_text(raw: str) -> str {
+    let lines = raw.replace("\\\"\"\"", "\"\"\"").split("\n")
+    let indent: Option<u64> = .None
+    for i in 1..lines.len() {
+        let depth = lines[i].len() - lines[i].trim_start().len()
+        if !lines[i].trim().is_empty() && depth < (indent ?? 1000) { indent = .Some(depth) }
+    }
+    let out = ""
+    for i in 0..lines.len() {
+        let line = lines[i].trim_end()
+        let cut = if i == 0 { 0 } else { indent ?? 0 }
+        if i > 0 { out.push("\n") }
+        if line.len() > cut { out.push(line[cut..]) }
+    }
+    out.trim()
+}
+
+// ---- Requests as written ----
+
+/// A value as written, which may refer to variables.
+priv enum Written {
+    Variable { name: str }
+    Plain { value: std.json.Value }
+    Items { items: Vec<Written> }
+    Fields { fields: Vec<(str, Written)> }
+}
+
+@derive(Copy, Eq)
+priv enum SelectionKind { Field, Spread, Inline }
+
+priv struct Selection {
+    kind: SelectionKind
+    /// The name in the answer.
+    key: str
+    /// The field, the fragment, or the type an inline fragment is for.
+    name: str
+    args: Vec<(str, Written)>
+    /// From `@include(if:)` and `@skip(if:)`: each value must turn out as stated.
+    conditions: Vec<(bool, Written)>
+    subs: Vec<Selection>
+    line: u64
+}
+
+priv struct VariableDef { name: str, ty: str, default: Option<Written> }
+priv struct Operation { kind: str, name: str, variables: Vec<VariableDef>, subs: Vec<Selection> }
+priv struct Fragment { name: str, on: str, subs: Vec<Selection> }
+priv struct Document { operations: Vec<Operation>, fragments: Vec<Fragment> }
+
+priv struct Parser { tokens: Vec<Token>, at: u64 = 0, depth: u64 = 0 }
+
+/// Every level is a nested call, so a request can't be allowed to choose the depth.
+priv const MAX_NESTING: u64 = 40
+
+priv fn Parser.is(p: Parser, mark: str) -> bool { p.tokens[p.at].kind == .Mark && p.tokens[p.at].text == mark }
+priv fn Parser.is_word(p: Parser, word: str) -> bool { p.tokens[p.at].kind == .Name && p.tokens[p.at].text == word }
+
+priv fn Parser.unexpected(p: Parser, wanted: str) -> GqlError {
+    let t = p.tokens[p.at].clone()
+    let found = if t.kind == .End { "the end" } else { "\"${t.text}\"" }
+    GqlError { message: "Syntax Error: Expected $wanted, found $found.", line: t.line, syntax: true }
+}
+
+/// Steps over `mark` if it is next.
+priv fn Parser.take(mut p: Parser, mark: str) -> bool {
+    if !p.is(mark) { return false }
+    p.at += 1
+    true
+}
+
+priv fn Parser.need(mut p: Parser, mark: str) fails { GqlError } {
+    if !p.take(mark) { fail p.unexpected("\"$mark\"") }
+}
+
+priv fn Parser.name(mut p: Parser) -> str fails { GqlError } {
+    if p.tokens[p.at].kind != .Name { fail p.unexpected("a name") }
+    p.at += 1
+    p.tokens[p.at - 1].text.clone()
+}
+
+priv fn Parser.enter(mut p: Parser) fails { GqlError } {
+    p.depth += 1
+    if p.depth > MAX_NESTING { fail bad("The request is nested too deeply.") }
+}
+
+/// A type such as `[String!]!`, kept as text.
+priv fn Parser.type_name(mut p: Parser) -> str fails { GqlError } {
+    p.enter()?
+    let out = ""
+    if p.take("[") {
+        out = "[${p.type_name()?}]"
+        p.need("]")?
+    } else {
+        out = p.name()?
+    }
+    if p.take("!") { out.push("!") }
+    p.depth -= 1
+    out
+}
+
+priv fn Parser.value(mut p: Parser) -> Written fails { GqlError } {
+    p.enter()?
+    let t = p.tokens[p.at].clone()
+    let out: Written = .Plain { value: .Null }
+    if p.take("$$") {
+        out = .Variable { name: p.name()? }
+    } else if p.take("[") {
+        let items: Vec<Written> = []
+        while !p.take("]") { items.push(p.value()?) }
+        out = .Items { items }
+    } else if p.take("{") {
+        let fields: Vec<(str, Written)> = []
+        while !p.take("}") {
+            let name = p.name()?
+            p.need(":")?
+            fields.push((name, p.value()?))
+        }
+        out = .Fields { fields }
+    } else {
+        p.at += 1
+        out = match t.kind {
+            .Text => .Plain { value: .Str { value: t.text.clone() } },
+            .Number => .Plain { value: std.json.decode<std.json.Value>(t.text) ?? .Null },
+            .Name => match t.text {
+                "null" => .Plain { value: .Null },
+                "true" => .Plain { value: .Bool { value: true } },
+                "false" => .Plain { value: .Bool { value: false } },
+                // The names in an enum are plain texts from here on.
+                _ => .Plain { value: .Str { value: t.text.clone() } },
+            },
+            _ => { p.at -= 1; fail p.unexpected("a value") }
+        }
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn Parser.arguments(mut p: Parser) -> Vec<(str, Written)> fails { GqlError } {
+    let out: Vec<(str, Written)> = []
+    if p.take("(") {
+        while !p.take(")") {
+            let name = p.name()?
+            p.need(":")?
+            out.push((name, p.value()?))
+        }
+    }
+    out
+}
+
+priv fn Parser.conditions(mut p: Parser) -> Vec<(bool, Written)> fails { GqlError } {
+    let out: Vec<(bool, Written)> = []
+    while p.take("@") {
+        let name = p.name()?
+        if name != "include" && name != "skip" { fail bad("Unknown directive \"@$name\".") }
+        let found = false
+        for a in p.arguments()? {
+            if a.0 == "if" { out.push((name == "include", a.1.clone())); found = true }
+        }
+        if !found { fail bad("Directive \"@$name\" needs an \"if\" argument.") }
+    }
+    out
+}
+
+priv fn Parser.selections(mut p: Parser) -> Vec<Selection> fails { GqlError } {
+    p.enter()?
+    p.need("{")?
+    let out: Vec<Selection> = []
+    while !p.take("}") {
+        let line = p.tokens[p.at].line
+        if p.take("...") {
+            if p.tokens[p.at].kind == .Name && !p.is_word("on") {
+                let name = p.name()?
+                out.push(Selection { kind: .Spread, key: "", name, args: [], conditions: p.conditions()?, subs: [], line })
+            } else {
+                let on = ""
+                if p.is_word("on") { p.at += 1; on = p.name()? }
+                let conditions = p.conditions()?
+                out.push(Selection { kind: .Inline, key: "", name: on, args: [], conditions, subs: p.selections()?, line })
+            }
+            continue
+        }
+        let key = p.name()?
+        let name = if p.take(":") { p.name()? } else { key.clone() }
+        let args = p.arguments()?
+        let conditions = p.conditions()?
+        let subs: Vec<Selection> = if p.is("{") { p.selections()? } else { [] }
+        out.push(Selection { kind: .Field, key, name, args, conditions, subs, line })
+    }
+    if out.is_empty() { fail bad("Syntax Error: A selection can't be empty.") }
+    p.depth -= 1
+    out
+}
+
+priv fn read_document(src: str) -> Document fails { GqlError } {
+    let p = Parser { tokens: read_tokens(src)? }
+    let out = Document { operations: [], fragments: [] }
+    while p.tokens[p.at].kind != .End {
+        if p.is("{") {
+            out.operations.push(Operation { kind: "query", name: "", variables: [], subs: p.selections()? })
+            continue
+        }
+        let kind = p.name()?
+        match kind {
+            "query" | "mutation" => {
+                let name = if p.tokens[p.at].kind == .Name { p.name()? } else { "" }
+                let variables: Vec<VariableDef> = []
+                if p.take("(") {
+                    while !p.take(")") {
+                        p.need("$$")?
+                        let variable = p.name()?
+                        p.need(":")?
+                        let ty = p.type_name()?
+                        let default: Option<Written> = if p.take("=") { .Some(p.value()?) } else { .None }
+                        variables.push(VariableDef { name: variable, ty, default })
+                    }
+                }
+                let _ = p.conditions()?
+                out.operations.push(Operation { kind, name, variables, subs: p.selections()? })
+            }
+            "fragment" => {
+                let name = p.name()?
+                if !p.is_word("on") { fail p.unexpected("\"on\"") }
+                p.at += 1
+                let on = p.name()?
+                let _ = p.conditions()?
+                out.fragments.push(Fragment { name, on, subs: p.selections()? })
+            }
+            "subscription" => fail bad("ptrack doesn't have subscriptions."),
+            _ => { p.at -= 1; fail p.unexpected("\"query\", \"mutation\" or \"fragment\"") }
+        }
+    }
+    out
+}
+
+// ---- Schema ----
+
+@derive(Copy, Eq, Show)
+pub enum TypeKind { Scalar, Object, Input, Enum }
+
+/// A field of a type, a field of an input, or an argument.
+pub struct FieldDef {
+    pub name: str
+    pub doc: str
+    pub ty: str
+    pub args: Vec<FieldDef>
+    pub default: Option<std.json.Value>
+    /// The answer, for a field that Linear has and ptrack has no use for.
+    pub constant: Option<std.json.Value>
+}
+
+pub struct TypeDef { pub name: str, pub kind: TypeKind, pub doc: str, pub fields: Vec<FieldDef>, pub values: Vec<str> }
+
+pub struct Schema { pub types: Vec<TypeDef>, priv places: Map<str, u64> }
+
+priv const EMPTY_DOC: str = "Linear only. Always empty in ptrack."
+
+pub fn Schema.find(s: Schema, name: str) -> Option<TypeDef> {
+    match s.places.get_cloned(name) { .Some(at) => .Some(s.types[at].clone()), .None => .None }
+}
+
+pub fn TypeDef.field(t: TypeDef, name: str) -> Option<FieldDef> {
+    for f in t.fields { if f.name == name { return .Some(f.clone()) } }
+    .None
+}
+
+/// The name inside a type such as `[Issue!]!`.
+pub fn inner_type(ty: str) -> str { ty.replace("[", "").replace("]", "").replace("!", "") }
+
+/// Reads a schema. Fields added with `extend type` are ones ptrack always leaves empty.
+pub fn read_schema(src: str) -> Schema fails { GqlError } {
+    let p = Parser { tokens: read_tokens(src)? }
+    let out = Schema { types: [], places: Map.new() }
+    while p.tokens[p.at].kind != .End {
+        let doc = p.doc()
+        let kind = p.name()?
+        let extends = kind == "extend"
+        if extends { kind = p.name()? }
+        let name = p.name()?
+        let def = TypeDef { name, kind: match kind { "type" => .Object, "input" => .Input, "enum" => .Enum, _ => .Scalar }, doc, fields: [], values: [] }
+        if p.take("{") {
+            while !p.take("}") {
+                if def.kind == .Enum { def.values.push(p.name()?) } else { def.fields.push(p.field_def()?) }
+            }
+        }
+        if extends {
+            let .Some(at) = out.places.get_cloned(def.name) else { fail bad("There is no type ${def.name} to extend.") }
+            for f in def.fields {
+                let g = f.clone()
+                g.doc = EMPTY_DOC.clone()
+                out.types[at].fields.push(g)
+            }
+        } else {
+            out.places.insert(def.name.clone(), out.types.len())
+            out.types.push(def)
+        }
+    }
+    // What an empty field answers depends on its type, which may only be known now.
+    for t in 0..out.types.len() {
+        for f in 0..out.types[t].fields.len() {
+            if out.types[t].fields[f].doc == EMPTY_DOC && out.types[t].fields[f].constant is .None {
+                let ty = out.types[t].fields[f].ty.clone()
+                out.types[t].fields[f].constant = .Some(empty_value(out, ty))
+            }
+        }
+    }
+    out
+}
+
+priv fn Parser.doc(mut p: Parser) -> str {
+    if p.tokens[p.at].kind != .Text { return "" }
+    p.at += 1
+    p.tokens[p.at - 1].text.clone()
+}
+
+priv fn Parser.field_def(mut p: Parser) -> FieldDef fails { GqlError } {
+    let doc = p.doc()
+    let name = p.name()?
+    let args: Vec<FieldDef> = []
+    if p.take("(") { while !p.take(")") { args.push(p.field_def()?) } }
+    p.need(":")?
+    let out = FieldDef { name, doc, ty: p.type_name()?, args, default: .None, constant: .None }
+    if p.take("=") { out.default = fill_in(p.value()?, Map.new()) }
+    if p.take("@") {
+        // `@always(is: "json")` states the answer of an empty field whose type has no obvious one.
+        let _ = p.name()?
+        for a in p.arguments()? {
+            if a.1 is .Plain { value } && value is .Str { value: text } { out.constant = .Some(std.json.decode<std.json.Value>(text) catch { _ => fail bad("@always isn't JSON.") }) }
+        }
+    }
+    out
+}
+
+priv fn empty_value(s: Schema, ty: str) -> std.json.Value {
+    if !ty.ends_with("!") { return .Null }
+    if ty.starts_with("[") { return .List { items: std.buf.new<std.json.Value>() } }
+    match inner_type(ty) {
+        "Int" | "Float" => number(0),
+        "Boolean" => .Bool { value: false },
+        "DateTime" => text_value("1970-01-01T00:00:00.000Z"),
+        "JSONObject" => std.json.object().finish(),
+        name => if s.find(name) is .Some(def) && def.kind == .Enum && !def.values.is_empty() { text_value(def.values[0]) } else { text_value("") },
+    }
+}
+
+pub fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+pub fn number(n: i64) -> std.json.Value { .Number { value: std.json.Number { text: "$n" } } }
+
+// ---- Values ----
+
+/// Puts variables in place. A variable nobody gave a value counts as not written at all.
+priv fn fill_in(v: Written, variables: Map<str, std.json.Value>) -> Option<std.json.Value> {
+    match v {
+        .Variable { name } => variables.get_cloned(name),
+        .Plain { value } => .Some(value.clone()),
+        .Items { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in items { out.push(fill_in(i, variables) ?? .Null) }
+            .Some(.List { items: out })
+        }
+        .Fields { fields } => {
+            let out = std.json.object()
+            for f in fields { if fill_in(f.1, variables) is .Some(value) { out.push(f.0, value) } }
+            .Some(out.finish())
+        }
+    }
+}
+
+/// Checks a value against a type and returns it in the form the rest of ptrack expects.
+priv fn coerce(s: Schema, ty: str, value: std.json.Value, place: str) -> std.json.Value needs { sql.Db } fails { GqlError } {
+    let shown = std.text.show(value)
+    if shown.len() > 80 { shown = "${shown[..shown.floor_char_boundary(80)]}…" }
+    if ty.ends_with("!") {
+        if value is .Null { fail bad("$place needs a value of type \"$ty\", not null.") }
+        return coerce(s, ty[..ty.len() - 1], value, place)?
+    }
+    if value is .Null { return .Null }
+    if ty.starts_with("[") {
+        let item = ty[1..ty.len() - 1].clone()
+        let out = std.buf.new<std.json.Value>()
+        // GraphQL reads a single value as a list of one.
+        if value is .List { items } { for i in 0..items.len() { out.push(coerce(s, item, items.get(i), place)?) } } else { out.push(coerce(s, item, value, place)?) }
+        return .List { items: out }
+    }
+    let .Some(def) = s.find(ty) else { fail bad("Unknown type \"$ty\".") }
+    let wrong = "$place: $shown isn't a valid $ty."
+    if def.kind == .Enum {
+        if value is .Str { value: text } && def.values.contains(text) { return value.clone() }
+        fail bad("$wrong Use one of: ${join(def.values) ?? ""}.")
+    }
+    if def.kind == .Input {
+        let .Object { keys, values } = value else { fail bad(wrong) }
+        for i in 0..keys.len() { let k = keys.get(i); if def.field(k) is .None { fail bad("$place: Field \"$k\" is not defined by type \"$ty\". It has: ${join([f.name.clone() for f in def.fields]) ?? ""}.") } }
+        let out = std.json.object()
+        for f in def.fields {
+            let given = f.default.clone()
+            for i in 0..keys.len() { if keys.get(i) == f.name { given = .Some(values.get(i).clone()) } }
+            if given is .Some(v) { out.push(f.name, coerce(s, f.ty, v, "$place.${f.name}")?) }
+            else if f.ty.ends_with("!") { fail bad("$place: Field \"${f.name}\" of required type \"${f.ty}\" was not provided.") }
+        }
+        return out.finish()
+    }
+    match ty {
+        "Int" => if value is .Number { value: n } && (try std.num.parse_i64(n.text)).ok() is .Some(i) && i >= -2147483648 && i <= 2147483647 { return value.clone() },
+        "Float" => if value is .Number { .. } { return value.clone() },
+        "Boolean" => if value is .Bool { .. } { return value.clone() },
+        "String" => if value is .Str { .. } { return value.clone() },
+        "ID" => {
+            if value is .Str { .. } { return value.clone() }
+            if value is .Number { value: n } { return text_value(n.text) }
+        }
+        "JSONObject" => if value is .Object { .. } { return value.clone() },
+        "DateTime" | "DateTimeOrDuration" => if value is .Str { value: text } && moment(text, ty == "DateTimeOrDuration") is .Some(at) { return text_value(at) },
+        "TimelessDate" | "TimelessDateOrDuration" => if value is .Str { value: text } && moment(text, ty == "TimelessDateOrDuration") is .Some(at) { let day = at[..10].clone(); return text_value(day) },
+        _ => (),
+    }
+    fail bad(wrong)
+}
+
+/// A date, or a duration from now such as `-P2W`, in the form the database keeps dates in, which
+/// sorts correctly as text.
+priv fn moment(text: str, durations: bool) -> Option<str> needs { sql.Db } {
+    let (from, months, seconds) = (text.trim(), 0i64, 0i64)
+    let past = from.starts_with("-")
+    let rest = if past { from[1..].clone() } else { from.clone() }
+    if rest.starts_with("P") {
+        if !durations { return .None }
+        let (clock, digits) = (false, "")
+        for i in 1..rest.len() {
+            let c = rest.byte(i)
+            if std.text.is_ascii_digit(c) { digits.push(rest[i..i + 1]); continue }
+            if c == 'T' { clock = true; continue }
+            let n = (try std.num.parse_i64(digits)).ok() ?? -1
+            if n < 0 || n > 100_000_000 { return .None }
+            digits = ""
+            match c {
+                'Y' => months += n * 12,
+                'M' => if clock { seconds += n * 60 } else { months += n },
+                'W' => seconds += n * 604_800,
+                'D' => seconds += n * 86_400,
+                'H' => seconds += n * 3600,
+                'S' => seconds += n,
+                _ => return .None,
+            }
+        }
+        if !digits.is_empty() { return .None }
+        if past { months = -months; seconds = -seconds }
+        from = "now"
+    } else if rest.len() < 10 || !std.text.is_ascii_digit(rest.byte(0)) {
+        return .None
+    }
+    let (by_month, by_second) = ("$months months", "$seconds seconds")
+    (try sql"SELECT strftime('%Y-%m-%dT%H:%M:%fZ', $from, $by_month, $by_second)".scalar<Option<str>>()).ok() ?? .None
+}
+
+// ---- Plans ----
+
+/// One field to answer. Everything about it has been checked.
+pub struct Plan {
+    /// The name in the answer.
+    pub key: str
+    /// The type the field belongs to.
+    pub on: str
+    pub name: str
+    /// The type of the answer, without list and non-null marks.
+    pub ty: str
+    pub args: std.json.Value
+    /// The answer, when it is known already.
+    pub constant: Option<std.json.Value>
+    pub subs: Vec<Plan>
+}
+
+/// An argument, or `.Null` when it wasn't given.
+pub fn Plan.arg(p: Plan, name: str) -> std.json.Value { p.args.get(name) ?? .Null }
+pub fn Plan.text(p: Plan, name: str) -> Option<str> { if p.arg(name) is .Str { value } { .Some(value.clone()) } else { .None } }
+
+@derive(std.Json)
+pub struct GqlRequest {
+    pub query: str = ""
+    @std.Json(rename_all: "camelCase")
+    pub operation_name: Option<str> = .None
+    pub variables: Option<std.json.Value> = .None
+}
+
+/// More fields than any real request has, counted after fragments are put in place.
+priv const MAX_FIELDS: u64 = 5000
+
+priv struct Planner { fragments: Vec<Fragment>, variables: Map<str, std.json.Value>, fields: u64 = 0, depth: u64 = 0 }
+
+/// Checks a request. The result says whether it is a mutation and what to answer.
+pub fn plan_request(s: Schema, request: GqlRequest) -> (bool, Vec<Plan>) needs { sql.Db } fails { GqlError } {
+    let doc = read_document(request.query)?
+    let chosen: Option<Operation> = .None
+    let wanted = request.operation_name ?? ""
+    for o in doc.operations { if o.name == wanted || (wanted.is_empty() && doc.operations.len() == 1) { chosen = .Some(o.clone()) } }
+    let .Some(op) = chosen else {
+        fail bad(if doc.operations.is_empty() { "Send a query or mutation in \"query\"." } else if wanted.is_empty() { "The request has several operations. Name one in \"operationName\"." } else { "Unknown operation named \"$wanted\"." })
+    }
+    let given: std.json.Value = request.variables ?? .Null
+    let variables: Map<str, std.json.Value> = Map.new()
+    for v in op.variables {
+        let value: Option<std.json.Value> = .None
+        if (try given.get(v.name)).ok() is .Some(x) { value = .Some(x) } else if v.default is .Some(d) { value = fill_in(d, Map.new()) }
+        if value is .Some(x) { variables.insert(v.name.clone(), coerce(s, v.ty, x, "Variable \"$$${v.name}\"")?) }
+        else if v.ty.ends_with("!") { fail bad("Variable \"$$${v.name}\" of required type \"${v.ty}\" was not provided.") }
+    }
+    let planner = Planner { fragments: doc.fragments.clone(), variables }
+    let mutation = op.kind == "mutation"
+    let root = s.find(if mutation { "Mutation" } else { "Query" }) ?? fail bad("The schema has no ${op.kind}.")
+    (mutation, planner.fields_of(s, root, op.subs)?)
+}
+
+priv fn Planner.wanted(p: Planner, x: Selection) -> bool fails { GqlError } {
+    for c in x.conditions {
+        let .Some(.Bool { value }) = fill_in(c.1, p.variables) else { fail bad("\"if\" needs true or false.") }
+        if value != c.0 { return false }
+    }
+    true
+}
+
+/// Collects the fields of a selection by their name in the answer, with fragments put in place.
+/// The same field may be asked for more than once, each time for other parts of it.
+priv fn Planner.gather(p: Planner, on: str, from: [Selection], mut seen: Vec<str>, mut out: Vec<Selection>) fails { GqlError } {
+    for x in from {
+        if !p.wanted(x)? { continue }
+        match x.kind {
+            .Field => {
+                let known = false
+                for i in 0..out.len() {
+                    if out[i].key != x.key { continue }
+                    if out[i].name != x.name { fail bad("\"${x.key}\" stands for both \"${out[i].name}\" and \"${x.name}\". Give one of them another name.") }
+                    for sub in x.subs { out[i].subs.push(sub.clone()) }
+                    known = true
+                }
+                if !known { out.push(x.clone()) }
+            }
+            .Inline => {
+                if !x.name.is_empty() && x.name != on { fail bad("A \"${x.name}\" can never appear where a \"$on\" is.") }
+                p.gather(on, x.subs, mut seen, mut out)?
+            }
+            .Spread => {
+                if seen.contains(x.name) { continue }
+                seen.push(x.name.clone())
+                let found = false
+                for f in p.fragments {
+                    if f.name != x.name { continue }
+                    if f.on != on { fail bad("Fragment \"${f.name}\" is for \"${f.on}\", which can never appear where a \"$on\" is.") }
+                    found = true
+                    p.gather(on, f.subs, mut seen, mut out)?
+                }
+                if !found { fail bad("Unknown fragment \"${x.name}\".") }
+            }
+        }
+    }
+}
+
+priv fn Planner.fields_of(mut p: Planner, s: Schema, on: TypeDef, from: [Selection]) -> Vec<Plan> needs { sql.Db } fails { GqlError } {
+    p.depth += 1
+    // This also ends fragments that contain themselves.
+    if p.depth > MAX_NESTING { fail bad("The request is nested too deeply.") }
+    let chosen: Vec<Selection> = []
+    let seen: Vec<str> = []
+    p.gather(on.name, from, mut seen, mut chosen)?
+    let out: Vec<Plan> = []
+    for x in chosen {
+        p.fields += 1
+        if p.fields > MAX_FIELDS { fail bad("The request asks for too many fields.") }
+        if x.name == "__typename" {
+            out.push(Plan { key: x.key.clone(), on: on.name.clone(), name: x.name.clone(), ty: "String", args: .Null, constant: .Some(text_value(on.name)), subs: [] })
+            continue
+        }
+        let .Some(def) = on.field(x.name) else { fail GqlError { message: "Cannot query field \"${x.name}\" on type \"${on.name}\".", line: x.line } }
+        let ty = inner_type(def.ty)
+        let plan = Plan { key: x.key.clone(), on: on.name.clone(), name: x.name.clone(), ty: ty.clone(), args: .Null, constant: .None, subs: [] }
+        if def.constant is .Some(value) {
+            plan.constant = .Some(p.project(value, ty, x.subs)?)
+            out.push(plan)
+            continue
+        }
+        plan.args = p.arguments(s, def, x)?
+        let .Some(part) = s.find(ty) else { fail bad("Unknown type \"$ty\".") }
+        if part.kind == .Object {
+            if x.subs.is_empty() { fail GqlError { message: "Field \"${x.name}\" of type \"${def.ty}\" must have a selection of subfields. Did you mean \"${x.name} { ... }\"?", line: x.line } }
+            plan.subs = p.fields_of(s, part, x.subs)?
+        } else if !x.subs.is_empty() {
+            fail GqlError { message: "Field \"${x.name}\" must not have a selection since type \"${def.ty}\" has no subfields.", line: x.line }
+        }
+        out.push(plan)
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn Planner.arguments(p: Planner, s: Schema, def: FieldDef, x: Selection) -> std.json.Value needs { sql.Db } fails { GqlError } {
+    let out = std.json.object()
+    for a in x.args {
+        let known = false
+        for d in def.args { known = known || d.name == a.0 }
+        // Clients list every argument Linear has, with variables that they leave unset.
+        if !known && fill_in(a.1, p.variables) is .Some(_) { fail GqlError { message: "Unknown argument \"${a.0}\" on field \"${x.name}\".", line: x.line } }
+    }
+    for d in def.args {
+        let given = d.default.clone()
+        for a in x.args { if a.0 == d.name && fill_in(a.1, p.variables) is .Some(v) { given = .Some(v) } }
+        if given is .Some(v) { out.push(d.name, coerce(s, d.ty, v, "Argument \"${d.name}\"")?) }
+        else if d.ty.ends_with("!") { fail GqlError { message: "Field \"${x.name}\" argument \"${d.name}\" of type \"${d.ty}\" is required, but it was not provided.", line: x.line } }
+    }
+    out.finish()
+}
+
+/// Picks the parts of a fixed answer that were asked for. Parts it doesn't have are null.
+priv fn Planner.project(mut p: Planner, value: std.json.Value, ty: str, from: [Selection]) -> std.json.Value fails { GqlError } {
+    match value {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(p.project(items.get(i), ty, from)?) }
+            .List { items: out }
+        }
+        .Object { .. } if from.len() > 0 => {
+            p.depth += 1
+            if p.depth > MAX_NESTING { fail bad("The request is nested too deeply.") }
+            let chosen: Vec<Selection> = []
+            let seen: Vec<str> = []
+            p.gather(ty, from, mut seen, mut chosen)?
+            let out = std.json.object()
+            for x in chosen {
+                if x.name == "__typename" { out.push(x.key, text_value(ty)) } else { out.push(x.key, p.project(value.get(x.name) ?? .Null, "", x.subs)?) }
+            }
+            p.depth -= 1
+            out.finish()
+        }
+        _ => value.clone(),
+    }
+}

@@ -92,7 +92,7 @@ priv fn next_place_in(kind: str) -> i64 needs { sql.Db } fails { Error } {
 priv fn insert_status_in(name: str, kind: str) -> Status needs { sql.Db } fails { Error } {
     let key = new_status_key(name)?
     let place = next_place_in(kind)?
-    sql"INSERT INTO statuses(key, name, kind, position) VALUES($key, $name, $kind, $place) RETURNING id, key, name, kind, 0 AS issues".returning_one<Status>() catch {
+    sql"INSERT INTO statuses(key, name, kind, position, uid) VALUES($key, $name, $kind, $place, ${sql.frag(NEW_UID)}) RETURNING id, key, name, kind, 0 AS issues".returning_one<Status>() catch {
         sql.Error.UniqueViolation => fail Error.Conflict { message: "There is already a status named \"$name\"." }
         e => fail storage(e)
     }

@@ -279,9 +279,10 @@ pub fn get_issue(identifier: str) -> IssueDetail needs { sql.Db } fails { Error 
     let relations = sql"SELECT r.id, CASE WHEN r.issue_id = $id THEN CASE r.kind WHEN 'duplicate' THEN 'duplicate_of' ELSE r.kind END WHEN r.kind = 'blocks' THEN 'blocked_by' WHEN r.kind = 'duplicate' THEN 'duplicated_by' ELSE r.kind END AS kind, t.key || '-' || o.number AS identifier, o.title, o.status FROM relations r JOIN issues o ON o.id = CASE WHEN r.issue_id = $id THEN r.other_id ELSE r.issue_id END JOIN teams t ON t.id = o.team_id WHERE r.issue_id = $id OR r.other_id = $id ORDER BY r.id".query_as<Relation>() catch { e => fail storage(e) }
     let comments = sql"SELECT id, author, body, created_at, updated_at FROM comments WHERE issue_id = $id ORDER BY id".query_as<Comment>() catch { e => fail storage(e) }
     let activity = sql"SELECT id, actor, field, old_value, new_value, created_at FROM activity WHERE issue_id = $id ORDER BY id".query_as<Activity>() catch { e => fail storage(e) }
+    let attachments = sql"SELECT id, title, subtitle, url FROM attachments WHERE issue_id = $id ORDER BY id".query_as<Attachment>() catch { e => fail storage(e) }
     let issue = issue_by_id_in(id)?
     let children = list_issues(IssueFilter { parent: .Some(issue.identifier.clone()) })?
-    IssueDetail { issue, children, relations, comments, activity }
+    IssueDetail { issue, children, relations, attachments, comments, activity }
 }
 
 pub fn workspace(me: str) -> Workspace needs { sql.Db } fails { Error } {
@@ -349,7 +350,7 @@ priv fn create_issue_in(actor: str, input: NewIssue) -> Issue needs { sql.Db } f
     let number = sql"UPDATE teams SET next_number = next_number + 1 WHERE id = $team RETURNING next_number - 1 AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     let order = sql"SELECT COALESCE(MIN(sort_order), 0.0) - 1.0 FROM issues".scalar<f64>() catch { e => fail storage(e) }
     let finished = finishes_in(status)?
-    let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, parent_id, estimate, due_date, sort_order, created_at, updated_at, completed_at) VALUES($team, ${number.n}, $title, $description, $status, $priority, $assignee, $project, $parent, $estimate, $due, $order, ${sql.frag(NOW)}, ${sql.frag(NOW)}, CASE WHEN $finished THEN ${sql.frag(NOW)} END) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, parent_id, estimate, due_date, sort_order, created_at, updated_at, completed_at, uid) VALUES($team, ${number.n}, $title, $description, $status, $priority, $assignee, $project, $parent, $estimate, $due, $order, ${sql.frag(NOW)}, ${sql.frag(NOW)}, CASE WHEN $finished THEN ${sql.frag(NOW)} END, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     set_labels_in(row.n, input.labels)?
     log_in(row.n, actor, "created", .None, .None)?
     issue_by_id_in(row.n)?
@@ -523,16 +524,18 @@ pub fn delete_issue(identifier: str) needs { sql.Db } fails { Error } {
 }
 
 pub fn add_comment(actor: str, identifier: str, body: str) -> Comment needs { sql.Db } fails { Error } {
-    let text = clean_comment(body)?
     let tx = begin()?
     errdefer rollback(tx)
-    let made = provide { sql.InTx(tx) } {
-        let id = issue_id_in(identifier)?
-        run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
-        sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at) VALUES($id, $actor, $text, ${sql.frag(NOW)}, ${sql.frag(NOW)}) RETURNING id, author, body, created_at, updated_at".returning_one<Comment>() catch { e => fail storage(e) }
-    }
+    let made = provide { sql.InTx(tx) } { add_comment_in(actor, identifier, body)? }
     commit(tx)?
     made
+}
+
+priv fn add_comment_in(actor: str, identifier: str, body: str) -> Comment needs { sql.Db } fails { Error } {
+    let text = clean_comment(body)?
+    let id = issue_id_in(identifier)?
+    run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
+    sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at, uid) VALUES($id, $actor, $text, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id, author, body, created_at, updated_at".returning_one<Comment>() catch { e => fail storage(e) }
 }
 
 priv fn clean_comment(body: str) -> str fails { Error } {
@@ -581,13 +584,59 @@ priv fn add_relation_in(actor: str, identifier: str, kind: str, other: str) need
     let stored = if wanted == "blocked_by" { "blocks" } else if wanted == "duplicate_of" { "duplicate" } else { wanted.clone() }
     let same = sql"SELECT count(*) FROM relations WHERE kind = $stored AND ((issue_id = $from AND other_id = $to) OR (issue_id = $to AND other_id = $from))".scalar<i64>() catch { e => fail storage(e) }
     if same > 0 { fail Error.Conflict { message: "Those issues are already linked that way." } }
-    run_in(sql"INSERT INTO relations(issue_id, kind, other_id) VALUES($from, $stored, $to)")?
+    run_in(sql"INSERT INTO relations(issue_id, kind, other_id, uid) VALUES($from, $stored, $to, ${sql.frag(NEW_UID)})")?
     let target = issue_by_id_in(there)?.identifier
     log_in(here, actor, wanted, .None, .Some(target))?
 }
 
 pub fn delete_relation(id: i64) needs { sql.Db } fails { Error } {
     write_one(sql"DELETE FROM relations WHERE id = $id", "That link no longer exists.")?
+}
+
+// ---- Attachments ----
+
+priv const MAX_URL: u64 = 4000
+
+/// Attaches a link to an issue and returns its row and whether it is new. An issue has one attachment per address, so a
+/// program can send the same one again to change what it says. Without a title, the old one or
+/// the address itself is used.
+priv fn attach_in(issue: i64, actor: str, url: str, title: Option<str>, subtitle: Option<str>, metadata: str) -> (i64, bool) needs { sql.Db } fails { Error } {
+    let link = clean("A link", url, MAX_URL)?
+    // The page shows these as links, so an address that runs a script must never get in.
+    let start = std.text.ascii_lower_str(link)
+    if !start.starts_with("https://") && !start.starts_with("http://") { fail invalid("A link starts with https:// or http://.") }
+    if metadata.len() > MAX_METADATA { fail invalid("The metadata is too long (the limit is $MAX_METADATA bytes).") }
+    let note: Option<str> = .None
+    if subtitle is .Some(s) && !s.trim().is_empty() { note = .Some(clean("A subtitle", s, MAX_TITLE)?) }
+    let old = sql"SELECT id FROM attachments WHERE issue_id = $issue AND url = $link".scalar_opt<i64>() catch { e => fail storage(e) }
+    if old is .Some(id) {
+        if title is .Some(t) {
+            let name = clean("A title", t, MAX_TITLE)?
+            run_in(sql"UPDATE attachments SET title = $name WHERE id = $id")?
+        }
+        run_in(sql"UPDATE attachments SET subtitle = $note, metadata = $metadata, updated_at = ${sql.frag(NOW)} WHERE id = $id")?
+        return (id, false)
+    }
+    let name = clean("A title", title ?? link[..link.floor_char_boundary(MAX_TITLE)], MAX_TITLE)?
+    let made = sql"INSERT INTO attachments(issue_id, url, title, subtitle, metadata, creator, created_at, updated_at, uid) VALUES($issue, $link, $name, $note, $metadata, $actor, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    log_in(issue, actor, "attachment", .None, .Some(name))?
+    (made.n, true)
+}
+
+priv fn remove_attachment_in(id: i64, actor: str) needs { sql.Db } fails { Error } {
+    let row = sql"DELETE FROM attachments WHERE id = $id RETURNING issue_id AS issue, title".query_opt<RemovedRow>() catch { e => fail storage(e) }
+    let .Some(r) = row else { fail not_found("That attachment no longer exists.") }
+    log_in(r.issue, actor, "attachment", .Some(r.title.clone()), .None)?
+}
+
+@derive(sql.Row)
+priv struct RemovedRow { issue: i64, title: str }
+
+pub fn remove_attachment(actor: str, id: i64) needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    provide { sql.InTx(tx) } { remove_attachment_in(id, actor)? }
+    commit(tx)?
 }
 
 // ---- Teams, people, projects and labels ----
@@ -602,7 +651,7 @@ pub fn create_team(key: str, name: str) -> Team needs { sql.Db } fails { Error }
     let tx = begin()?
     errdefer rollback(tx)
     let made = provide { sql.InTx(tx) } {
-        sql"INSERT INTO teams(key, name) VALUES($code, $label) RETURNING id, key, name, 0 AS issues".returning_one<Team>() catch {
+        sql"INSERT INTO teams(key, name, uid) VALUES($code, $label, ${sql.frag(NEW_UID)}) RETURNING id, key, name, 0 AS issues".returning_one<Team>() catch {
             sql.Error.UniqueViolation => fail Error.Conflict { message: "Another team already uses the key $code." }
             e => fail storage(e)
         }
@@ -635,21 +684,23 @@ priv fn NamedKind.noun(k: NamedKind) -> str {
 }
 
 pub fn create_named(kind: NamedKind, name: str, color: Option<str>) -> Named needs { sql.Db } fails { Error } {
-    let label = clean("A name", name, MAX_NAME)?
-    let table = kind.table()
     let tx = begin()?
     errdefer rollback(tx)
-    let made = provide { sql.InTx(tx) } {
-        let count = sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>() catch { e => fail storage(e) }
-        let shade = COLORS[count.to_u64() % COLORS.len()].clone()
-        if color is .Some(c) { shade = clean_color(c)? }
-        sql"INSERT INTO ${sql.ident(table)}(name, color) VALUES($label, $shade) RETURNING id, name, color, 0 AS issues".returning_one<Named>() catch {
-            sql.Error.UniqueViolation => fail Error.Conflict { message: "There is already a ${kind.noun()} named \"$label\"." }
-            e => fail storage(e)
-        }
-    }
+    let made = provide { sql.InTx(tx) } { create_named_in(kind, name, color)? }
     commit(tx)?
     made
+}
+
+priv fn create_named_in(kind: NamedKind, name: str, color: Option<str>) -> Named needs { sql.Db } fails { Error } {
+    let label = clean("A name", name, MAX_NAME)?
+    let table = kind.table()
+    let count = sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>() catch { e => fail storage(e) }
+    let shade = COLORS[count.to_u64() % COLORS.len()].clone()
+    if color is .Some(c) { shade = clean_color(c)? }
+    sql"INSERT INTO ${sql.ident(table)}(name, color, uid) VALUES($label, $shade, ${sql.frag(NEW_UID)}) RETURNING id, name, color, 0 AS issues".returning_one<Named>() catch {
+        sql.Error.UniqueViolation => fail Error.Conflict { message: "There is already a ${kind.noun()} named \"$label\"." }
+        e => fail storage(e)
+    }
 }
 
 /// Accepts `#rrggbb` only, because the browser puts colors into styles.

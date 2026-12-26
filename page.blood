@@ -151,8 +151,8 @@ a { color: var(--teal); }
 .sec > h3 .count { font-weight: 400; }
 .sec > h3 { display: flex; align-items: center; margin: 0 0 6px; font-size: 13px; }
 .link { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
-.link button.go { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: center; }
-.link button.go:hover .name { color: var(--teal); }
+.link .go { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: center; color: inherit; text-decoration: none; }
+.link .go:hover .name { color: var(--teal); }
 .x { color: var(--soft); padding: 0 5px; } .x:hover { color: var(--clay); }
 .note { padding: 10px 12px; margin: 8px 0; background: var(--ground); border-radius: 8px; }
 .note header { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; font-size: 12px; color: var(--soft); }
@@ -185,7 +185,13 @@ dialog.setup { width: min(720px, calc(100vw - 24px)); }
 .manage h3 { margin: 0 0 6px; font-size: 13px; }
 .manage form { display: flex; gap: 6px; margin-top: 6px; } .manage form input { min-width: 0; flex: 1; padding: 4px 8px; }
 .manage form input.key { flex: 0 0 62px; }
-.manage-keys h3 { margin: 0; font-size: 13px; } .manage-keys form input { flex: 1; min-width: 0; }
+.manage-keys h3 { margin: 0; font-size: 13px; } .manage-keys .link { flex-wrap: wrap; }
+.new-key { margin-top: 18px; display: grid; gap: 8px; }
+.choices { display: flex; flex-wrap: wrap; gap: 8px 32px; }
+.choices fieldset { border: 0; margin: 0; padding: 0; } .choices legend { padding: 0; margin-bottom: 2px; color: var(--soft); font-size: 13px; }
+.tick { display: flex; gap: 8px; align-items: center; padding: 2px 0; } .tick input { margin: 0; accent-color: var(--teal); }
+.some { padding-left: 21px; }
+dialog > .actions { margin-top: 20px; } .manage-keys .secret + .actions { margin-bottom: 14px; }
 #gate { flex: 1; display: grid; place-content: center; padding: 24px; }
 #gate form { width: min(320px, calc(100vw - 48px)); }
 #gate .btn { text-align: center; }
@@ -612,6 +618,7 @@ function renderPanel() {
       detail.children.map((c) => link(c))),
     h('section.sec', null, h('h3', null, 'Links', h('button.add', { 'aria-label': 'Link an issue', title: 'Link an issue', onclick: () => chooseLink(i) }, '+')),
       detail.relations.map((r) => link(r, RELATION[r.kind], () => act(() => api('DELETE', 'relations/' + r.id))))),
+    detail.attachments.length > 0 && h('section.sec', null, h('h3', null, 'Attachments'), detail.attachments.map(attachment)),
     h('section.sec', null, h('h3', null, 'Comments and history'), timeline(), commentBox(i)))
   if (field) {
     const el = panel.querySelector('[data-field="' + field + '"]')
@@ -645,6 +652,9 @@ function description(i) {
     i.description ? markdown(i.description) : h('span.faint', null, 'Add a description'))
 }
 const link = (i, label, ondelete) => h('div.link', null, label && h('span.count', null, label), h('button.go', { onclick: () => openIssue(i.identifier) }, track(i.status), h('span.id', null, i.identifier), h('span.name', null, i.title)), ondelete && h('button.x', { 'aria-label': 'Remove link to ' + i.identifier, onclick: ondelete }, '×'))
+/** Programs attach these. The server only takes http and https addresses, and this checks again. */
+const attachment = (a) => h('div.link', null, h('a.go', { href: /^https?:\/\//i.test(a.url) ? a.url : null, target: '_blank', rel: 'noopener noreferrer', title: a.url }, h('span.name', null, a.title), a.subtitle && h('span.count', null, a.subtitle)),
+  h('button.x', { 'aria-label': 'Remove attachment ' + a.title, onclick: () => { if (confirm('Remove “' + a.title + '” from this issue?')) act(() => api('DELETE', 'attachments/' + a.id)) } }, '×'))
 function timeline() {
   const items = [...detail.comments.map((c) => [c.created_at, note(c)]), ...detail.activity.map((a) => [a.created_at, h('div.event', null, h('strong', null, a.actor), ' ', sentence(a), ' · ', ago(a.created_at))])]
   return items.sort((a, b) => a[0].localeCompare(b[0])).map((x) => x[1])
@@ -661,6 +671,7 @@ function sentence(a) {
   if (a.field === 'created') return 'created this issue'
   if (a.field === 'description') return 'edited the description'
   if (a.field === 'title') return 'renamed this from “' + a.old_value + '”'
+  if (a.field === 'attachment') return a.new_value === null ? 'removed the attachment “' + a.old_value + '”' : 'attached “' + a.new_value + '”'
   if (RELATION[a.field]) return 'added a link: ' + RELATION[a.field].toLowerCase() + ' ' + a.new_value
   const name = a.field.replace('_', ' ')
   if (a.new_value === null) return 'cleared the ' + name + ' (was ' + say(a.old_value) + ')'
@@ -846,6 +857,26 @@ function gate(logins) {
 
 async function signOut() { try { await api('DELETE', 'session') } catch (e) { toast(e.message); return } location.reload() }
 
+const SCOPE = { full: 'Full access', read: 'Read', write: 'Write', 'issues:create': 'Create and update issues', 'comments:create': 'Create comments' }
+const allowed = (k) => k.scopes.map((s) => SCOPE[s] || s).join(', ') + (k.teams ? ' in ' + (k.teams.join(', ') || 'no team') : '')
+/** The choices for a new key: everything or some of it, in all teams or some of them. */
+function keyChoices() {
+  const tick = (text, on) => { const box = h('input', { type: 'checkbox', checked: on }); return [h('label.tick', null, box, text), box] }
+  const group = (title, all, parts) => {
+    const [allRow, every] = tick(all, true), rows = parts.map(([value, text]) => [value, ...tick(value === 'write' ? text + ', which includes changing and deleting' : text, false)])
+    const some = h('div.some', { hidden: true }, rows.map((r) => r[1]))
+    every.addEventListener('change', () => { some.hidden = every.checked })
+    return [h('fieldset', null, h('legend', null, title), allRow, some), () => every.checked ? null : rows.filter((r) => r[2].checked).map((r) => r[0])]
+  }
+  const [may, scopes] = group('What may it do?', 'Everything you can do with issues', Object.entries(SCOPE).slice(1)), [where, teams] = group('Where?', 'In all teams', ws.teams.map((t) => [t.key, t.key + ' ' + t.name]))
+  return [h('div.choices', null, may, where), () => {
+    const s = scopes(), t = teams()
+    if (s && !s.length) throw new Error('Choose at least one thing the key may do.')
+    if (t && !t.length) throw new Error('Choose at least one team.')
+    return { scopes: s || ['full'], teams: t }
+  }]
+}
+
 async function account() {
   const box = h('div')
   const el = dialog('', h('h2', null, ws.me), box, h('div.actions', null, h('button.btn', { onclick: () => el.close() }, 'Done'), h('button.btn', { onclick: () => { el.close(); changePassword() } }, 'Change password'), h('div.gap'), h('button.btn.danger', { onclick: signOut }, 'Sign out')))
@@ -853,13 +884,14 @@ async function account() {
   async function draw(made) {
     const keys = await api('GET', 'keys')
     const name = h('input', { placeholder: 'What is it for? Such as: laptop agent', 'aria-label': 'Key name', required: true, maxlength: 80 })
+    const [choices, chosen] = keyChoices()
     box.replaceChildren(h('section.manage-keys', null, h('h3', null, 'API keys'),
-      h('p.faint', null, 'A key lets a program or agent work on issues as you. Send it as “Authorization: Bearer” to ' + location.origin + '/mcp or the web API.'),
+      h('p.faint', null, 'A key lets a program work on issues as you. Programs made for Linear use ' + location.origin + '/graphql, and agents use ' + location.origin + '/mcp.'),
       made ? h('div', null, h('p', null, 'Copy the key for “' + made.name + '” now. It won’t be shown again.'), h('code.secret', null, made.key), h('div.actions', null, h('button.btn', { onclick: () => copySecret(made.key, 'Copied the key') }, 'Copy key'),
-        h('button.btn', { onclick: () => copySecret('claude mcp add --scope user --transport http ptrack ' + location.origin + '/mcp --header "Authorization: Bearer ' + made.key + '"', 'Copied the command') }, 'Copy Claude Code command'))) : null,
-      keys.map((k) => h('div.link', null, h('span', null, k.name), h('span.id', null, k.hint + '…'), h('span.count', null, k.last_used_at ? ['used ', ago(k.last_used_at)] : 'never used'), h('div.gap'),
+        made.agent && h('button.btn', { onclick: () => copySecret('claude mcp add --scope user --transport http ptrack ' + location.origin + '/mcp --header "Authorization: Bearer ' + made.key + '"', 'Copied the command') }, 'Copy Claude Code command'))) : null,
+      keys.map((k) => h('div.link', null, h('span', null, k.name), h('span.id', null, k.hint + '…'), h('span.count', null, allowed(k)), h('span.count', null, k.last_used_at ? ['used ', ago(k.last_used_at)] : 'never used'), h('div.gap'),
         h('button.x', { onclick: () => { if (confirm('Revoke “' + k.name + '”? Programs using it stop working at once.')) attempt(async () => { await api('DELETE', 'keys/' + k.id); await draw() }) } }, 'Revoke'))),
-      h('form.actions', { onsubmit: (e) => { e.preventDefault(); attempt(async () => draw(await api('POST', 'keys', { name: name.value }))) } }, name, h('button.btn', null, 'Create key'))))
+      h('form.new-key', { onsubmit: (e) => { e.preventDefault(); attempt(async () => { const c = chosen(), key = await api('POST', 'keys', { name: name.value, ...c }); await draw({ ...key, agent: !c.teams && (c.scopes.includes('full') || c.scopes.includes('read')) }) }) } }, h('h3', null, 'New key'), name, choices, h('div.actions', null, h('button.btn', null, 'Create key')))))
   }
   await attempt(draw)
 }

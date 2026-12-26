@@ -1,0 +1,574 @@
+/// The part of Linear's API that ptrack speaks, in Linear's own words. Every name and type here is
+/// the same as in Linear's published schema, so programs written for Linear work with ptrack.
+///
+/// Words in capitals stand for lists of fields that repeat; `linear_schema` puts them in.
+namespace ptrack
+
+priv const API_SCHEMA: str = r###"
+"""A date and time, such as "2025-01-31T09:00:00.000Z"."""
+scalar DateTime
+"""A date, such as "2025-01-31"."""
+scalar TimelessDate
+"""A date and time, or a duration from now, such as "-P2W" for two weeks ago."""
+scalar DateTimeOrDuration
+"""A date, or a duration from now, such as "P3D" for three days from now."""
+scalar TimelessDateOrDuration
+"""Any JSON object."""
+scalar JSONObject
+scalar ID
+scalar String
+scalar Boolean
+scalar Int
+scalar Float
+
+"""The order of a list, newest first."""
+enum PaginationOrderBy { createdAt updatedAt }
+enum IssueRelationType { blocks duplicate related }
+
+type Query {
+  """The person the API key belongs to."""
+  viewer: User!
+  organization: Organization!
+  teams(filter: TeamFilter, PAGE): TeamConnection!
+  """One team, by id or by key, such as "ENG"."""
+  team(id: String!): Team!
+  users(filter: UserFilter, includeDisabled: Boolean, PAGE): UserConnection!
+  user(id: String!): User!
+  """The statuses. ptrack has one list for all teams, and every team shows it with ids of its own."""
+  workflowStates(filter: WorkflowStateFilter, PAGE): WorkflowStateConnection!
+  workflowState(id: String!): WorkflowState!
+  issueLabels(filter: IssueLabelFilter, PAGE): IssueLabelConnection!
+  issueLabel(id: String!): IssueLabel!
+  projects(filter: ProjectFilter, PAGE): ProjectConnection!
+  project(id: String!): Project!
+  issues(filter: IssueFilter, PAGE): IssueConnection!
+  """One issue, by id or by identifier, such as "ENG-42"."""
+  issue(id: String!): Issue!
+  """Issues that contain every word of `term` in their title, description or identifier."""
+  searchIssues(term: String!, teamId: String, filter: IssueFilter, includeComments: Boolean, PAGE): IssueSearchPayload!
+  issueRelation(id: String!): IssueRelation!
+  comments(filter: CommentFilter, PAGE): CommentConnection!
+  comment(id: String): Comment!
+  attachments(filter: AttachmentFilter, PAGE): AttachmentConnection!
+  attachment(id: String!): Attachment!
+  """Attachments with exactly this address. Use it to find the issue that belongs to something elsewhere."""
+  attachmentsForURL(url: String!, PAGE): AttachmentConnection!
+  __schema: __Schema!
+  __type(name: String!): __Type
+}
+
+type Mutation {
+  issueCreate(input: IssueCreateInput!): IssuePayload!
+  """Changes the fields that are given. Null clears one."""
+  issueUpdate(id: String!, input: IssueUpdateInput!): IssuePayload!
+  """Deletes an issue for good. ptrack has no trash."""
+  issueDelete(id: String!, permanentlyDelete: Boolean): IssueArchivePayload!
+  issueAddLabel(id: String!, labelId: String!): IssuePayload!
+  issueRemoveLabel(id: String!, labelId: String!): IssuePayload!
+  commentCreate(input: CommentCreateInput!): CommentPayload!
+  commentUpdate(id: String!, input: CommentUpdateInput!, skipEditedAt: Boolean): CommentPayload!
+  commentDelete(id: String!): DeletePayload!
+  """Attaches a link to an issue. An issue has one attachment per address: a second one with the same address replaces the first."""
+  attachmentCreate(input: AttachmentCreateInput!): AttachmentPayload!
+  attachmentLinkURL(issueId: String!, url: String!, title: String, createAsUser: String, id: String): AttachmentPayload!
+  attachmentUpdate(id: String!, input: AttachmentUpdateInput!): AttachmentPayload!
+  attachmentDelete(id: String!): DeletePayload!
+  issueRelationCreate(input: IssueRelationCreateInput!): IssueRelationPayload!
+  issueRelationDelete(id: String!): DeletePayload!
+  issueLabelCreate(input: IssueLabelCreateInput!): IssueLabelPayload!
+}
+
+type PageInfo { hasNextPage: Boolean! hasPreviousPage: Boolean! startCursor: String endCursor: String }
+
+type Organization { id: ID! name: String! urlKey: String! }
+
+type User {
+  id: ID!
+  name: String!
+  displayName: String!
+  """Always empty: ptrack doesn't know anyone's email address."""
+  email: String!
+  """Whether this is the person the API key belongs to."""
+  isMe: Boolean!
+  active: Boolean!
+  initials: String!
+  avatarBackgroundColor: String!
+  url: String!
+  organization: Organization!
+  assignedIssues(filter: IssueFilter, PAGE): IssueConnection!
+  createdIssues(filter: IssueFilter, PAGE): IssueConnection!
+}
+
+type Team {
+  id: ID!
+  """What this team's identifiers start with, such as "ENG"."""
+  key: String!
+  name: String!
+  displayName: String!
+  issueCount: Int!
+  """Where a new issue starts."""
+  defaultIssueState: WorkflowState
+  states(filter: WorkflowStateFilter, PAGE): WorkflowStateConnection!
+  issues(filter: IssueFilter, PAGE): IssueConnection!
+  labels(filter: IssueLabelFilter, PAGE): IssueLabelConnection!
+  members(filter: UserFilter, includeDisabled: Boolean, PAGE): UserConnection!
+}
+
+type WorkflowState {
+  id: ID!
+  name: String!
+  """"backlog", "unstarted", "started", "completed" or "canceled"."""
+  type: String!
+  color: String!
+  position: Float!
+  team: Team!
+  issues(filter: IssueFilter, PAGE): IssueConnection!
+}
+
+type IssueLabel {
+  id: ID!
+  name: String!
+  color: String!
+  issues(filter: IssueFilter, PAGE): IssueConnection!
+}
+
+type Project {
+  id: ID!
+  name: String!
+  color: String!
+  url: String!
+  issues(filter: IssueFilter, PAGE): IssueConnection!
+}
+
+type Issue {
+  id: ID!
+  """The team's key and the number, such as "ENG-42"."""
+  identifier: String!
+  number: Float!
+  title: String!
+  """Markdown."""
+  description: String
+  url: String!
+  """A name for a git branch about this issue."""
+  branchName: String!
+  """0 none, 1 urgent, 2 high, 3 medium, 4 low."""
+  priority: Float!
+  priorityLabel: String!
+  estimate: Float
+  dueDate: TimelessDate
+  sortOrder: Float!
+  state: WorkflowState!
+  team: Team!
+  assignee: User
+  creator: User
+  project: Project
+  parent: Issue
+  labelIds: [String!]!
+  createdAt: DateTime!
+  updatedAt: DateTime!
+  completedAt: DateTime
+  canceledAt: DateTime
+  labels(filter: IssueLabelFilter, PAGE): IssueLabelConnection!
+  comments(filter: CommentFilter, PAGE): CommentConnection!
+  attachments(filter: AttachmentFilter, PAGE): AttachmentConnection!
+  children(filter: IssueFilter, PAGE): IssueConnection!
+  """Links from this issue to others."""
+  relations(PAGE): IssueRelationConnection!
+  """Links from other issues to this one."""
+  inverseRelations(PAGE): IssueRelationConnection!
+}
+
+type Comment {
+  id: ID!
+  """Markdown."""
+  body: String!
+  url: String!
+  issue: Issue
+  issueId: String
+  """Who wrote it, or null if it was a program without a person behind it."""
+  user: User
+  botActor: ActorBot
+  createdAt: DateTime!
+  updatedAt: DateTime!
+  editedAt: DateTime
+}
+
+type ActorBot { type: String! name: String }
+
+type Attachment {
+  id: ID!
+  title: String!
+  subtitle: String
+  url: String!
+  metadata: JSONObject!
+  issue: Issue!
+  creator: User
+  createdAt: DateTime!
+  updatedAt: DateTime!
+}
+
+type IssueRelation {
+  id: ID!
+  type: String!
+  issue: Issue!
+  relatedIssue: Issue!
+}
+
+type IssuePayload { success: Boolean! lastSyncId: Float! issue: Issue }
+type IssueArchivePayload { success: Boolean! lastSyncId: Float! entity: Issue }
+type CommentPayload { success: Boolean! lastSyncId: Float! comment: Comment! }
+type AttachmentPayload { success: Boolean! lastSyncId: Float! attachment: Attachment! }
+type IssueRelationPayload { success: Boolean! lastSyncId: Float! issueRelation: IssueRelation! }
+type IssueLabelPayload { success: Boolean! lastSyncId: Float! issueLabel: IssueLabel! }
+type DeletePayload { success: Boolean! lastSyncId: Float! entityId: String! }
+
+"""Every id here may also be a name: a team's key, a status, a person, a project or a label."""
+input IssueCreateInput {
+  """An id of your own, as a UUID. If a request may be repeated, this keeps it from creating the issue twice."""
+  id: String
+  teamId: String!
+  title: String
+  description: String
+  stateId: String
+  priority: Int
+  assigneeId: String
+  projectId: String
+  parentId: String
+  labelIds: [String!]
+  estimate: Int
+  dueDate: TimelessDate
+  sortOrder: Float
+  """The name of the person your program acts for. It is shown together with the name of the API key."""
+  createAsUser: String
+}
+
+input IssueUpdateInput {
+  title: String
+  description: String
+  stateId: String
+  priority: Int
+  assigneeId: String
+  projectId: String
+  parentId: String
+  """Replaces all labels."""
+  labelIds: [String!]
+  addedLabelIds: [String!]
+  removedLabelIds: [String!]
+  estimate: Int
+  dueDate: TimelessDate
+  sortOrder: Float
+}
+
+input CommentCreateInput {
+  id: String
+  issueId: String
+  body: String
+  createAsUser: String
+}
+input CommentUpdateInput { body: String }
+
+input AttachmentCreateInput {
+  id: String
+  issueId: String!
+  title: String!
+  subtitle: String
+  url: String!
+  metadata: JSONObject
+  createAsUser: String
+}
+
+input AttachmentUpdateInput { title: String! subtitle: String metadata: JSONObject }
+
+input IssueRelationCreateInput {
+  id: String
+  issueId: String!
+  relatedIssueId: String!
+  type: IssueRelationType!
+}
+
+input IssueLabelCreateInput {
+  id: String
+  name: String!
+  color: String
+}
+
+"""Every condition must hold, unless they are listed in `or`."""
+input IssueFilter { and: [IssueFilter!] or: [IssueFilter!] ISSUE }
+input NullableIssueFilter { and: [NullableIssueFilter!] or: [NullableIssueFilter!] null: Boolean ISSUE }
+input IssueCollectionFilter { and: [IssueCollectionFilter!] or: [IssueCollectionFilter!] some: IssueFilter every: IssueFilter length: NumberComparator ISSUE }
+input TeamFilter { and: [TeamFilter!] or: [TeamFilter!] id: IDComparator key: StringComparator name: StringComparator issues: IssueCollectionFilter }
+input UserFilter { and: [UserFilter!] or: [UserFilter!] USER }
+input NullableUserFilter { and: [NullableUserFilter!] or: [NullableUserFilter!] null: Boolean USER }
+input WorkflowStateFilter { and: [WorkflowStateFilter!] or: [WorkflowStateFilter!] id: IDComparator name: StringComparator type: StringComparator position: NumberComparator team: TeamFilter issues: IssueCollectionFilter }
+input IssueLabelFilter { and: [IssueLabelFilter!] or: [IssueLabelFilter!] id: IDComparator name: StringComparator }
+input IssueLabelCollectionFilter { and: [IssueLabelCollectionFilter!] or: [IssueLabelCollectionFilter!] some: IssueLabelFilter every: IssueLabelFilter length: NumberComparator id: IDComparator name: StringComparator }
+input ProjectFilter { and: [ProjectFilter!] or: [ProjectFilter!] id: EntityIdentifierIDComparator name: StringComparator issues: IssueCollectionFilter }
+input NullableProjectFilter { and: [NullableProjectFilter!] or: [NullableProjectFilter!] null: Boolean id: EntityIdentifierIDComparator name: StringComparator issues: IssueCollectionFilter }
+input CommentFilter { and: [CommentFilter!] or: [CommentFilter!] COMMENT }
+input CommentCollectionFilter { and: [CommentCollectionFilter!] or: [CommentCollectionFilter!] some: CommentFilter every: CommentFilter length: NumberComparator COMMENT }
+input AttachmentFilter { and: [AttachmentFilter!] or: [AttachmentFilter!] ATTACHMENT }
+input AttachmentCollectionFilter { and: [AttachmentCollectionFilter!] or: [AttachmentCollectionFilter!] some: AttachmentFilter every: AttachmentFilter length: NumberComparator ATTACHMENT }
+
+input StringComparator { TEXT }
+input NullableStringComparator { null: Boolean TEXT }
+input IDComparator { eq: ID neq: ID in: [ID!] nin: [ID!] }
+input IssueIDComparator { eq: ID neq: ID in: [ID!] nin: [ID!] }
+input EntityIdentifierIDComparator { eq: ID neq: ID in: [ID!] nin: [ID!] }
+input BooleanComparator { eq: Boolean neq: Boolean }
+input NumberComparator { RANGE(Float) }
+input NullableNumberComparator { null: Boolean RANGE(Float) }
+input EstimateComparator { null: Boolean RANGE(Float) }
+input DateComparator { RANGE(DateTimeOrDuration) }
+input NullableDateComparator { null: Boolean RANGE(DateTimeOrDuration) }
+input NullableTimelessDateComparator { null: Boolean RANGE(TimelessDateOrDuration) }
+"###
+
+/// Fields that Linear's own SDK always asks for and ptrack has no use for. They answer with
+/// nothing, so that the SDK works. To add one, give it the type it has in Linear's schema.
+priv const LINEAR_ONLY: str = r###"
+scalar DateResolutionType
+scalar Day
+scalar FeedSummarySchedule
+scalar FrequencyResolutionType
+scalar IntegrationService
+scalar LabelGroupType
+scalar ProjectUpdateHealthType
+scalar ProjectUpdateReminderFrequency
+scalar ReleaseChannel
+scalar SLADayCountType
+scalar TeamVisibility
+type AgentSession { id: ID! }
+type ArchiveResponse { archive: String! databaseVersion: Float! includesDependencies: [String!]! totalCount: Float! }
+type Cycle { id: ID! }
+type DocumentContent { contentState: String content: String id: ID! createdAt: DateTime! restoredAt: DateTime archivedAt: DateTime updatedAt: DateTime! }
+type ExternalEntityInfo { id: String! }
+type ExternalUser { id: ID! }
+type Favorite { id: ID! }
+type Initiative { id: ID! }
+type InitiativeUpdate { id: ID! }
+type Integration { id: ID! }
+type IntegrationsSettings { id: ID! }
+type IssueSharedAccess { sharedWithCount: Int! viewerHasOnlySharedAccess: Boolean! isShared: Boolean! }
+type PaidSubscription { collectionMethod: String! seatsMaximum: Float seatsMinimum: Float nextBillingAt: DateTime seats: Float! id: ID! createdAt: DateTime! cancelAt: DateTime pendingChangeType: String type: String! canceledAt: DateTime archivedAt: DateTime updatedAt: DateTime! }
+type ProjectMilestone { id: ID! }
+type ProjectStatus { description: String color: String! name: String! position: Float! id: ID! createdAt: DateTime! archivedAt: DateTime updatedAt: DateTime! indefinite: Boolean! }
+type ProjectUpdate { id: ID! }
+type Reaction { emoji: String! id: ID! createdAt: DateTime! archivedAt: DateTime updatedAt: DateTime! }
+type SyncedExternalThread { url: String name: String displayName: String id: ID type: String! subType: String isPersonalIntegrationRequired: Boolean! isPersonalIntegrationConnected: Boolean! isConnected: Boolean! }
+type TeamMembership { id: ID! }
+type TeamPinnedResource { sortOrder: Float! cardSortOrder: Float id: ID! createdAt: DateTime! archivedAt: DateTime updatedAt: DateTime! showAsCard: Boolean! }
+type TeamResourceSection { sortOrder: Float! id: ID! createdAt: DateTime! title: String! archivedAt: DateTime updatedAt: DateTime! isDefault: Boolean! }
+type Template { id: ID! }
+type TriageResponsibility { id: ID! }
+extend type User {
+description: String avatarUrl: String statusEmoji: String disableReason: String statusLabel: String gitHubUserId: String title: String timezone: String calendarHash: String
+createdIssueCount: Int!
+lastSeen: DateTime statusUntilAt: DateTime archivedAt: DateTime
+createdAt: DateTime! updatedAt: DateTime!
+isAssignable: Boolean! @always(is: "true") isMentionable: Boolean! @always(is: "true")
+guest: Boolean! admin: Boolean! owner: Boolean! app: Boolean! supportsAgentSessions: Boolean! canAccessAnyPublicTeam: Boolean!
+inviteHash: String!
+}
+extend type Organization {
+allowedAuthServices: [String!]! previousUrlKeys: [String!]!
+allowedFileUploadContentTypes: [String!]
+createdIssueCount: Int! customerCount: Int! userCount: Int!
+authSettings: JSONObject! customersConfiguration: JSONObject! securitySettings: JSONObject!
+defaultFeedSummarySchedule: FeedSummarySchedule
+pullRequestIssueMode: String! slackProjectChannelPrefix: String!
+periodUploadVolume: Float! initiativeUpdateRemindersHour: Float! projectUpdateRemindersHour: Float! fiscalYearStartMonth: Float!
+slackProjectChannelIntegration: Integration
+logoUrl: String defaultHomeView: String defaultHomeViewTargetId: String gitBranchFormat: String
+initiativeUpdateRemindersDay: Day! projectUpdateRemindersDay: Day!
+releaseChannel: ReleaseChannel!
+createdAt: DateTime! updatedAt: DateTime!
+deletionRequestedAt: DateTime trialStartsAt: DateTime trialEndsAt: DateTime archivedAt: DateTime
+initiativeUpdateReminderFrequencyInWeeks: Float projectUpdateReminderFrequencyInWeeks: Float
+projectStatuses: [ProjectStatus!]!
+subscription: PaidSubscription
+hipaaComplianceEnabled: Boolean! samlEnabled: Boolean! scimEnabled: Boolean! roadmapEnabled: Boolean! gitLinkbackDescriptionsEnabled: Boolean! releasesEnabled: Boolean! customersEnabled: Boolean! gitLinkbackMessagesEnabled: Boolean! gitPublicLinkbackMessagesEnabled: Boolean! feedEnabled: Boolean! suggestedBranchNameEnabled: Boolean! pullRequestTourEnabled: Boolean! aiDiscussionSummariesEnabled: Boolean! aiThreadSummariesEnabled: Boolean! hideNonPrimaryOrganizations: Boolean!
+projectUpdatesReminderFrequency: ProjectUpdateReminderFrequency!
+allowMembersToInvite: Boolean restrictTeamCreationToAdmins: Boolean restrictLabelManagementToAdmins: Boolean
+slaDayCount: SLADayCountType!
+}
+extend type Team {
+cycleLockToActive: Boolean! requirePriorityToLeaveTriage: Boolean! cycleIssueAutoAssignCompleted: Boolean! cycleIssueAutoAssignStarted: Boolean! initiativesEnabled: Boolean! scimManaged: Boolean! private: Boolean! cyclesEnabled: Boolean! inheritIssueEstimation: Boolean! inheritWorkflowStatuses: Boolean! viewerCanJoin: Boolean! viewerCanLeave: Boolean! issueEstimationExtended: Boolean! issueEstimationAllowZero: Boolean! aiDiscussionSummariesEnabled: Boolean! aiThreadSummariesEnabled: Boolean! groupIssueHistory: Boolean! slackIssueComments: Boolean! slackNewIssue: Boolean! slackIssueStatuses: Boolean! triageEnabled: Boolean! issueOrderingNoPriorityFirst: Boolean! issueSortOrderDefaultToBottom: Boolean!
+cycleCalenderUrl: String! setIssueSortOrderOnStateChange: String! inviteHash: String!
+pinnedResources: [TeamPinnedResource!]!
+upcomingCycleCount: Float! autoArchivePeriod: Float! cycleStartDay: Float! defaultIssueEstimate: Float! cycleDuration: Float! cycleCooldownTime: Float!
+autoClosePeriod: Float
+resourceSections: [TeamResourceSection!]!
+securitySettings: JSONObject!
+integrationsSettings: IntegrationsSettings
+timezone: String! @always(is: "\"Etc/UTC\"")
+scimGroupName: String autoCloseStateId: String icon: String defaultTemplateForMembersId: String defaultTemplateForNonMembersId: String color: String description: String
+activeCycle: Cycle
+defaultTemplateForMembers: Template defaultTemplateForNonMembers: Template defaultProjectTemplate: Template
+issueEstimationType: String! @always(is: "\"notUsed\"")
+ledInitiativeCount: Int!
+createdAt: DateTime! updatedAt: DateTime!
+parent: Team
+triageResponsibility: TriageResponsibility
+retiredAt: DateTime archivedAt: DateTime
+viewerMembership: TeamMembership
+visibility: TeamVisibility! @always(is: "\"public\"")
+mergeWorkflowState: WorkflowState draftWorkflowState: WorkflowState startWorkflowState: WorkflowState mergeableWorkflowState: WorkflowState reviewWorkflowState: WorkflowState triageIssueState: WorkflowState markedAsDuplicateWorkflowState: WorkflowState
+allMembersCanJoin: Boolean autoCloseChildIssues: Boolean autoCloseParentIssues: Boolean
+}
+extend type WorkflowState {
+description: String
+inheritedFrom: WorkflowState
+createdAt: DateTime! updatedAt: DateTime!
+archivedAt: DateTime
+}
+extend type Comment {
+reactionData: JSONObject!
+reactions: [Reaction!]!
+documentContentId: String initiativeId: String initiativeUpdateId: String projectId: String projectUpdateId: String quotedText: String resolvingCommentId: String parentId: String
+documentContent: DocumentContent
+agentSession: AgentSession
+externalThread: SyncedExternalThread
+syncedWith: [ExternalEntityInfo!]
+externalUser: ExternalUser
+initiative: Initiative
+initiativeUpdate: InitiativeUpdate
+project: Project
+projectUpdate: ProjectUpdate
+resolvingComment: Comment parent: Comment
+resolvedAt: DateTime archivedAt: DateTime
+onBehalfOf: User resolvingUser: User
+}
+extend type Issue {
+slaBreachesAt: DateTime addedToCycleAt: DateTime addedToProjectAt: DateTime autoArchivedAt: DateTime autoClosedAt: DateTime addedToTeamAt: DateTime slaHighRiskAt: DateTime slaMediumRiskAt: DateTime slaStartedAt: DateTime startedAt: DateTime triagedAt: DateTime startedTriageAt: DateTime snoozedUntilAt: DateTime archivedAt: DateTime
+reactionData: JSONObject!
+slaType: String
+previousIdentifiers: [String!]!
+projectMilestone: ProjectMilestone
+customerTicketCount: Int!
+reactions: [Reaction!]!
+sharedAccess: IssueSharedAccess! @always(is: "{\"isShared\":false,\"sharedWithCount\":0,\"sharedWithUsers\":[],\"disallowedIssueFields\":[],\"viewerHasOnlySharedAccess\":false}")
+delegate: User asksRequester: User snoozedBy: User
+botActor: ActorBot
+favorite: Favorite
+sourceComment: Comment
+cycle: Cycle
+syncedWith: [ExternalEntityInfo!]
+externalUserCreator: ExternalUser asksExternalUserRequester: ExternalUser
+integrationSourceType: IntegrationService
+subIssueSortOrder: Float
+prioritySortOrder: Float! boardOrder: Float!
+lastAppliedTemplate: Template recurringIssueTemplate: Template
+trashed: Boolean
+inheritsSharedAccess: Boolean!
+}
+extend type Project {
+description: String! slugId: String!
+progress: Float! prioritySortOrder: Float! sortOrder: Float! scope: Float!
+integrationsSettings: IntegrationsSettings
+microsoftTeamsChannelId: String slackChannelId: String content: String icon: String
+labelIds: [String!]!
+favorite: Favorite
+status: ProjectStatus! @always(is: "{\"id\":\"started\",\"name\":\"In Progress\",\"type\":\"started\",\"color\":\"#b7892b\",\"position\":0,\"indefinite\":false,\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"updatedAt\":\"1970-01-01T00:00:00.000Z\"}")
+updateRemindersDay: Day
+priorityLabel: String! @always(is: "\"No priority\"")
+documentContent: DocumentContent
+targetDate: TimelessDate startDate: TimelessDate
+syncedWith: [ExternalEntityInfo!]
+updateReminderFrequency: Float updateRemindersHour: Float updateReminderFrequencyInWeeks: Float
+convertedFromIssue: Issue
+lastUpdate: ProjectUpdate
+lastAppliedTemplate: Template
+resourceCount: Int! priority: Int!
+health: ProjectUpdateHealthType
+startDateResolution: DateResolutionType targetDateResolution: DateResolutionType
+frequencyResolution: FrequencyResolutionType!
+createdAt: DateTime! updatedAt: DateTime!
+healthUpdatedAt: DateTime autoArchivedAt: DateTime canceledAt: DateTime completedAt: DateTime startedAt: DateTime projectUpdateRemindersPausedUntilAt: DateTime archivedAt: DateTime
+lead: User creator: User
+completedScopeHistory: [Float!]! completedIssueCountHistory: [Float!]! scopeHistory: [Float!]! issueCountHistory: [Float!]! inProgressScopeHistory: [Float!]!
+trashed: Boolean
+slackIssueComments: Boolean! slackNewIssue: Boolean! slackIssueStatuses: Boolean!
+state: String! @always(is: "\"started\"")
+}
+extend type ActorBot {
+avatarUrl: String subType: String userDisplayName: String
+id: ID
+}
+extend type IssueLabel {
+groupType: LabelGroupType
+parent: IssueLabel inheritedFrom: IssueLabel
+description: String
+createdAt: DateTime! updatedAt: DateTime!
+team: Team
+creator: User retiredBy: User
+lastAppliedAt: DateTime archivedAt: DateTime
+isGroup: Boolean!
+}
+extend type Attachment {
+source: JSONObject
+sourceType: String bodyData: String
+externalUserCreator: ExternalUser
+originalIssue: Issue
+archivedAt: DateTime
+groupBySource: Boolean!
+}
+extend type IssueRelation {
+createdAt: DateTime! updatedAt: DateTime!
+archivedAt: DateTime
+}
+extend type IssueSearchPayload {
+archivePayload: ArchiveResponse! @always(is: "{\"archive\":\"\",\"databaseVersion\":0,\"includesDependencies\":[],\"totalCount\":0}")
+}
+"###
+
+/// How GraphQL describes itself, for API explorers and code generators.
+priv const INTROSPECTION: str = r###"
+enum __TypeKind { SCALAR OBJECT INTERFACE UNION ENUM INPUT_OBJECT LIST NON_NULL }
+type __Schema { description: String types: [__Type!]! queryType: __Type! mutationType: __Type subscriptionType: __Type directives: [__Directive!]! }
+type __Type {
+  kind: __TypeKind! name: String description: String specifiedByURL: String isOneOf: Boolean ofType: __Type
+  fields(includeDeprecated: Boolean): [__Field!] inputFields(includeDeprecated: Boolean): [__InputValue!] enumValues(includeDeprecated: Boolean): [__EnumValue!]
+  interfaces: [__Type!] possibleTypes: [__Type!]
+}
+type __Field { name: String! description: String args(includeDeprecated: Boolean): [__InputValue!]! type: __Type! isDeprecated: Boolean! deprecationReason: String }
+type __InputValue { name: String! description: String type: __Type! defaultValue: String isDeprecated: Boolean! deprecationReason: String }
+type __EnumValue { name: String! description: String isDeprecated: Boolean! deprecationReason: String }
+type __Directive { name: String! description: String isRepeatable: Boolean! locations: [String!]! args(includeDeprecated: Boolean): [__InputValue!]! }
+"###
+
+priv const PAGE_ARGS: str = "after: String before: String first: Int last: Int includeArchived: Boolean orderBy: PaginationOrderBy"
+priv const TEXT_TESTS: str = "eq: String neq: String in: [String!] nin: [String!] eqIgnoreCase: String neqIgnoreCase: String startsWith: String startsWithIgnoreCase: String notStartsWith: String endsWith: String notEndsWith: String contains: String notContains: String containsIgnoreCase: String notContainsIgnoreCase: String"
+priv const ISSUE_TESTS: str = "id: IssueIDComparator number: NumberComparator title: StringComparator description: NullableStringComparator priority: NullableNumberComparator estimate: EstimateComparator dueDate: NullableTimelessDateComparator createdAt: DateComparator updatedAt: DateComparator completedAt: NullableDateComparator canceledAt: NullableDateComparator state: WorkflowStateFilter team: TeamFilter assignee: NullableUserFilter creator: NullableUserFilter project: NullableProjectFilter parent: NullableIssueFilter labels: IssueLabelCollectionFilter children: IssueCollectionFilter comments: CommentCollectionFilter attachments: AttachmentCollectionFilter"
+priv const USER_TESTS: str = "id: IDComparator name: StringComparator displayName: StringComparator isMe: BooleanComparator active: BooleanComparator assignedIssues: IssueCollectionFilter"
+priv const COMMENT_TESTS: str = "id: IDComparator body: StringComparator createdAt: DateComparator updatedAt: DateComparator user: UserFilter issue: NullableIssueFilter"
+priv const ATTACHMENT_TESTS: str = "id: IDComparator url: StringComparator title: StringComparator subtitle: NullableStringComparator createdAt: DateComparator updatedAt: DateComparator creator: NullableUserFilter"
+priv const LISTED: [str; 9] = ["Issue", "Team", "User", "WorkflowState", "IssueLabel", "Project", "Comment", "Attachment", "IssueRelation"]
+
+/// The schema that `/graphql` serves.
+pub fn linear_schema() -> Schema fails { GqlError } {
+    let text = API_SCHEMA
+        .replace("PAGE)", "$PAGE_ARGS)")
+        .replace(" TEXT }", " $TEXT_TESTS }")
+        .replace(" ISSUE }", " $ISSUE_TESTS }")
+        .replace(" USER }", " $USER_TESTS }")
+        .replace(" COMMENT }", " $COMMENT_TESTS }")
+        .replace(" ATTACHMENT }", " $ATTACHMENT_TESTS }")
+    for ty in ["Float", "DateTimeOrDuration", "TimelessDateOrDuration"] {
+        text = text.replace("RANGE($ty)", "eq: $ty neq: $ty in: [$ty!] nin: [$ty!] lt: $ty lte: $ty gt: $ty gte: $ty")
+    }
+    for name in LISTED {
+        text.push("type ${name}Connection { nodes: [$name!]! edges: [${name}Edge!]! pageInfo: PageInfo! }\ntype ${name}Edge { node: $name! cursor: String! }\n")
+    }
+    text.push("type IssueSearchPayload { nodes: [IssueSearchResult!]! edges: [IssueSearchResultEdge!]! pageInfo: PageInfo! totalCount: Float! }\ntype IssueSearchResultEdge { node: IssueSearchResult! cursor: String! }\ntype IssueSearchResult { metadata: JSONObject! @always(is: \"{}\") }\n")
+    text.push(LINEAR_ONLY)
+    text.push(INTROSPECTION)
+    let out = read_schema(text)?
+    // Linear gives a found issue a type of its own, with the same fields.
+    if out.places.get_cloned("Issue") is .Some(from) && out.places.get_cloned("IssueSearchResult") is .Some(to) {
+        for i in 0..out.types[from].fields.len() {
+            let field = out.types[from].fields[i].clone()
+            out.types[to].fields.push(field)
+        }
+    }
+    out
+}

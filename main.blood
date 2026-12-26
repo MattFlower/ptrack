@@ -223,7 +223,7 @@ pub fn main() -> u8 {
                 }
             }
         } catch {
-            Error.Invalid { message } | Error.NotFound { message } | Error.Conflict { message } | Error.Denied { message } | Error.Storage { message } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }
+            Error.Invalid { message } | Error.NotFound { message } | Error.Conflict { message } | Error.Denied { message } | Error.Forbidden { message } | Error.Storage { message } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("ptrack: ${std.text.show(kind)} $path"); 1 }
             mcp.Error { message, .. } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }
             mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }

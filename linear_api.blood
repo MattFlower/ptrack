@@ -1,0 +1,1226 @@
+/// Answers GraphQL requests from ptrack's data, in the way Linear would.
+///
+/// Every kind of thing answers through three functions: `scalar` for a value, `one` for another
+/// thing and `many` for a list of them. Filters use the same three, so whatever can be read can
+/// be filtered on.
+namespace ptrack
+
+/// The most work one request may cause: one for every object in the answer, five for every
+/// database query and one for every twenty rows read. Linear has a similar limit.
+priv const MAX_WORK: u64 = 50_000
+priv const PAGE_SIZE: i64 = 50
+priv const MAX_PAGE_SIZE: i64 = 250
+priv const MAX_METADATA: u64 = 50_000
+priv const PRIORITY_LABELS: [str; 5] = ["No priority", "Urgent", "High", "Medium", "Low"]
+
+@derive(sql.Row)
+priv struct TeamRec { id: i64, uid: str, key: str, name: str, issues: i64 }
+@derive(sql.Row)
+priv struct NamedRec { id: i64, uid: str, name: str, color: str }
+@derive(sql.Row)
+priv struct StatusRec { id: i64, uid: str, key: str, name: str, kind: str }
+/// A status as one team sees it. Linear's statuses belong to a team, and programs rely on that.
+priv struct StateRec { uid: str, team: i64, key: str, name: str, kind: str, place: i64 }
+@derive(sql.Row)
+priv struct IssueRec {
+    id: i64
+    uid: str
+    team_id: i64
+    number: i64
+    title: str
+    description: str
+    status: str
+    priority: str
+    assignee_id: Option<i64>
+    project_id: Option<i64>
+    parent_id: Option<i64>
+    estimate: Option<i64>
+    due_date: Option<str>
+    sort_order: f64
+    created_at: str
+    updated_at: str
+    completed_at: Option<str>
+    creator: Option<str>
+    /// Ids, with a comma after each. `issues_where` fills this in.
+    labels: str
+}
+@derive(sql.Row)
+priv struct LabelUse { issue: i64, label: i64 }
+@derive(sql.Row)
+priv struct CommentRec { id: i64, uid: str, issue_id: i64, author: str, body: str, created_at: str, updated_at: str }
+@derive(sql.Row)
+priv struct AttachmentRec { id: i64, uid: str, issue_id: i64, url: str, title: str, subtitle: Option<str>, metadata: str, creator: str, created_at: str, updated_at: str }
+@derive(sql.Row)
+priv struct RelationRec { id: i64, uid: str, issue_id: i64, kind: str, other_id: i64 }
+
+priv const ISSUE_REC: str = "SELECT i.id, i.uid, i.team_id, i.number, i.title, i.description, i.status, i.priority, i.assignee_id, i.project_id, i.parent_id, i.estimate, i.due_date, i.sort_order, i.created_at, i.updated_at, i.completed_at, made.actor AS creator, '' AS labels FROM issues i LEFT JOIN activity made ON made.issue_id = i.id AND made.field = 'created'"
+priv const COMMENT_REC: str = "SELECT c.id, c.uid, c.issue_id, c.author, c.body, c.created_at, c.updated_at FROM comments c JOIN issues i ON i.id = c.issue_id"
+priv const ATTACHMENT_REC: str = "SELECT a.id, a.uid, a.issue_id, a.url, a.title, a.subtitle, a.metadata, a.creator, a.created_at, a.updated_at FROM attachments a JOIN issues i ON i.id = a.issue_id"
+
+priv enum Node {
+    Root
+    Organization
+    User { it: NamedRec }
+    Team { it: TeamRec }
+    State { it: StateRec }
+    Label { it: NamedRec }
+    Project { it: NamedRec }
+    Issue { it: IssueRec }
+    Comment { it: CommentRec }
+    Attachment { it: AttachmentRec }
+    Relation { it: RelationRec }
+    /// A program that wrote something in nobody's name.
+    Bot { name: str }
+    /// What a mutation answers: the thing it changed, or the id of the thing it deleted.
+    Payload { it: Vec<Node>, gone: str }
+    AboutSchema
+    AboutType { ty: str }
+    AboutField { it: FieldDef }
+    AboutInput { it: FieldDef }
+    AboutValue { name: str }
+    AboutDirective { name: str }
+}
+
+/// Everything needed to answer one request.
+priv struct Api {
+    access: Access
+    /// The person the key belongs to.
+    me: str
+    key_name: str
+    /// Where ptrack is, for links.
+    base: str
+    schema: Schema
+    /// Only the teams the key may see.
+    teams: Vec<TeamRec> = []
+    states: Vec<StateRec> = []
+    users: Vec<NamedRec> = []
+    labels: Vec<NamedRec> = []
+    projects: Vec<NamedRec> = []
+    work: u64 = 0
+}
+
+// ---- Requests and answers ----
+
+priv fn error_value(message: str, code: str, kind: str, path: str, line: u64) -> std.json.Value {
+    let about = std.json.object()
+    about.push("type", text_value(kind))
+    about.push("code", text_value(code))
+    about.push("userError", .Bool { value: code != "INTERNAL_SERVER_ERROR" })
+    about.push("userPresentableMessage", text_value(message))
+    let out = std.json.object()
+    out.push("message", text_value(message))
+    if line > 0 {
+        let place = std.json.object()
+        place.push("line", number(line.to_i64()))
+        place.push("column", number(1))
+        out.push("locations", list_value([place.finish()]))
+    }
+    if !path.is_empty() { out.push("path", list_value([text_value(path)])) }
+    out.push("extensions", about.finish())
+    out.finish()
+}
+
+priv fn list_value(items: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for i in items { out.push(i.clone()) }
+    .List { items: out }
+}
+
+priv fn failed(status: u16, move error: std.json.Value) -> (u16, str) {
+    let out = std.json.object()
+    out.push("data", .Null)
+    out.push("errors", list_value([error]))
+    (status, std.text.show(out.finish()))
+}
+
+/// The answer to a request without a key that works.
+pub fn graphql_refusal(message: str) -> (u16, str) {
+    failed(401, error_value("Authentication required, not authenticated. $message", "AUTHENTICATION_ERROR", "authentication error", "", 0))
+}
+
+/// The answer when ptrack itself is in trouble.
+pub fn graphql_trouble(message: str) -> (u16, str) {
+    failed(500, error_value(message, "INTERNAL_SERVER_ERROR", "internal error", "", 0))
+}
+
+/// Answers one GraphQL request with an HTTP status and JSON. `base` is the address ptrack was
+/// reached at, for the links in the answer.
+pub fn answer_graphql(caller: Caller, base: str, message: [u8]) -> (u16, str) needs { sql.Db } {
+    let .Key { name, key_name, access, .. } = caller else { return graphql_refusal("Send a ptrack API key in the Authorization header.") }
+    let request = std.json.decode_bytes<GqlRequest>(message) catch {
+        e => return failed(400, error_value("The request body isn't valid JSON for GraphQL: ${std.text.show(e)}", "BAD_REQUEST", "graphql error", "", 0))
+    }
+    let schema = linear_schema() catch { e => return graphql_trouble(e.message) }
+    let (mutation, plans) = plan_request(schema, request) catch {
+        e => return failed(400, error_value(e.message, if e.syntax { "GRAPHQL_PARSE_FAILED" } else { "GRAPHQL_VALIDATION_FAILED" }, "graphql error", "", e.line))
+    }
+    let api = Api { access: access.clone(), me: name.clone(), key_name: key_name.clone(), base: base.clone(), schema }
+    let at = ""
+    match try api.run(mutation, plans, mut at) {
+        .Ok(data) => {
+            let out = std.json.object()
+            out.push("data", data)
+            (200, std.text.show(out.finish()))
+        }
+        .Err(e) => match e {
+            .NotFound { message: why } => failed(200, error_value(if why.starts_with("Entity not found") { why } else { "Entity not found: $why" }, "INPUT_ERROR", "invalid input", at, 0)),
+            .Forbidden { message: why } => failed(200, error_value(why, "FORBIDDEN", "forbidden", at, 0)),
+            .Storage { message: why } => failed(500, error_value(why, "INTERNAL_SERVER_ERROR", "internal error", at, 0)),
+            _ => failed(200, error_value(e.message(), "INPUT_ERROR", "invalid input", at, 0)),
+        },
+    }
+}
+
+/// Runs a whole request in one transaction. Either every mutation in it happens or none does, and
+/// a query sees one moment in time.
+priv fn Api.run(mut a: Api, mutation: bool, plans: [Plan], mut at: str) -> std.json.Value needs { sql.Db } fails { Error } {
+    let tx = sql.Db.begin(if mutation { sql.TxMode.Immediate } else { sql.TxMode.Deferred }) catch { e => fail storage(e) }
+    errdefer rollback(tx)
+    let out = provide { sql.InTx(tx) } {
+        a.load_in()?
+        let answer = std.json.object()
+        for p in plans {
+            at = p.key.clone()
+            answer.push(p.key, if mutation && p.constant is .None { a.change_in(p)? } else { a.answer(.Root, p)? })
+        }
+        answer.finish()
+    }
+    if mutation { commit(tx)? } else { rollback(tx) }
+    out
+}
+
+/// Reads the short lists that nearly every answer needs.
+priv fn Api.load_in(mut a: Api) needs { sql.Db } fails { Error } {
+    let teams = sql"SELECT id, uid, key, name, (SELECT count(*) FROM issues i WHERE i.team_id = teams.id) AS issues FROM teams ORDER BY id".query_as<TeamRec>() catch { e => fail storage(e) }
+    a.teams = []
+    for t in teams { if a.access.teams is .None || (a.access.teams ?? []).contains(t.id) { a.teams.push(t.clone()) } }
+    a.users = sql"SELECT id, uid, name, color FROM users ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
+    a.labels = sql"SELECT id, uid, name, color FROM labels ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
+    a.projects = sql"SELECT id, uid, name, color FROM projects ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
+    let ids = sql"SELECT id, uid, key, name, kind FROM statuses".query_as<StatusRec>() catch { e => fail storage(e) }
+    a.states = []
+    let order = list_statuses()?
+    for t in a.teams {
+        for i in 0..order.len() {
+            for s in ids {
+                if s.id != order[i].id { continue }
+                let h = std.enc.hex_str(std.crypto.sha256("${t.uid}/${s.uid}"))
+                let uid = "${h[..8]}-${h[8..12]}-5${h[13..16]}-a${h[17..20]}-${h[20..32]}"
+                a.states.push(StateRec { uid, team: t.id, key: s.key.clone(), name: s.name.clone(), kind: s.kind.clone(), place: i.to_i64() })
+            }
+        }
+    }
+}
+
+priv fn Api.spend(mut a: Api, work: u64) fails { Error } {
+    a.work += work
+    if a.work > MAX_WORK { fail invalid("Query too complex: ask for fewer things at once, with a smaller \"first\" or a narrower filter.") }
+}
+
+// ---- Answering ----
+
+priv fn Api.show(mut a: Api, node: Node, plans: [Plan]) -> std.json.Value needs { sql.Db } fails { Error } {
+    a.spend(1)?
+    let out = std.json.object()
+    for p in plans { out.push(p.key, a.answer(node, p)?) }
+    out.finish()
+}
+
+priv fn Api.answer(mut a: Api, node: Node, p: Plan) -> std.json.Value needs { sql.Db } fails { Error } {
+    if p.constant is .Some(value) { return value.clone() }
+    if p.subs.is_empty() { return a.scalar(node, p.name)? }
+    if p.ty.starts_with("__") { return a.describe(node, p)? }
+    // A key that can't read may still ask who it belongs to, and see what it just changed.
+    if !(node is .Payload { .. }) && !(node is .Root && p.name == "viewer") && p.name != "organization" { a.access.need("read")? }
+    if p.ty.ends_with("Connection") || p.ty == "IssueSearchPayload" {
+        let nodes = if node is .Root { a.root_many(p)? } else { a.many(node, p.name)? }
+        return a.page(nodes, p)?
+    }
+    let next: Option<Node> = if node is .Root { .Some(a.root_one(p)?) } else { a.one(node, p.name)? }
+    match next { .Some(n) => a.show(n, p.subs)?, .None => .Null }
+}
+
+/// When something was made or changed, or `.None` for things ptrack keeps no dates for.
+priv fn Node.date(n: Node, changed: bool) -> Option<str> {
+    match n {
+        .Issue { it } => .Some(if changed { it.updated_at.clone() } else { it.created_at.clone() }),
+        .Comment { it } => .Some(if changed { it.updated_at.clone() } else { it.created_at.clone() }),
+        .Attachment { it } => .Some(if changed { it.updated_at.clone() } else { it.created_at.clone() }),
+        _ => .None,
+    }
+}
+
+/// One page of a list. A cursor is the date and id of an item, so pages stay right while items
+/// are added, and even when the item itself is gone.
+priv fn Api.page(mut a: Api, nodes: [Node], p: Plan) -> std.json.Value needs { sql.Db } fails { Error } {
+    let changed = p.text("orderBy") == .Some("updatedAt")
+    let filter = p.arg("filter")
+    let rows: Vec<(str, Node)> = []
+    for i in 0..nodes.len() {
+        if !(filter is .Null) && !a.fits(.Some(nodes[i].clone()), filter)? { continue }
+        // Things without dates keep the order they are in.
+        let date = nodes[i].date(changed) ?? "${999_999_999 - i}"
+        let id = a.scalar(nodes[i], "id")?
+        if id is .Str { value } { rows.push(("${date}_$value", nodes[i].clone())) }
+    }
+    rows.sort_by(|x, y| std.text.cmp(y.0, x.0))
+    let (from, to) = (0u64, rows.len())
+    if p.text("after") is .Some(cursor) { while from < to && rows[from].0 >= cursor { from += 1 } }
+    if p.text("before") is .Some(cursor) { while to > from && rows[to - 1].0 <= cursor { to -= 1 } }
+    if page_size(p, "last")? is .Some(n) && p.arg("first") is .Null {
+        if to - from > n { from = to - n }
+    } else {
+        let n = page_size(p, "first")? ?? PAGE_SIZE.to_u64()
+        if to - from > n { to = from + n }
+    }
+    let out = std.json.object()
+    for part in p.subs {
+        if part.constant is .Some(value) { out.push(part.key, value.clone()); continue }
+        let value: std.json.Value = .Null
+        match part.name {
+            "nodes" => {
+                let items: Vec<std.json.Value> = []
+                for i in from..to { items.push(a.show(rows[i].1, part.subs)?) }
+                value = list_value(items)
+            }
+            "edges" => {
+                let items: Vec<std.json.Value> = []
+                for i in from..to {
+                    let edge = std.json.object()
+                    for e in part.subs { edge.push(e.key, if e.constant is .Some(v) { v.clone() } else if e.name == "cursor" { text_value(rows[i].0) } else { a.show(rows[i].1, e.subs)? }) }
+                    items.push(edge.finish())
+                }
+                value = list_value(items)
+            }
+            "pageInfo" => {
+                let info = std.json.object()
+                for e in part.subs {
+                    info.push(e.key, match e.name {
+                        "hasNextPage" => .Bool { value: to < rows.len() },
+                        "hasPreviousPage" => .Bool { value: from > 0 },
+                        "startCursor" => if from < to { text_value(rows[from].0) } else { .Null },
+                        "endCursor" => if from < to { text_value(rows[to - 1].0) } else { .Null },
+                        _ => e.constant ?? .Null,
+                    })
+                }
+                value = info.finish()
+            }
+            "totalCount" => value = number(rows.len().to_i64()),
+            _ => (),
+        }
+        out.push(part.key, value)
+    }
+    out.finish()
+}
+
+priv fn page_size(p: Plan, name: str) -> Option<u64> fails { Error } {
+    let .Some(n) = whole(p.arg(name)) else { return .None }
+    if n < 0 || n > MAX_PAGE_SIZE { fail invalid("\"$name\" must be between 0 and $MAX_PAGE_SIZE.") }
+    .Some(n.to_u64())
+}
+
+priv fn whole(v: std.json.Value) -> Option<i64> { if v is .Number { value } { (try std.num.parse_i64(value.text)).ok() } else { .None } }
+priv fn optional(text: Option<str>) -> std.json.Value { if text is .Some(t) { text_value(t) } else { .Null } }
+priv fn decimal(x: f64) -> std.json.Value { std.json.decode<std.json.Value>(std.json.encode(x)) ?? .Null }
+
+// ---- Values ----
+
+priv fn state_color(kind: str) -> str {
+    match kind {
+        "backlog" => "#8a7a5c",
+        "unstarted" => "#9a958c",
+        "started" => "#b7892b",
+        "completed" => "#4d7c3a",
+        _ => "#a09a90",
+    }
+}
+
+priv fn initials(name: str) -> str {
+    let out = ""
+    let words: u64 = 0
+    for w in name.split_whitespace() {
+        if words < 2 { out.push(w[..std.text.scalar_len(w.byte(0))]) }
+        words += 1
+    }
+    out.upper()
+}
+
+priv fn Api.scalar(mut a: Api, node: Node, name: str) -> std.json.Value needs { sql.Db } fails { Error } {
+    match node {
+        .Organization => match name {
+            "id" => text_value("00000000-0000-4000-a000-000000000001"),
+            _ => text_value("ptrack"),
+        },
+        .User { it } => match name {
+            "id" => text_value(it.uid),
+            "name" | "displayName" => text_value(it.name),
+            "email" => text_value(""),
+            "isMe" => .Bool { value: it.name == a.me },
+            "active" => .Bool { value: true },
+            "initials" => text_value(initials(it.name)),
+            "avatarBackgroundColor" => text_value(it.color),
+            "url" => text_value("${a.base}/"),
+            _ => .Null,
+        },
+        .Team { it } => match name {
+            "id" => text_value(it.uid),
+            "key" => text_value(it.key),
+            "name" | "displayName" => text_value(it.name),
+            "issueCount" => number(it.issues),
+            _ => .Null,
+        },
+        .State { it } => match name {
+            "id" => text_value(it.uid),
+            "name" => text_value(it.name),
+            "type" => text_value(it.kind),
+            "color" => text_value(state_color(it.kind)),
+            "position" => number(it.place),
+            _ => .Null,
+        },
+        .Label { it } => match name {
+            "id" => text_value(it.uid),
+            "name" => text_value(it.name),
+            "color" => text_value(it.color),
+            _ => .Null,
+        },
+        .Project { it } => match name {
+            "id" => text_value(it.uid),
+            "name" => text_value(it.name),
+            "color" => text_value(it.color),
+            "url" => text_value("${a.base}/"),
+            _ => .Null,
+        },
+        .Issue { it } => a.issue_scalar(it, name),
+        .Comment { it } => match name {
+            "id" => text_value(it.uid),
+            "body" => text_value(it.body),
+            "createdAt" => text_value(it.created_at),
+            "updatedAt" => text_value(it.updated_at),
+            "editedAt" => if it.updated_at != it.created_at { text_value(it.updated_at) } else { .Null },
+            "issueId" => if a.issue_by_id(it.issue_id)? is .Some(i) { text_value(i.uid) } else { .Null },
+            "url" => if a.issue_by_id(it.issue_id)? is .Some(i) { text_value("${a.issue_url(i)}#comment-${it.uid[..8]}") } else { .Null },
+            _ => .Null,
+        },
+        .Attachment { it } => match name {
+            "id" => text_value(it.uid),
+            "title" => text_value(it.title),
+            "subtitle" => optional(it.subtitle),
+            "url" => text_value(it.url),
+            "metadata" => std.json.decode<std.json.Value>(it.metadata) ?? .Null,
+            "createdAt" => text_value(it.created_at),
+            "updatedAt" => text_value(it.updated_at),
+            _ => .Null,
+        },
+        .Relation { it } => match name {
+            "id" => text_value(it.uid),
+            "type" => text_value(it.kind),
+            _ => .Null,
+        },
+        .Bot { name: who } => match name {
+            "type" => text_value("api"),
+            "name" => text_value(who),
+            _ => .Null,
+        },
+        .Payload { gone, .. } => match name {
+            "success" => .Bool { value: true },
+            // This change gets its own number when it is saved.
+            "lastSyncId" => number(revision()? + 1),
+            "entityId" => text_value(gone),
+            _ => .Null,
+        },
+        _ => a.about(node, name),
+    }
+}
+
+priv fn Api.identifier(a: Api, it: IssueRec) -> str {
+    for t in a.teams { if t.id == it.team_id { return "${t.key}-${it.number}" } }
+    "${it.number}"
+}
+
+priv fn Api.issue_url(a: Api, it: IssueRec) -> str { "${a.base}/issue/${a.identifier(it)}" }
+
+priv fn Api.issue_scalar(a: Api, it: IssueRec, name: str) -> std.json.Value {
+    match name {
+        "id" => text_value(it.uid),
+        "identifier" => text_value(a.identifier(it)),
+        "number" => number(it.number),
+        "title" => text_value(it.title),
+        "description" => if it.description.is_empty() { .Null } else { text_value(it.description) },
+        "url" => text_value(a.issue_url(it)),
+        "branchName" => {
+            let who = status_key(a.me.split_whitespace()[0]).replace("_", "-")
+            let about = status_key(it.title).replace("_", "-")
+            let short = about[..about.floor_char_boundary(60)].clone().trim_matches("-")
+            let start = "${if who.is_empty() { "" } else { "$who/" }}${std.text.ascii_lower_str(a.identifier(it))}"
+            text_value(if short.is_empty() { start } else { "$start-$short" })
+        }
+        "priority" => {
+            let at: i64 = 0
+            for i in 0..PRIORITIES.len() { if PRIORITIES[i] == it.priority { at = i.to_i64() } }
+            number(at)
+        }
+        "priorityLabel" => {
+            let label = ""
+            for i in 0..PRIORITIES.len() { if PRIORITIES[i] == it.priority { label = PRIORITY_LABELS[i].clone() } }
+            text_value(label)
+        }
+        "estimate" => if it.estimate is .Some(n) { number(n) } else { .Null },
+        "dueDate" => optional(it.due_date),
+        "sortOrder" => decimal(it.sort_order),
+        "createdAt" => text_value(it.created_at),
+        "updatedAt" => text_value(it.updated_at),
+        "completedAt" | "canceledAt" => {
+            let wanted = if name == "completedAt" { "completed" } else { "canceled" }
+            for s in a.states { if s.key == it.status && s.kind == wanted { return optional(it.completed_at) } }
+            .Null
+        }
+        "labelIds" => {
+            let ids: Vec<std.json.Value> = []
+            for l in a.labels_of(it) { ids.push(text_value(l.uid)) }
+            list_value(ids)
+        }
+        _ => .Null,
+    }
+}
+
+priv fn Api.labels_of(a: Api, it: IssueRec) -> Vec<NamedRec> {
+    let ids = it.labels.split(",")
+    let out: Vec<NamedRec> = []
+    for l in a.labels { if ids.contains("${l.id}") { out.push(l.clone()) } }
+    out
+}
+
+// ---- Connections between things ----
+
+priv fn by_id(list: [NamedRec], id: Option<i64>) -> Option<NamedRec> {
+    if id is .Some(wanted) { for x in list { if x.id == wanted { return .Some(x.clone()) } } }
+    .None
+}
+
+/// The person behind a name in history or on a comment, such as "Sam (deploy script)". A name
+/// given with `createAsUser` is only what a program said, so it never counts as that person.
+priv fn Api.person(a: Api, author: str) -> Option<NamedRec> {
+    if (try author.find(" (via ")).ok() is .Some(_) { return .None }
+    for u in a.users { if u.name == author { return .Some(u.clone()) } }
+    if !author.ends_with(")") { return .None }
+    for u in a.users { if author.starts_with("${u.name} (") { return .Some(u.clone()) } }
+    .None
+}
+
+priv fn Api.team_node(a: Api, id: i64) -> Option<Node> {
+    for t in a.teams { if t.id == id { return .Some(.Team { it: t.clone() }) } }
+    .None
+}
+
+priv fn user_node(u: Option<NamedRec>) -> Option<Node> { if u is .Some(it) { .Some(.User { it: it.clone() }) } else { .None } }
+
+priv fn Api.issue_node(mut a: Api, id: i64) -> Option<Node> needs { sql.Db } fails { Error } {
+    if a.issue_by_id(id)? is .Some(it) { .Some(.Issue { it: it.clone() }) } else { .None }
+}
+
+priv fn Api.one(mut a: Api, node: Node, name: str) -> Option<Node> needs { sql.Db } fails { Error } {
+    match node {
+        .Team { it } => {
+            for s in a.states { if s.team == it.id && s.kind == "unstarted" { return .Some(.State { it: s.clone() }) } }
+            .None
+        }
+        .User { .. } => .Some(.Organization),
+        .State { it } => a.team_node(it.team),
+        .Issue { it } => match name {
+            "state" => {
+                for s in a.states { if s.team == it.team_id && s.key == it.status { return .Some(.State { it: s.clone() }) } }
+                .None
+            }
+            "team" => a.team_node(it.team_id),
+            "assignee" => user_node(by_id(a.users, it.assignee_id)),
+            "creator" => user_node(a.person(it.creator ?? "")),
+            "project" => if by_id(a.projects, it.project_id) is .Some(p) { .Some(.Project { it: p.clone() }) } else { .None },
+            "parent" => if it.parent_id is .Some(id) { a.issue_node(id)? } else { .None },
+            _ => .None,
+        },
+        .Comment { it } => match name {
+            "issue" => a.issue_node(it.issue_id)?,
+            "user" => user_node(a.person(it.author)),
+            "botActor" => if a.person(it.author) is .None { .Some(.Bot { name: it.author.clone() }) } else { .None },
+            _ => .None,
+        },
+        .Attachment { it } => match name {
+            "issue" => a.issue_node(it.issue_id)?,
+            "creator" => user_node(a.person(it.creator)),
+            _ => .None,
+        },
+        .Relation { it } => a.issue_node(if name == "issue" { it.issue_id } else { it.other_id })?,
+        .Payload { it, .. } => {
+            for n in it { return .Some(n.clone()) }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn Api.many(mut a: Api, node: Node, name: str) -> Vec<Node> needs { sql.Db } fails { Error } {
+    match node {
+        .Team { it } => match name {
+            "states" => a.state_nodes(.Some(it.id)),
+            "labels" => a.label_nodes(),
+            "members" => a.user_nodes(),
+            _ => { let id = it.id; a.issues_where(sql"i.team_id = $id")? }
+        },
+        .State { it } => { let (team, key) = (it.team, it.key.clone()); a.issues_where(sql"i.team_id = $team AND i.status = $key")? }
+        .Label { it } => { let id = it.id; a.issues_where(sql"EXISTS (SELECT 1 FROM issue_labels x WHERE x.issue_id = i.id AND x.label_id = $id)")? }
+        .Project { it } => { let id = it.id; a.issues_where(sql"i.project_id = $id")? }
+        .User { it } => {
+            let id = it.id
+            if name == "assignedIssues" { return a.issues_where(sql"i.assignee_id = $id")? }
+            let out: Vec<Node> = []
+            for n in a.issues_where(sql"1 = 1")? {
+                if n is .Issue { it: i } && a.person(i.creator ?? "") is .Some(u) && u.id == id { out.push(n.clone()) }
+            }
+            out
+        }
+        .Issue { it } => {
+            let id = it.id
+            match name {
+                "labels" => {
+                    let out: Vec<Node> = []
+                    for l in a.labels_of(it) { out.push(.Label { it: l.clone() }) }
+                    out
+                }
+                "children" => a.issues_where(sql"i.parent_id = $id")?,
+                "comments" => a.comments_where(sql"c.issue_id = $id")?,
+                "attachments" => a.attachments_where(sql"a.issue_id = $id")?,
+                "relations" => a.relations_where(sql"r.issue_id = $id")?,
+                "inverseRelations" => a.relations_where(sql"r.other_id = $id")?,
+                _ => [],
+            }
+        }
+        _ => [],
+    }
+}
+
+priv fn Api.state_nodes(a: Api, team: Option<i64>) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for s in a.states { if team is .None || team == .Some(s.team) { out.push(.State { it: s.clone() }) } }
+    out
+}
+priv fn Api.label_nodes(a: Api) -> Vec<Node> { [Node.Label { it: l.clone() } for l in a.labels] }
+priv fn Api.user_nodes(a: Api) -> Vec<Node> { [Node.User { it: u.clone() } for u in a.users] }
+
+// ---- Reading issues and what hangs on them ----
+
+/// Keeps everything a key limited to some teams reads inside those teams.
+priv fn Api.inside(mut a: Api, also: sql.Query) -> sql.Query fails { Error } {
+    a.spend(5)?
+    let ids: Vec<i64> = [t.id for t in a.teams]
+    // The plus keeps SQLite from starting with the team, which nearly every issue matches.
+    let parts: Vec<sql.Query> = [sql"+i.team_id IN ${sql.list(ids)}", also.clone()]
+    sql.where_all(parts)
+}
+
+priv fn Api.issues_where(mut a: Api, also: sql.Query) -> Vec<Node> needs { sql.Db } fails { Error } {
+    if a.teams.is_empty() { return [] }
+    let within = a.inside(also)?
+    let rows = sql"${sql.frag(ISSUE_REC)} ${within}".query_as<IssueRec>() catch { e => fail storage(e) }
+    a.spend(rows.len() / 20)?
+    // SQLite would read every label in use for each of these queries if this were a subquery.
+    let used: Map<i64, str> = Map.new()
+    let some = rows.len() < 50
+    for i in 0..(if some { rows.len() } else { 1 }) {
+        let id = rows[i].id
+        let list = (if some { sql"SELECT issue_id AS issue, label_id AS label FROM issue_labels WHERE issue_id = $id" } else { sql"SELECT issue_id AS issue, label_id AS label FROM issue_labels" }).query_as<LabelUse>() catch { e => fail storage(e) }
+        for l in list { used.insert(l.issue, "${used.get_cloned(l.issue) ?? ""}${l.label},") }
+    }
+    let out: Vec<Node> = []
+    for r in rows {
+        let it = r.clone()
+        it.labels = used.get_cloned(r.id) ?? ""
+        out.push(.Issue { it })
+    }
+    out
+}
+
+priv fn Api.comments_where(mut a: Api, also: sql.Query) -> Vec<Node> needs { sql.Db } fails { Error } {
+    if a.teams.is_empty() { return [] }
+    let within = a.inside(also)?
+    let rows = sql"${sql.frag(COMMENT_REC)} ${within}".query_as<CommentRec>() catch { e => fail storage(e) }
+    a.spend(rows.len() / 20)?
+    [Node.Comment { it: r.clone() } for r in rows]
+}
+
+priv fn Api.attachments_where(mut a: Api, also: sql.Query) -> Vec<Node> needs { sql.Db } fails { Error } {
+    if a.teams.is_empty() { return [] }
+    let within = a.inside(also)?
+    let rows = sql"${sql.frag(ATTACHMENT_REC)} ${within}".query_as<AttachmentRec>() catch { e => fail storage(e) }
+    a.spend(rows.len() / 20)?
+    [Node.Attachment { it: r.clone() } for r in rows]
+}
+
+/// Links between issues. Both ends have to be in teams the key may see.
+priv fn Api.relations_where(mut a: Api, also: sql.Query) -> Vec<Node> needs { sql.Db } fails { Error } {
+    if a.teams.is_empty() { return [] }
+    let ids: Vec<i64> = [t.id for t in a.teams]
+    let within = a.inside(also)?
+    let rows = sql"SELECT r.id, r.uid, r.issue_id, r.kind, r.other_id FROM relations r JOIN issues i ON i.id = r.issue_id JOIN issues o ON o.id = r.other_id ${within} AND o.team_id IN ${sql.list(ids)} ORDER BY r.id".query_as<RelationRec>() catch { e => fail storage(e) }
+    a.spend(rows.len() / 20)?
+    [Node.Relation { it: r.clone() } for r in rows]
+}
+
+priv fn Api.issue_by_id(mut a: Api, id: i64) -> Option<IssueRec> needs { sql.Db } fails { Error } {
+    for n in a.issues_where(sql"i.id = $id")? { if n is .Issue { it } { return .Some(it.clone()) } }
+    .None
+}
+
+// ---- Finding things by id or name ----
+
+priv fn missing(kind: str, given: str) -> Error { Error.NotFound { message: "Entity not found: $kind - Could not find referenced $kind \"$given\"." } }
+
+priv fn same_text(a: str, b: str) -> bool { a.lower() == b.trim().lower() }
+
+priv fn named(list: [NamedRec], kind: str, given: str) -> NamedRec fails { Error } {
+    for x in list { if x.uid == given { return x.clone() } }
+    for x in list { if same_text(x.name, given) { return x.clone() } }
+    fail missing(kind, given)
+}
+
+priv fn Api.find_team(a: Api, given: str) -> TeamRec fails { Error } {
+    for t in a.teams { if t.uid == given || same_text(t.key, given) { return t.clone() } }
+    for t in a.teams { if same_text(t.name, given) { return t.clone() } }
+    fail missing("Team", given)
+}
+
+priv fn Api.find_user(a: Api, given: str) -> NamedRec fails { Error } { named(a.users, "User", if given == "me" { a.me } else { given })? }
+
+/// A name means the status as `team` sees it.
+priv fn Api.find_state(a: Api, given: str, team: Option<i64>) -> StateRec fails { Error } {
+    for s in a.states { if s.uid == given { return s.clone() } }
+    for s in a.states { if (team is .None || team == .Some(s.team)) && (s.key == given || same_text(s.name, given)) { return s.clone() } }
+    fail missing("WorkflowState", given)
+}
+
+priv fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..36 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (text.byte(i) == '-') || (!dash && !std.text.is_ascii_hexdigit(text.byte(i))) { return false }
+    }
+    true
+}
+
+priv fn Api.find_issue(mut a: Api, given: str) -> IssueRec needs { sql.Db } fails { Error } {
+    let text = given.trim()
+    let found: Vec<Node> = []
+    if is_uuid(text) {
+        let uid = text.lower()
+        found = a.issues_where(sql"i.uid = $uid")?
+    } else if (try text.rsplit_once("-")).ok() is .Some(parts) {
+        for t in a.teams.clone() {
+            if same_text(t.key, parts.before) && (try std.num.parse_i64(parts.after)).ok() is .Some(n) { let team = t.id; found = a.issues_where(sql"i.team_id = $team AND i.number = $n")? }
+        }
+    }
+    for n in found { if n is .Issue { it } { return it.clone() } }
+    fail missing("Issue", given)
+}
+
+priv fn Api.find_comment(mut a: Api, given: str) -> CommentRec needs { sql.Db } fails { Error } {
+    let uid = given.trim().lower()
+    for n in a.comments_where(sql"c.uid = $uid")? { if n is .Comment { it } { return it.clone() } }
+    fail missing("Comment", given)
+}
+
+priv fn Api.find_attachment(mut a: Api, given: str) -> AttachmentRec needs { sql.Db } fails { Error } {
+    let uid = given.trim().lower()
+    for n in a.attachments_where(sql"a.uid = $uid")? { if n is .Attachment { it } { return it.clone() } }
+    fail missing("Attachment", given)
+}
+
+priv fn Api.find_relation(mut a: Api, given: str) -> RelationRec needs { sql.Db } fails { Error } {
+    let uid = given.trim().lower()
+    for n in a.relations_where(sql"r.uid = $uid")? { if n is .Relation { it } { return it.clone() } }
+    fail missing("IssueRelation", given)
+}
+
+priv fn Api.root_one(mut a: Api, p: Plan) -> Node needs { sql.Db } fails { Error } {
+    let id = p.text("id") ?? ""
+    match p.name {
+        "viewer" => .User { it: a.find_user("me")? },
+        "organization" => .Organization,
+        "team" => .Team { it: a.find_team(id)? },
+        "user" => .User { it: a.find_user(id)? },
+        "workflowState" => .State { it: a.find_state(id, .None)? },
+        "issueLabel" => .Label { it: named(a.labels, "IssueLabel", id)? },
+        "project" => .Project { it: named(a.projects, "Project", id)? },
+        "issue" => .Issue { it: a.find_issue(id)? },
+        "issueRelation" => .Relation { it: a.find_relation(id)? },
+        "comment" => .Comment { it: a.find_comment(id)? },
+        "attachment" => .Attachment { it: a.find_attachment(id)? },
+        _ => fail not_found("${p.name} isn't available."),
+    }
+}
+
+priv fn Api.root_many(mut a: Api, p: Plan) -> Vec<Node> needs { sql.Db } fails { Error } {
+    match p.name {
+        "teams" => [Node.Team { it: t.clone() } for t in a.teams],
+        "users" => a.user_nodes(),
+        "workflowStates" => a.state_nodes(.None),
+        "issueLabels" => a.label_nodes(),
+        "projects" => [Node.Project { it: x.clone() } for x in a.projects],
+        "issues" => a.issues_where(sql"1 = 1")?,
+        "comments" => a.comments_where(sql"1 = 1")?,
+        "attachments" => a.attachments_where(sql"1 = 1")?,
+        "attachmentsForURL" => { let url = p.text("url") ?? ""; a.attachments_where(sql"a.url = $url")? }
+        "searchIssues" => {
+            let parts: Vec<sql.Query> = [sql"1 = 1"]
+            if p.text("teamId") is .Some(t) { let team = a.find_team(t)?.id; parts.push(sql"i.team_id = $team") }
+            let comments = p.arg("includeComments") is .Bool { value: true }
+            for word in (p.text("term") ?? "").split_whitespace() {
+                let pattern = like_pattern(word)
+                parts.push(sql"(i.title LIKE $pattern ESCAPE '\\' OR i.description LIKE $pattern ESCAPE '\\' OR (SELECT key FROM teams WHERE id = i.team_id) || '-' || i.number LIKE $pattern ESCAPE '\\' OR ($comments AND EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id AND c.body LIKE $pattern ESCAPE '\\')))")
+            }
+            a.issues_where(sql"i.id IN (SELECT i.id FROM issues i ${sql.where_all(parts)})")?
+        }
+        _ => [],
+    }
+}
+
+// ---- Filters ----
+
+/// Whether something passes a filter. `node` is `.None` when there is nothing to look at, such as
+/// the assignee of an issue nobody has: that passes `null: true` and nothing else.
+priv fn Api.fits(mut a: Api, node: Option<Node>, filter: std.json.Value) -> bool needs { sql.Db } fails { Error } {
+    let .Object { keys, values } = filter else { return true }
+    for i in 0..keys.len() {
+        let (key, tests) = (keys.get(i).clone(), values.get(i).clone())
+        if tests is .Null { continue }
+        let ok = match key {
+            "and" => {
+                let all = true
+                if tests is .List { items } { for j in 0..items.len() { all = all && a.fits(node, items.get(j))? } }
+                all
+            }
+            "or" => {
+                let any = false
+                if tests is .List { items } { for j in 0..items.len() { any = any || a.fits(node, items.get(j))? } }
+                any
+            }
+            "null" => node is .None == (tests is .Bool { value: true }),
+            _ => if node is .Some(n) { a.fits_field(n, key, tests)? } else { false },
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn Api.fits_field(mut a: Api, node: Node, key: str, tests: std.json.Value) -> bool needs { sql.Db } fails { Error } {
+    match key {
+        "state" | "team" | "assignee" | "creator" | "project" | "parent" | "user" | "issue" => { let next = a.one(node, key)?; a.fits(next, tests)? }
+        "labels" | "children" | "comments" | "attachments" | "issues" | "assignedIssues" => { let list = a.many(node, key)?; a.fits_list(list, tests)? }
+        _ => {
+            // An issue goes by two ids, and Linear takes either.
+            let alias = if key == "id" && node is .Issue { it } { a.identifier(it) } else { "" }
+            let value = a.scalar(node, key)?
+            compares(value, tests, alias)
+        }
+    }
+}
+
+/// Conditions on a list hold when one item meets them all, unless they are under `every`.
+priv fn Api.fits_list(mut a: Api, list: [Node], filter: std.json.Value) -> bool needs { sql.Db } fails { Error } {
+    let .Object { keys, values } = filter else { return true }
+    let rest = std.json.object()
+    let plain = false
+    for i in 0..keys.len() {
+        let (key, tests) = (keys.get(i).clone(), values.get(i).clone())
+        if tests is .Null { continue }
+        let ok = true
+        match key {
+            "and" => if tests is .List { items } { for j in 0..items.len() { ok = ok && a.fits_list(list, items.get(j))? } },
+            "or" => if tests is .List { items } {
+                ok = false
+                for j in 0..items.len() { ok = ok || a.fits_list(list, items.get(j))? }
+            },
+            "some" => ok = a.any_fits(list, tests)?,
+            "every" => for n in list { ok = ok && a.fits(.Some(n.clone()), tests)? },
+            "length" => ok = compares(number(list.len().to_i64()), tests, ""),
+            _ => { rest.push(key, tests); plain = true }
+        }
+        if !ok { return false }
+    }
+    !plain || a.any_fits(list, rest.finish())?
+}
+
+priv fn Api.any_fits(mut a: Api, list: [Node], filter: std.json.Value) -> bool needs { sql.Db } fails { Error } {
+    for n in list { if a.fits(.Some(n.clone()), filter)? { return true } }
+    false
+}
+
+priv fn as_text(v: std.json.Value) -> str { if v is .Str { value } { value.clone() } else { "" } }
+
+priv fn equal(a: std.json.Value, b: std.json.Value, alias: str) -> bool {
+    if a is .Number { .. } && b is .Number { .. } { return order(a, b) == 0 }
+    if a is .Str { value: x } && b is .Str { value: y } { return x == y || (!alias.is_empty() && same_text(alias, y)) }
+    std.text.show(a) == std.text.show(b)
+}
+
+/// -1, 0 or 1. Dates compare correctly as text, because they are all written the same way.
+priv fn order(a: std.json.Value, b: std.json.Value) -> i64 {
+    if a is .Number { value: x } && b is .Number { value: y } {
+        let (m, n) = (std.json.decode<f64>(x.text) ?? 0.0, std.json.decode<f64>(y.text) ?? 0.0)
+        return if m < n { -1 } else if m > n { 1 } else { 0 }
+    }
+    match std.text.cmp(as_text(a), as_text(b)) { .Less => -1, .Equal => 0, .Greater => 1 }
+}
+
+priv fn compares(value: std.json.Value, tests: std.json.Value, alias: str) -> bool {
+    let .Object { keys, values } = tests else { return true }
+    let there = !(value is .Null)
+    let text = as_text(value)
+    for i in 0..keys.len() {
+        let want = values.get(i).clone()
+        if want is .Null { continue }
+        let t = as_text(want)
+        let listed = false
+        if want is .List { items } { for j in 0..items.len() { listed = listed || equal(value, items.get(j), alias) } }
+        let ok = match keys.get(i) {
+            "null" => there != (want is .Bool { value: true }),
+            "eq" => there && equal(value, want, alias),
+            "neq" => !there || !equal(value, want, alias),
+            "in" => there && listed,
+            "nin" => !there || !listed,
+            "lt" => there && order(value, want) < 0,
+            "lte" => there && order(value, want) <= 0,
+            "gt" => there && order(value, want) > 0,
+            "gte" => there && order(value, want) >= 0,
+            "eqIgnoreCase" => there && text.lower() == t.lower(),
+            "neqIgnoreCase" => text.lower() != t.lower(),
+            "startsWith" => there && text.starts_with(t),
+            "startsWithIgnoreCase" => there && text.lower().starts_with(t.lower()),
+            "notStartsWith" => !text.starts_with(t),
+            "endsWith" => there && text.ends_with(t),
+            "notEndsWith" => !text.ends_with(t),
+            "contains" => there && text.contains(t),
+            "notContains" => !text.contains(t),
+            "containsIgnoreCase" => there && text.lower().contains(t.lower()),
+            "notContainsIgnoreCase" => !text.lower().contains(t.lower()),
+            _ => true,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+// ---- Changes ----
+
+priv fn needed_scope(mutation: str) -> str {
+    match mutation {
+        "issueCreate" | "issueUpdate" | "issueAddLabel" | "issueRemoveLabel" | "attachmentCreate" | "attachmentLinkURL" | "attachmentUpdate" | "attachmentDelete" | "issueRelationCreate" | "issueRelationDelete" => "issues:create",
+        "commentCreate" => "comments:create",
+        _ => "write",
+    }
+}
+
+/// A key that can't read gets back what it needs to refer to a thing later, and nothing it
+/// didn't already know.
+priv fn check_unread(p: Plan) fails { Error } {
+    for part in p.subs {
+        for f in part.subs {
+            let open = match part.ty {
+                "Issue" => "id identifier number url".split(" ").contains(f.name) || (p.name == "issueCreate" && f.name == "title"),
+                "Comment" => "id body createdAt".split(" ").contains(f.name),
+                "Attachment" => "id url title subtitle".split(" ").contains(f.name),
+                _ => f.name == "id" || f.name == "type",
+            }
+            if !open && f.constant is .None { fail Error.Forbidden { message: "This API key can't read, so it can't ask for \"${f.name}\" here. Leave that out, or use a key with the permission \"Read\"." } }
+        }
+    }
+}
+
+priv fn given(input: std.json.Value, name: str) -> Option<std.json.Value> { (try input.get(name)).ok() }
+priv fn given_text(input: std.json.Value, name: str) -> Option<str> { if given(input, name) is .Some(.Str { value }) { .Some(value.clone()) } else { .None } }
+
+/// An id the program chose itself, or an empty string.
+priv fn own_id(input: std.json.Value) -> str fails { Error } {
+    let .Some(id) = given_text(input, "id") else { return "" }
+    if !is_uuid(id) { fail invalid("\"id\" must be a UUID, such as 3f0f7a4e-0b1c-4c5d-8a6e-2f1b3c4d5e6f.") }
+    id.lower()
+}
+
+priv fn set_uid_in(table: str, id: i64, uid: str) needs { sql.Db } fails { Error } {
+    if uid.is_empty() { return }
+    let _ = sql"UPDATE ${sql.ident(table)} SET uid = $uid WHERE id = $id".exec() catch {
+        sql.Error.UniqueViolation => fail Error.Conflict { message: "There is already something with the id $uid. If this request was sent before, it worked that time." }
+        e => fail storage(e)
+    }
+}
+
+priv fn newest_in(table: str) -> i64 needs { sql.Db } fails { Error } {
+    sql"SELECT max(id) FROM ${sql.ident(table)}".scalar<i64>() catch { e => fail storage(e) }
+}
+
+/// The name that goes on what this request writes.
+priv fn Api.author(a: Api, input: std.json.Value) -> str fails { Error } {
+    match given_text(input, "createAsUser") {
+        .Some(name) => "${clean("createAsUser", name, MAX_NAME)?} (via ${a.key_name})",
+        .None => "${a.me} (${a.key_name})",
+    }
+}
+
+priv fn Api.label_names(a: Api, input: std.json.Value, name: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    if given(input, name) is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(named(a.labels, "IssueLabel", as_text(items.get(i)))?.name.clone()) }
+    }
+    out
+}
+
+priv fn priority_name(n: i64) -> str fails { Error } {
+    if n < 0 || n > 4 { fail invalid("\"priority\" goes from 0 to 4: 0 none, 1 urgent, 2 high, 3 medium, 4 low.") }
+    PRIORITIES[n.to_u64()].clone()
+}
+
+priv fn Api.reread(mut a: Api, id: i64) -> Node needs { sql.Db } fails { Error } {
+    a.issue_node(id)? ?? fail not_found("The issue is gone.")
+}
+
+priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fails { Error } {
+    a.access.need(needed_scope(p.name))?
+    if !a.access.may("read") { check_unread(p)? }
+    let input = p.arg("input")
+    let id = p.text("id") ?? ""
+    let made: Vec<Node> = []
+    let gone = ""
+    match p.name {
+        "issueCreate" => made.push(a.create_issue_in(input)?),
+        "issueUpdate" => {
+            let it = a.find_issue(id)?
+            made.push(a.update_issue_in(it, input)?)
+        }
+        "issueAddLabel" | "issueRemoveLabel" => {
+            let it = a.find_issue(id)?
+            let label = named(a.labels, "IssueLabel", p.text("labelId") ?? "")?
+            let names: Vec<str> = []
+            for l in a.labels_of(it) { if l.id != label.id { names.push(l.name.clone()) } }
+            if p.name == "issueAddLabel" { names.push(label.name.clone()) }
+            let _ = update_issue_in(a.author(.Null)?, a.identifier(it), IssuePatch { labels: .Set(names) })?
+            made.push(a.reread(it.id)?)
+        }
+        "issueDelete" => {
+            let it = a.find_issue(id)?
+            let row = it.id
+            run_in(sql"DELETE FROM issues WHERE id = $row")?
+            made.push(.Issue { it })
+        }
+        "commentCreate" => {
+            let it = a.find_issue(given_text(input, "issueId") ?? fail invalid("\"issueId\" is missing. ptrack has comments on issues only."))?
+            let uid = own_id(input)?
+            let row = add_comment_in(a.author(input)?, a.identifier(it), given_text(input, "body") ?? "")?.id
+            set_uid_in("comments", row, uid)?
+            made = a.comments_where(sql"c.id = $row")?
+        }
+        "commentUpdate" => {
+            let row = a.find_comment(id)?.id
+            if given(input, "body") is .Some(_) {
+                let text = clean_comment(given_text(input, "body") ?? "")?
+                run_in(sql"UPDATE comments SET body = $text, updated_at = ${sql.frag(NOW)} WHERE id = $row")?
+            }
+            made = a.comments_where(sql"c.id = $row")?
+        }
+        "commentDelete" => {
+            let it = a.find_comment(id)?
+            let row = it.id
+            run_in(sql"DELETE FROM comments WHERE id = $row")?
+            gone = it.uid.clone()
+        }
+        "attachmentCreate" => made.push(a.attach_in(input)?),
+        "attachmentLinkURL" => made.push(a.attach_in(p.args)?),
+        "attachmentUpdate" => {
+            let it = a.find_attachment(id)?
+            let metadata = if given(input, "metadata") is .Some(v) && v is .Object { .. } { std.text.show(v) } else { it.metadata.clone() }
+            let subtitle = if given(input, "subtitle") is .Some(_) { given_text(input, "subtitle") } else { it.subtitle.clone() }
+            let row = attach_in(it.issue_id, a.author(.Null)?, it.url, given_text(input, "title"), subtitle, metadata)?.0
+            made = a.attachments_where(sql"a.id = $row")?
+        }
+        "attachmentDelete" => {
+            let it = a.find_attachment(id)?
+            remove_attachment_in(it.id, a.author(.Null)?)?
+            gone = it.uid.clone()
+        }
+        "issueRelationCreate" => {
+            let from = a.find_issue(given_text(input, "issueId") ?? "")?
+            let to = a.find_issue(given_text(input, "relatedIssueId") ?? "")?
+            let kind = given_text(input, "type") ?? ""
+            let uid = own_id(input)?
+            add_relation_in(a.author(.Null)?, a.identifier(from), if kind == "duplicate" { "duplicate_of" } else { kind }, a.identifier(to))?
+            let row = newest_in("relations")?
+            set_uid_in("relations", row, uid)?
+            made = a.relations_where(sql"r.id = $row")?
+        }
+        "issueRelationDelete" => {
+            let it = a.find_relation(id)?
+            let row = it.id
+            run_in(sql"DELETE FROM relations WHERE id = $row")?
+            gone = it.uid.clone()
+        }
+        "issueLabelCreate" => {
+            let uid = own_id(input)?
+            let row = create_named_in(.Label, clean("A name", given_text(input, "name") ?? "", MAX_NAME)?, given_text(input, "color"))?.id
+            set_uid_in("labels", row, uid)?
+            a.load_in()?
+            for l in a.labels { if l.id == row { made.push(.Label { it: l.clone() }) } }
+        }
+        _ => fail not_found("${p.name} isn't available."),
+    }
+    a.show(.Payload { it: made, gone }, p.subs)?
+}
+
+priv fn Api.create_issue_in(mut a: Api, input: std.json.Value) -> Node needs { sql.Db } fails { Error } {
+    let team = a.find_team(given_text(input, "teamId") ?? "")?
+    let uid = own_id(input)?
+    let new = NewIssue { title: given_text(input, "title") ?? "", team: .Some(team.key.clone()), description: given_text(input, "description"), labels: a.label_names(input, "labelIds")?, due_date: given_text(input, "dueDate") }
+    if given_text(input, "stateId") is .Some(x) { new.status = .Some(a.find_state(x, .Some(team.id))?.key.clone()) }
+    if given_text(input, "assigneeId") is .Some(x) { new.assignee = .Some(a.find_user(x)?.name.clone()) }
+    if given_text(input, "projectId") is .Some(x) { new.project = .Some(named(a.projects, "Project", x)?.name.clone()) }
+    if given_text(input, "parentId") is .Some(x) { let parent = a.find_issue(x)?; new.parent = .Some(a.identifier(parent)) }
+    if given(input, "priority") is .Some(v) && whole(v) is .Some(n) { new.priority = .Some(priority_name(n)?) }
+    if given(input, "estimate") is .Some(v) { new.estimate = whole(v) }
+    let _ = create_issue_in(a.author(input)?, new)?
+    let row = newest_in("issues")?
+    set_uid_in("issues", row, uid)?
+    if given(input, "sortOrder") is .Some(.Number { value }) {
+        let order = std.json.decode<f64>(value.text) ?? 0.0
+        run_in(sql"UPDATE issues SET sort_order = $order WHERE id = $row")?
+    }
+    a.reread(row)?
+}
+
+priv fn text_patch(input: std.json.Value, name: str) -> std.FieldPatch<str> {
+    match given(input, name) {
+        .None => .Unchanged,
+        .Some(.Str { value }) => .Set(value.clone()),
+        .Some(_) => .Clear,
+    }
+}
+
+priv fn Api.update_issue_in(mut a: Api, it: IssueRec, input: std.json.Value) -> Node needs { sql.Db } fails { Error } {
+    let patch = IssuePatch {
+        title: text_patch(input, "title"),
+        description: text_patch(input, "description"),
+        status: text_patch(input, "stateId"),
+        assignee: text_patch(input, "assigneeId"),
+        project: text_patch(input, "projectId"),
+        parent: text_patch(input, "parentId"),
+        due_date: text_patch(input, "dueDate"),
+    }
+    // The rest of ptrack goes by names.
+    if patch.status is .Set(x) { patch.status = .Set(a.find_state(x, .Some(it.team_id))?.key.clone()) }
+    if patch.assignee is .Set(x) { patch.assignee = .Set(a.find_user(x)?.name.clone()) }
+    if patch.project is .Set(x) { patch.project = .Set(named(a.projects, "Project", x)?.name.clone()) }
+    if patch.parent is .Set(x) { let parent = a.find_issue(x)?; patch.parent = .Set(a.identifier(parent)) }
+    if given(input, "priority") is .Some(v) { patch.priority = .Set(priority_name(whole(v) ?? 0)?) }
+    if given(input, "estimate") is .Some(v) { patch.estimate = if whole(v) is .Some(n) { .Set(n) } else { .Clear } }
+    if given(input, "sortOrder") is .Some(.Number { value }) { patch.sort_order = .Set(std.json.decode<f64>(value.text) ?? 0.0) }
+    let sets_labels = given(input, "labelIds") is .Some(_)
+    let added = a.label_names(input, "addedLabelIds")?
+    let removed = a.label_names(input, "removedLabelIds")?
+    if sets_labels || !added.is_empty() || !removed.is_empty() {
+        let names = if sets_labels { a.label_names(input, "labelIds")? } else { [l.name.clone() for l in a.labels_of(it)] }
+        let kept: Vec<str> = []
+        for n in names { if !removed.contains(n) { kept.push(n.clone()) } }
+        for n in added { if !kept.contains(n) { kept.push(n.clone()) } }
+        patch.labels = .Set(kept)
+    }
+    let _ = update_issue_in(a.author(.Null)?, a.identifier(it), patch)?
+    a.reread(it.id)?
+}
+
+/// Attaches a link, or replaces the one with the same address.
+priv fn Api.attach_in(mut a: Api, input: std.json.Value) -> Node needs { sql.Db } fails { Error } {
+    let it = a.find_issue(given_text(input, "issueId") ?? "")?
+    let metadata = std.text.show(given(input, "metadata") ?? std.json.object().finish())
+    if metadata == "null" { metadata = "{}" }
+    let uid = own_id(input)?
+    let (row, fresh) = attach_in(it.id, a.author(input)?, given_text(input, "url") ?? "", given_text(input, "title"), given_text(input, "subtitle"), metadata)?
+    // The id of an attachment never changes, not even when a program sends it again with another.
+    if fresh { set_uid_in("attachments", row, uid)? }
+    for n in a.attachments_where(sql"a.id = $row")? { return n.clone() }
+    fail not_found("The attachment is gone.")
+}
+
+// ---- GraphQL describing itself ----
+
+priv fn Api.describe(mut a: Api, node: Node, p: Plan) -> std.json.Value needs { sql.Db } fails { Error } {
+    let list: Option<Vec<Node>> = .None
+    let one: Option<Node> = .None
+    match node {
+        .Root => if p.name == "__schema" { one = .Some(.AboutSchema) } else {
+            let name = p.text("name") ?? ""
+            if a.schema.find(name) is .Some(_) { one = .Some(.AboutType { ty: name }) }
+        },
+        .AboutSchema => match p.name {
+            "types" => list = .Some([Node.AboutType { ty: t.name.clone() } for t in a.schema.types]),
+            "queryType" => one = .Some(.AboutType { ty: "Query" }),
+            "mutationType" => one = .Some(.AboutType { ty: "Mutation" }),
+            "directives" => list = .Some([Node.AboutDirective { name: "include" }, Node.AboutDirective { name: "skip" }]),
+            _ => (),
+        },
+        .AboutType { ty } => {
+            if ty.ends_with("!") {
+                if p.name == "ofType" { one = .Some(.AboutType { ty: ty[..ty.len() - 1].clone() }) }
+            } else if ty.starts_with("[") {
+                if p.name == "ofType" { one = .Some(.AboutType { ty: ty[1..ty.len() - 1].clone() }) }
+            } else if a.schema.find(ty) is .Some(def) {
+                match p.name {
+                    "fields" => if def.kind == .Object {
+                        let fields: Vec<Node> = []
+                        for f in def.fields { if ty != "Query" || !f.name.starts_with("__") { fields.push(.AboutField { it: f.clone() }) } }
+                        list = .Some(fields)
+                    },
+                    "inputFields" => if def.kind == .Input { list = .Some([Node.AboutInput { it: f.clone() } for f in def.fields]) },
+                    "enumValues" => if def.kind == .Enum { list = .Some([Node.AboutValue { name: v.clone() } for v in def.values]) },
+                    "interfaces" => if def.kind == .Object { list = .Some([]) },
+                    _ => (),
+                }
+            }
+        }
+        .AboutField { it } => if p.name == "args" { list = .Some([Node.AboutInput { it: f.clone() } for f in it.args]) } else { one = .Some(.AboutType { ty: it.ty.clone() }) },
+        .AboutInput { it } => one = .Some(.AboutType { ty: it.ty.clone() }),
+        .AboutDirective { .. } => list = .Some([Node.AboutInput { it: FieldDef { name: "if", doc: "", ty: "Boolean!", args: [], default: .None, constant: .None } }]),
+        _ => (),
+    }
+    if one is .Some(n) { return a.show(n, p.subs)? }
+    let .Some(nodes) = list else { return .Null }
+    let items: Vec<std.json.Value> = []
+    for n in nodes { items.push(a.show(n, p.subs)?) }
+    list_value(items)
+}
+
+priv fn Api.about(a: Api, node: Node, name: str) -> std.json.Value {
+    let doc = ""
+    let title = ""
+    match node {
+        .AboutType { ty } => {
+            if ty.ends_with("!") { return if name == "kind" { text_value("NON_NULL") } else { .Null } }
+            if ty.starts_with("[") { return if name == "kind" { text_value("LIST") } else { .Null } }
+            title = ty.clone()
+            if a.schema.find(ty) is .Some(def) {
+                if name == "kind" { return text_value(match def.kind { .Scalar => "SCALAR", .Object => "OBJECT", .Input => "INPUT_OBJECT", .Enum => "ENUM" }) }
+                if name == "isOneOf" && def.kind == .Input { return .Bool { value: false } }
+                doc = def.doc.clone()
+            }
+        }
+        .AboutField { it } => { title = it.name.clone(); doc = it.doc.clone() }
+        .AboutInput { it } => { title = it.name.clone(); doc = it.doc.clone() }
+        .AboutValue { name: value } => title = value.clone(),
+        .AboutDirective { name: directive } => {
+            title = directive.clone()
+            if name == "locations" { return list_value([text_value("FIELD"), text_value("FRAGMENT_SPREAD"), text_value("INLINE_FRAGMENT")]) }
+            if name == "isRepeatable" { return .Bool { value: false } }
+        }
+        _ => (),
+    }
+    match name {
+        "name" => text_value(title),
+        "description" => if doc.is_empty() { .Null } else { text_value(doc) },
+        "isDeprecated" => .Bool { value: false },
+        _ => .Null,
+    }
+}

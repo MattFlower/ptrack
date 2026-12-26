@@ -23,15 +23,46 @@ pub enum Caller {
     Person { account: i64, name: str, session: str }
     /// A program using an API key. It can work on issues but can't manage keys or passwords, so a
     /// leaked key can't be used to make more of them.
-    Key { account: i64, name: str, key_name: str }
+    Key { account: i64, name: str, key_name: str, access: Access }
 }
 
-@derive(sql.Row, std.Json, Eq, Show)
+/// What a key may do. These are the permissions Linear has for its keys.
+pub const SCOPES: [str; 5] = ["full", "read", "write", "issues:create", "comments:create"]
+
+/// What an API key may do, and in which teams. No teams means all of them.
+@derive(Eq, Show)
+pub struct Access { pub scopes: Vec<str>, pub teams: Option<Vec<i64>> }
+
+/// Whether the key can do everything its owner can.
+pub fn Access.is_full(a: Access) -> bool { a.scopes.contains("full") && a.teams is .None }
+
+pub fn Access.may(a: Access, scope: str) -> bool {
+    if a.scopes.contains("full") || a.scopes.contains(scope) { return true }
+    // Writing includes creating.
+    scope.ends_with(":create") && a.scopes.contains("write")
+}
+
+pub fn Access.need(a: Access, scope: str) fails { Error } {
+    if a.may(scope) { return }
+    let name = match scope {
+        "read" => "Read",
+        "write" => "Write",
+        "issues:create" => "Create and update issues",
+        "comments:create" => "Create comments",
+        _ => "Full access",
+    }
+    fail Error.Forbidden { message: "This API key isn't allowed to do that. It needs the permission \"$name\"." }
+}
+
+@derive(std.Json, Eq, Show)
 pub struct ApiKey {
     pub id: i64
     pub name: str
     /// The first characters, to tell keys apart.
     pub hint: str
+    pub scopes: Vec<str>
+    /// Keys of the teams it is limited to.
+    pub teams: Option<Vec<str>>
     pub created_at: str
     pub last_used_at: Option<str>
 }
@@ -47,6 +78,18 @@ pub struct Login { pub name: str, pub created_at: str, pub keys: i64 }
 priv struct AccountRow { id: i64, name: str, salt: str, hash: str, locked: bool }
 @derive(sql.Row)
 priv struct CallerRow { id: i64, account: i64, name: str, label: str }
+@derive(sql.Row)
+priv struct KeyRow { id: i64, account: i64, person: str, name: str, hint: str, scopes: str, all_teams: bool, teams: Option<str>, team_ids: Option<str>, created_at: str, last_used_at: Option<str> }
+
+/// A request for a new key. Without `scopes` it can do everything its owner can.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct NewKey {
+    pub name: str
+    pub scopes: Vec<str> = []
+    /// Keys of the teams to limit it to.
+    pub teams: Option<Vec<str>> = .None
+}
 
 priv fn denied(message: str) -> Error { Error.Denied { message: message.clone() } }
 
@@ -190,13 +233,21 @@ pub fn session_caller(token: str) -> Caller needs { sql.Db } fails { Error } {
 
 pub fn key_caller(secret: str) -> Caller needs { sql.Db } fails { Error } {
     let stored = fingerprint(secret)
-    let row = sql"SELECT k.id, a.id AS account, u.name, k.name AS label FROM api_keys k JOIN accounts a ON a.id = k.account_id JOIN users u ON u.id = a.user_id WHERE k.hash = $stored".query_opt<CallerRow>() catch { e => fail storage(e) }
+    let row = sql"${sql.frag(KEY_COLUMNS)} WHERE k.hash = $stored".query_opt<KeyRow>() catch { e => fail storage(e) }
     let .Some(r) = row else { return .Nobody }
     let id = r.id
     // Once a minute is precise enough and saves a write on most requests.
     run_in(sql"UPDATE api_keys SET last_used_at = ${sql.frag(NOW)} WHERE id = $id AND (last_used_at IS NULL OR last_used_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 minute'))")?
-    Caller.Key { account: r.account, name: r.name.clone(), key_name: r.label.clone() }
+    let teams: Option<Vec<i64>> = .None
+    if !r.all_teams {
+        let ids: Vec<i64> = []
+        for part in (r.team_ids ?? "").split(",") { if (try std.num.parse_i64(part)).ok() is .Some(n) { ids.push(n) } }
+        teams = .Some(ids)
+    }
+    Caller.Key { account: r.account, name: r.person.clone(), key_name: r.name.clone(), access: Access { scopes: r.scopes.split(","), teams } }
 }
+
+priv const KEY_COLUMNS: str = "SELECT k.id, k.account_id AS account, u.name AS person, k.name, k.hint, k.scopes, k.all_teams, (SELECT group_concat(t.key) FROM api_key_teams x JOIN teams t ON t.id = x.team_id WHERE x.key_id = k.id) AS teams, (SELECT group_concat(x.team_id) FROM api_key_teams x WHERE x.key_id = k.id) AS team_ids, k.created_at, k.last_used_at FROM api_keys k JOIN accounts a ON a.id = k.account_id JOIN users u ON u.id = a.user_id"
 
 priv fn account_of(caller: Caller) -> i64 fails { Error } {
     match caller {
@@ -207,19 +258,44 @@ priv fn account_of(caller: Caller) -> i64 fails { Error } {
 
 pub fn list_keys(caller: Caller) -> Vec<ApiKey> needs { sql.Db } fails { Error } {
     let account = account_of(caller)?
-    sql"SELECT id, name, hint, created_at, last_used_at FROM api_keys WHERE account_id = $account ORDER BY id".query_as<ApiKey>() catch { e => fail storage(e) }
+    let rows = sql"${sql.frag(KEY_COLUMNS)} WHERE k.account_id = $account ORDER BY k.id".query_as<KeyRow>() catch { e => fail storage(e) }
+    let out: Vec<ApiKey> = []
+    for r in rows {
+        let teams: Option<Vec<str>> = if r.all_teams { .None } else if r.teams is .Some(list) { .Some(list.split(",")) } else { .Some([]) }
+        out.push(ApiKey { id: r.id, name: r.name.clone(), hint: r.hint.clone(), scopes: r.scopes.split(","), teams, created_at: r.created_at.clone(), last_used_at: r.last_used_at.clone() })
+    }
+    out
 }
 
-pub fn create_key(caller: Caller, name: str) -> NewApiKey needs { sql.Db, std.sys.Random } fails { Error } {
+pub fn create_key(caller: Caller, input: NewKey) -> NewApiKey needs { sql.Db, std.sys.Random } fails { Error } {
     let account = account_of(caller)?
-    let label = clean("A key's name", name, MAX_NAME)?
+    let label = clean("A key's name", input.name, MAX_NAME)?
+    let scopes: Vec<str> = []
+    for s in input.scopes {
+        let scope = one_of("permission", s, SCOPES)?
+        if !scopes.contains(scope) { scopes.push(scope) }
+    }
+    if scopes.is_empty() || scopes.contains("full") { scopes = ["full"] }
+    let granted = std.text.join(scopes, ",")
+    let all_teams = input.teams is .None
+    if input.teams is .Some(list) && list.is_empty() { fail invalid("Choose at least one team, or give the key all of them.") }
     let key = "$API_KEY_PREFIX${random_hex(32)?}"
     let stored = fingerprint(key)
     let hint = key[..12].clone()
-    let made = sql"INSERT INTO api_keys(account_id, name, hint, hash, created_at) VALUES($account, $label, $hint, $stored, ${sql.frag(NOW)}) RETURNING id AS n".returning_one<NumberRow>() catch {
-        sql.Error.UniqueViolation => fail Error.Conflict { message: "You already have a key named \"$label\"." }
-        e => fail storage(e)
+    let tx = begin()?
+    errdefer rollback(tx)
+    let made = provide { sql.InTx(tx) } {
+        let row = sql"INSERT INTO api_keys(account_id, name, hint, hash, scopes, all_teams, created_at) VALUES($account, $label, $hint, $stored, $granted, $all_teams, ${sql.frag(NOW)}) RETURNING id AS n".returning_one<NumberRow>() catch {
+            sql.Error.UniqueViolation => fail Error.Conflict { message: "You already have a key named \"$label\"." }
+            e => fail storage(e)
+        }
+        for t in input.teams ?? [] {
+            let team = team_id_in(.Some(t.clone()))?
+            run_in(sql"INSERT OR IGNORE INTO api_key_teams(key_id, team_id) VALUES(${row.n}, $team)")?
+        }
+        row
     }
+    commit(tx)?
     NewApiKey { id: made.n, name: label, key }
 }
 

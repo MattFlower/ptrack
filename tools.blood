@@ -194,7 +194,27 @@ priv fn show_image(raw: str) -> mcp.Tool.Result needs { sql.Db } fails { Error }
     mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(image.data, .Standard), mime_type: image.mime.clone() }] }
 }
 
-priv fn run_call(actor: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db, std.sys.Random } {
+/// The permission a limited API key needs for a tool, besides reading.
+priv fn tool_scope(name: str) -> str {
+    match name {
+        "get_workspace" | "list_issues" | "get_issue" | "view_image" => "read",
+        "create_issue" | "update_issue" | "link_issues" | "unlink_issues" | "add_image" => "issues:create",
+        "add_comment" => "comments:create",
+        "delete_issue" | "create_label" | "create_project" => "write",
+        _ => "full",
+    }
+}
+
+/// Tools answer with whole issues and with the names of what exists, so a key that can't read or
+/// may only see some teams can't use them.
+priv fn check_tool(access: Access, name: str) fails { Error } {
+    if access.teams is .Some(_) { fail Error.Forbidden { message: "This API key is limited to some teams. MCP needs a key for all teams." } }
+    access.need("read")?
+    access.need(tool_scope(name))?
+}
+
+priv fn run_call(actor: str, access: Access, call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db, std.sys.Random } {
+    if (try check_tool(access, call.name)).err() is .Some(e) { return mcp.Tool.Result.error(e.message()) }
     if call.name == "view_image" {
         return match try show_image(call.arguments_raw) {
             .Ok(result) => result,
@@ -212,12 +232,13 @@ pub fn serve_mcp() needs { sql.Db, std.sys.Random, std.sys.Stdio } fails { mcp.E
     let session = new_session()?
     let runner = mcp.stdio.Runner.new()
     let actor = "agent"
+    let everything = Access { scopes: ["full"], teams: .None }
     while runner.next(mut session)? is .Some(event) {
         match move event {
             .Initialized { client, .. } => actor = client.name.clone(),
             .CallTool(call) => {
                 let who = match call.meta.client_info { .Some(info) => info.name.clone(), .None => actor.clone() }
-                let _ = session.reply_tool(call.id, run_call(who, call))
+                let _ = session.reply_tool(call.id, run_call(who, everything, call))
             }
             _ => (),
         }
@@ -230,7 +251,7 @@ priv struct McpMethod { method: str = "" }
 /// Answers one MCP message sent over HTTP, or `.None` when it needs no answer. Nothing is kept
 /// between requests: a client that uses the older handshake gets a session that has already been
 /// through it.
-pub fn answer_mcp(actor: str, message: [u8], version: str) -> Option<Vec<u8>> needs { sql.Db, std.sys.Random } fails { mcp.Error } {
+pub fn answer_mcp(actor: str, access: Access, message: [u8], version: str) -> Option<Vec<u8>> needs { sql.Db, std.sys.Random } fails { mcp.Error } {
     let session = new_session()?
     let method = (std.json.decode_bytes<McpMethod>(message) ?? McpMethod {}).method
     let modern = mcp.Version.parse(version) is .Some(v) && v.era() is .Modern
@@ -242,7 +263,7 @@ pub fn answer_mcp(actor: str, message: [u8], version: str) -> Option<Vec<u8>> ne
         let _ = session.take_outbound()
     }
     if session.feed(message) is .Some(event) {
-        if event is .CallTool(call) { let _ = session.reply_tool(call.id, run_call(actor, call)) }
+        if event is .CallTool(call) { let _ = session.reply_tool(call.id, run_call(actor, access, call)) }
     }
     for out in session.take_outbound() { return .Some(out.bytes.view_of().to_vec()) }
     .None

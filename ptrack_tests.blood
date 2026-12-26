@@ -297,7 +297,8 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
         assert top.issue.estimate == .Some(3)
         assert top.issue.created_at == "2025-01-01T00:00:00.000Z"
         assert top.issue.updated_at == "2025-01-05T00:00:00.000Z"
-        assert top.issue.description.contains("[PR (1)](https://example.com/1)")
+        assert top.attachments[0].title == "PR [1]" && top.attachments[0].url == "https://example.com/1"
+        assert sql"SELECT uid FROM issues WHERE number = 7".scalar<str>()? == "i1"
         assert top.issue.description.starts_with("See ENG-9, the child (ENG-9) and ENG-9.\n\n![shot.png](/images/")
         assert top.issue.description.contains("[plan.pdf](https://uploads.linear.app/w/plan) https://linear.app/acme/issue/ENG-404/gone")
         // One file used twice is stored once.
@@ -342,7 +343,7 @@ test "nothing but the page and the sign-in is open to strangers" {
             assert send("", .Get, "/api/session", "").body_text()? == r#"{"me":null,"logins":true}"#
             for i in 0..ROUTES.len() {
                 let (method, path) = ROUTES[i]
-                let open = !path.starts_with("/api") && !path.starts_with("/images") && path != "/mcp"
+                let open = !path.starts_with("/api") && !path.starts_with("/images") && path != "/mcp" && path != "/graphql"
                 if path == "/api/session" && method != .Delete { continue }
                 let got = send("", method, path.replace("{id}", "1").replace("{kind}", "labels"), "{}").status
                 assert got == (if open { 200 } else { 401 })
@@ -448,7 +449,7 @@ test "MCP over HTTP needs a key and works without a session" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let me = ada()?
-        let key = create_key(session_caller(me)?, "agent")?.key
+        let key = create_key(session_caller(me)?, NewKey { name: "agent" })?.key
         provide { Web([]) } {
             let ask = http.TestReq.post("/mcp").host("mini:7878")
             let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"1"}}}"#
@@ -575,7 +576,7 @@ test "images are stored once uploaded and shown only to people who are signed in
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let me = ada()?
-        let key = create_key(session_caller(me)?, "agent")?.key
+        let key = create_key(session_caller(me)?, NewKey { name: "agent" })?.key
         provide { Web([]) } {
             let post = http.TestReq.post("/api/images").host("localhost").body_bytes(PNG)
             assert http.call_req(post.clone()).status == 401

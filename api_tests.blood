@@ -1,0 +1,272 @@
+/// Tests for the API at `/graphql` and for what limited keys may do.
+namespace ptrack
+
+/// Sends a request the way a program made for Linear does.
+priv fn ask(key: str, query: str, variables: str) -> http.TestRes needs { http.App } {
+    let body = "{\"query\":${std.json.encode(query)},\"variables\":${if variables.is_empty() { "{}" } else { variables }}}"
+    http.call_req(http.TestReq.post("/graphql").host("tracker.example").header("Authorization", key).body_json(body))
+}
+
+priv fn answer(key: str, query: str, variables: str) -> str needs { http.App } { ask(key, query, variables).body_text() ?? "" }
+
+/// Makes a key for "ada", who must exist.
+priv fn key_for(name: str, scopes: [str], teams: Option<Vec<str>>) -> str needs { sql.Db, std.sys.Random } fails { Error } {
+    let who = session_caller(sign_in("ada", "correct horse")?)?
+    create_key(who, NewKey { name: name.clone(), scopes: scopes.to_vec(), teams: teams.clone() })?.key
+}
+
+priv const MY_ID: str = "3f0f7a4e-0b1c-4c5d-8a6e-2f1b3c4d5e6f"
+
+test "a program made for Linear creates, changes and reads an issue" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            let made = answer(key, "mutation($$input: IssueCreateInput!) { issueCreate(input: $$input) { success issue { id identifier url priorityLabel branchName state { name type } labels { nodes { name } } assignee { name isMe } } } }", "{\"input\":{\"id\":\"$MY_ID\",\"teamId\":\"PT\",\"title\":\"Fix the \\\"thing\\\"\",\"priority\":2,\"labelIds\":[\"bug\"],\"assigneeId\":\"me\"}}")
+            assert made == "{\"data\":{\"issueCreate\":{\"success\":true,\"issue\":{\"id\":\"$MY_ID\",\"identifier\":\"PT-1\",\"url\":\"https://tracker.example/issue/PT-1\",\"priorityLabel\":\"High\",\"branchName\":\"ada/pt-1-fix-the-thing\",\"state\":{\"name\":\"Todo\",\"type\":\"unstarted\"},\"labels\":{\"nodes\":[{\"name\":\"Bug\"}]},\"assignee\":{\"name\":\"ada\",\"isMe\":true}}}}}"
+            assert get_issue("PT-1")?.activity[0].actor == "ada (bot)"
+
+            // Sending the same request again doesn't make a second issue.
+            assert answer(key, "mutation { issueCreate(input: {id: \"$MY_ID\", teamId: \"PT\", title: \"Again\"}) { success } }", "").contains("already something with the id")
+            assert list_issues(IssueFilter {})?.len() == 1
+
+            // Null clears a field, and a field that isn't there stays.
+            assert answer(key, "mutation { issueUpdate(id: \"PT-1\", input: {stateId: \"Done\", assigneeId: null, addedLabelIds: [\"Chore\"]}) { success } }", "").contains("\"success\":true")
+            let now = get_issue("PT-1")?.issue
+            assert now.status == "done" && now.assignee is .None && now.priority == "high" && now.labels == ["Bug", "Chore"]
+
+            // Comments belong to the person, unless the program says it speaks for someone.
+            let _ = answer(key, "mutation { a: commentCreate(input: {issueId: \"PT-1\", body: \"One\"}) { success } b: commentCreate(input: {issueId: \"$MY_ID\", body: \"Two\", createAsUser: \"ada\"}) { success } }", "")
+            let read = answer("Bearer $key", "query Q($$id: String!) { issue(id: $$id) { completedAt canceledAt comments { nodes { body user { name } botActor { name } } } } }", r#"{"id":"PT-1"}"#)
+            assert read.contains(r#""canceledAt":null"#) && !read.contains(r#""completedAt":null"#)
+            assert read.contains(r#"{"body":"Two","user":null,"botActor":{"name":"ada (via bot)"}}"#)
+            assert read.contains(r#"{"body":"One","user":{"name":"ada"},"botActor":null}"#)
+        }
+    }
+}
+
+test "an API request that fails anywhere changes nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            let good = "issueCreate(input: {teamId: \"PT\", title: \"x\"}) { success }"
+            let cases: Vec<(str, u16, str)> = [
+                ("mutation { issueCreate(input: {teamId: \"PT\", title: \"x\"}) { succes } }", 400, "Cannot query field \\\"succes\\\""),
+                ("mutation { a: $good b: issueUpdate(id: \"PT-9\", input: {priority: 1}) { success } }", 200, "Entity not found: Issue"),
+                ("mutation { a: $good b: issueCreate(input: {teamId: \"PT\", title: \"y\", labelIds: [\"New\"]}) { success } }", 200, "Entity not found: IssueLabel"),
+                ("mutation { a: $good b: issueCreate(input: {teamId: \"PT\", title: \"y\", priority: 7}) { success } }", 200, "from 0 to 4"),
+                ("mutation { a: $good b: commentCreate(input: {issueId: \"PT-1\", body: \" \"}) { success } }", 200, "can't be empty"),
+                ("mutation { issueCreate(input: {teamId: \"PT\", titel: \"x\"}) { success } }", 400, "\\\"titel\\\" is not defined"),
+                ("mutation { $good", 400, "Syntax Error"),
+                ("subscription { issues { id } }", 400, "subscriptions"),
+            ]
+            for c in cases {
+                let got = ask(key, c.0, "")
+                assert got.status == c.1
+                assert got.body_text()?.contains(c.2)
+            }
+            assert list_issues(IssueFilter {})?.is_empty()
+            assert quick("First")?.identifier == "PT-1"
+
+            let refused = ask("ptk_wrong", "{ viewer { id } }", "")
+            assert refused.status == 401 && refused.body_text()?.contains("AUTHENTICATION_ERROR")
+        }
+    }
+}
+
+test "limited API keys do only what they may" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let web = create_team("WEB", "Website")?
+        let _ = quick("Mine")?
+        let _ = create_issue("ada", NewIssue { title: "Secret", team: .Some("WEB") })?
+        let maker = key_for("maker", ["issues:create"], .None)?
+        let reader = key_for("reader", ["read"], .None)?
+        let talker = key_for("talker", ["comments:create"], .None)?
+        let site = key_for("site", ["read", "write"], .Some(["WEB"]))?
+        let make = "mutation { issueCreate(input: {teamId: \"PT\", title: \"Made\"}) { issue { identifier title } } }"
+        provide { Web([]) } {
+            assert answer(maker, make, "") == r#"{"data":{"issueCreate":{"issue":{"identifier":"PT-2","title":"Made"}}}}"#
+            // It can't read, not even through what a change answers.
+            for q in ["{ issues { nodes { id } } }", "{ viewer { assignedIssues { nodes { id } } } }", "{ issue(id: \"PT-1\") { title } }", "mutation { issueUpdate(id: \"PT-1\", input: {priority: 1}) { issue { title } } }", "mutation { issueUpdate(id: \"PT-1\", input: {priority: 1}) { issue { team { name } } } }", "mutation { issueDelete(id: \"PT-1\") { success } }", "mutation { commentCreate(input: {issueId: \"PT-1\", body: \"x\"}) { success } }"] {
+                assert answer(maker, q, "").contains("FORBIDDEN")
+            }
+            assert get_issue("PT-1")?.issue.priority == "none"
+            assert answer(maker, "{ viewer { name organization { name } } }", "").contains("ada")
+            assert answer(reader, make, "").contains("FORBIDDEN") && answer(reader, "{ issue(id: \"PT-1\") { title } }", "").contains("Mine")
+            assert answer(talker, make, "").contains("FORBIDDEN") && answer(talker, "mutation { commentCreate(input: {issueId: \"PT-1\", body: \"Hi\"}) { success } }", "").contains("true")
+
+            // A key for one team doesn't see that the others exist.
+            assert answer(site, "{ teams { nodes { key } } issues { nodes { identifier } } }", "") == r#"{"data":{"teams":{"nodes":[{"key":"WEB"}]},"issues":{"nodes":[{"identifier":"WEB-1"}]}}}"#
+            for q in ["{ issue(id: \"PT-1\") { title } }", make, "mutation { issueUpdate(id: \"WEB-1\", input: {parentId: \"PT-1\"}) { success } }", "mutation { issueRelationCreate(input: {issueId: \"WEB-1\", relatedIssueId: \"PT-1\", type: blocks}) { success } }"] {
+                assert answer(site, q, "").contains("Entity not found")
+            }
+            add_relation("ada", "WEB-1", "blocks", "PT-1")?
+            assert answer(site, "{ issue(id: \"WEB-1\") { relations { nodes { relatedIssue { title } } } } }", "").contains(r#""nodes":[]"#)
+
+            // Limited keys don't work on the web API, which has no such limits.
+            for k in [maker.clone(), reader.clone(), talker.clone(), site.clone()] {
+                assert http.call_req(http.TestReq.get("/api/workspace").host("localhost").bearer(k)).status == 403
+                assert http.call_req(http.TestReq.delete("/api/issues/PT-1").host("localhost").bearer(k)).status == 403
+            }
+            assert http.call_req(http.TestReq.post("/api/images").host("localhost").bearer(maker).body_bytes(PNG)).status == 201
+            assert http.call_req(http.TestReq.post("/api/images").host("localhost").bearer(reader).body_bytes(PNG)).status == 403
+
+            // MCP checks every tool.
+            let tool = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"NAME\",\"arguments\":ARGS}}"
+            let list = tool.replace("NAME", "list_issues").replace("ARGS", "{}")
+            let create = tool.replace("NAME", "create_issue").replace("ARGS", r#"{"title":"By agent"}"#)
+            for c in [(reader.clone(), list.clone(), false), (reader.clone(), create.clone(), true), (maker.clone(), create.clone(), true), (site.clone(), list.clone(), true)] {
+                let got = http.call_req(http.TestReq.post("/mcp").host("localhost").bearer(c.0).body_json(c.1)).body_text()?
+                assert got.contains(r#""isError":true"#) == c.2
+            }
+
+            // Losing its team must not open the others to a key.
+            delete_issue("WEB-1")?
+            delete_team(web.id)?
+            assert answer(site, "{ teams { nodes { key } } issues { nodes { identifier } } comments { nodes { body } } }", "") == r#"{"data":{"teams":{"nodes":[]},"issues":{"nodes":[]},"comments":{"nodes":[]}}}"#
+            let keys = send(me, .Get, "/api/keys", "").json<Vec<ApiKey>>()?
+            assert keys[3].teams == .Some([]) && keys[0].scopes == ["issues:create"] && keys[0].teams is .None
+
+            assert send(me, .Post, "/api/keys", r#"{"name":"none","teams":[]}"#).status == 422
+            assert send(me, .Post, "/api/keys", r#"{"name":"odd","scopes":["admin"]}"#).status == 422
+            assert send(me, .Post, "/api/keys", r#"{"name":"odd","teams":["NOPE"]}"#).status == 404
+            assert send(me, .Get, "/api/keys", "").json<Vec<ApiKey>>()?.len() == 4
+        }
+    }
+}
+
+test "API lists are filtered and read page by page" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let _ = create_team("WEB", "Website")?
+        for n in 1u64..8u64 {
+            let i = create_issue("ada", NewIssue { title: "Number $n", team: .Some(if n == 7 { "WEB" } else { "PT" }), labels: if n % 2 == 0 { ["Bug"] } else { [] }, priority: .Some(if n > 4 { "high" } else { "low" }), assignee: if n == 3 { .Some("ada") } else { .None } })?
+            let (day, id) = ("2025-01-0${n}T00:00:00.000Z", i.identifier)
+            run_in(sql"UPDATE issues SET created_at = $day, updated_at = $day WHERE title = ${i.title}")?
+        }
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            let page = "query($$after: String, $$first: Int) { issues(first: $$first, after: $$after) { nodes { number } pageInfo { hasNextPage hasPreviousPage endCursor } } }"
+            let first = std.json.decode<std.json.Value>(answer(key, page, r#"{"first":3}"#))?.get("data")?.get("issues")?
+            assert std.text.show(first.get("nodes")?) == r#"[{"number":1},{"number":6},{"number":5}]"#
+            // A newer issue doesn't push the next page along.
+            let _ = quick("Newest")?
+            run_in(sql"UPDATE issues SET created_at = '2025-02-01T00:00:00.000Z' WHERE title = 'Newest'")?
+            let end = std.text.show(first.get("pageInfo")?.get("endCursor")?)
+            let second = answer(key, page, "{\"first\":3,\"after\":$end}")
+            assert second.contains(r#""nodes":[{"number":4},{"number":3},{"number":2}]"#) && second.contains(r#""hasNextPage":true,"hasPreviousPage":true"#)
+            assert ask(key, page, r#"{"first":1000}"#).body_text()?.contains("between 0 and 250")
+
+            let count = "query($$f: IssueFilter) { issues(filter: $$f) { nodes { title } } }"
+            let cases: Vec<(str, u64)> = [
+                (r#"{"team":{"key":{"eq":"PT"}},"labels":{"name":{"eq":"Bug"}}}"#, 3),
+                (r#"{"labels":{"some":{"name":{"eqIgnoreCase":"BUG"}}}}"#, 3),
+                (r#"{"labels":{"length":{"eq":0}}}"#, 5),
+                (r#"{"assignee":{"isMe":{"eq":true}}}"#, 1),
+                (r#"{"assignee":{"null":true}}"#, 7),
+                (r#"{"or":[{"assignee":{"isMe":{"eq":true}}},{"team":{"key":{"in":["WEB"]}}}]}"#, 2),
+                (r#"{"priority":{"in":[2]},"number":{"gte":6}}"#, 1),
+                (r#"{"createdAt":{"lt":"2025-01-03"}}"#, 2),
+                // The clock in this test stands still in 1970.
+                (r#"{"createdAt":{"gt":"-P1D"}}"#, 8),
+                (r#"{"createdAt":{"gt":"P3650W"}}"#, 0),
+                (r#"{"title":{"containsIgnoreCase":"NUMBER"},"state":{"type":{"nin":["completed"]}}}"#, 7),
+                (r#"{"id":{"in":["pt-1","WEB-1"]}}"#, 2),
+                (r#"{"parent":{"null":true},"children":{"length":{"gt":0}}}"#, 0),
+            ]
+            for c in cases {
+                let got = answer(key, count, "{\"f\":${c.0}}")
+                assert !got.contains("errors") && got.count("title") == c.1
+            }
+            assert answer(key, "{ searchIssues(term: \"number 2\") { totalCount nodes { identifier } } }", "").contains(r#""totalCount":1,"nodes":[{"identifier":"PT-2"}]"#)
+        }
+    }
+}
+
+test "an issue has one attachment per address" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let _ = quick("First")?
+        let key = key_for("bot", [], .None)?
+        let attach = "mutation($$i: AttachmentCreateInput!) { attachmentCreate(input: $$i) { attachment { id title metadata } } }"
+        provide { Web([]) } {
+            let first = answer(key, attach, r#"{"i":{"issueId":"PT-1","url":"https://example.com/1","title":"Open","metadata":{"n":[1,null]}}}"#)
+            assert first.contains(r#""title":"Open","metadata":{"n":[1,null]}"#)
+            let again = answer(key, attach, r#"{"i":{"issueId":"PT-1","url":"https://example.com/1","title":"Merged"}}"#)
+            assert again == first.replace("Open", "Merged").replace(r#"{"n":[1,null]}"#, "{}")
+            let renamed = answer(key, attach, "{\"i\":{\"id\":\"$MY_ID\",\"issueId\":\"PT-1\",\"url\":\"https://example.com/1\",\"title\":\"Merged\"}}")
+            assert renamed == again
+            assert get_issue("PT-1")?.attachments.len() == 1
+            for url in ["javascript:alert(1)", "data:text/html,x", " ", "https://x\ny"] {
+                assert answer(key, attach, "{\"i\":{\"issueId\":\"PT-1\",\"title\":\"x\",\"url\":${std.json.encode(url)}}}").contains("INPUT_ERROR")
+            }
+            assert answer(key, "{ attachmentsForURL(url: \"https://example.com/1\") { nodes { issue { identifier } } } }", "").contains("PT-1")
+            assert send(me, .Delete, "/api/attachments/1", "").status == 200
+            assert send(me, .Delete, "/api/attachments/1", "").status == 404
+            assert get_issue("PT-1")?.attachments.is_empty()
+        }
+    }
+}
+
+test "API requests that ask for too much are refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        for n in 0..3 { let _ = create_issue("ada", NewIssue { title: "x", assignee: .Some("ada") })? }
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            // Every fragment uses the next one twice.
+            let wide = "{ viewer { ...F0 } }"
+            for i in 0..12 { wide.push(" fragment F$i on User { a: assignedIssues { nodes { assignee { ...F${i + 1} } } } b: assignedIssues { nodes { assignee { ...F${i + 1} } } } }") }
+            wide.push(" fragment F12 on User { id }")
+            assert answer(key, wide, "").contains("too many fields")
+            // Few fields, but three issues at every level.
+            let deep = "id"
+            for i in 0..11 { deep = "id assignedIssues { nodes { assignee { $deep } } }" }
+            assert answer(key, "{ viewer { $deep } }", "").contains("too complex")
+            assert ask(key, "{ viewer ".repeat(20000), "").status == 400
+            assert ask(key, "{ viewer { ...A } } fragment A on User { assignedIssues { nodes { assignee { ...A } } } }", "").status == 400
+            assert ask(key, "query($$f: IssueFilter) { issues(filter: $$f) { nodes { id } } }", "{\"f\":${"{\"and\":[".repeat(5000)}${"]}".repeat(5000)}}").status == 400
+        }
+    }
+}
+
+test "everything programs can refer to has a lasting id" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = ada()?
+        let _ = import_linear(read_linear()?, [], false)?
+        let _ = create_team("WEB", "Website")?
+        let _ = create_named(.Project, "Launch 2", .None)?
+        let _ = create_status("Waiting", "started")?
+        let i = quick("One")?.identifier
+        let _ = add_comment("ada", i, "Hi")?
+        add_relation("ada", i, "related", "ENG-7")?
+        let _ = attach_in(1, "ada", "https://example.com/x", .None, .None, "{}")?
+        for t in PUBLIC {
+            let rows = sql"SELECT count(*) FROM ${sql.ident(t)}".scalar<i64>()?
+            let named = sql"SELECT count(DISTINCT uid) FROM ${sql.ident(t)}".scalar<i64>()?
+            assert rows > 0 && rows == named
+        }
+        assert is_uuid(sql"SELECT uid FROM issues WHERE title = 'One'".scalar<str>()?)
+    }
+}
+
+test "the API describes itself" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let key = key_for("bot", ["comments:create"], .None)?
+        provide { Web([]) } {
+            let about = answer(key, "{ __schema { queryType { name } types { name } } __type(name: \"Issue\") { kind fields { name type { kind ofType { name } } } } none: __type(name: \"Nope\") { name } }", "")
+            assert about.contains(r#""queryType":{"name":"Query"}"#) && about.contains(r#"{"name":"title","type":{"kind":"NON_NULL","ofType":{"name":"String"}}}"#) && about.contains(r#""none":null"#)
+        }
+    }
+}

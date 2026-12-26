@@ -27,7 +27,7 @@ priv struct SessionInfo { me: Option<str>, logins: bool }
 
 priv const COOKIE: str = "ptrack_session"
 
-priv const ROUTES: [(http.Method, str); 35] = [
+priv const ROUTES: [(http.Method, str); 37] = [
     (.Get, "/"),
     (.Get, "/app.css"),
     (.Get, "/app.js"),
@@ -63,6 +63,8 @@ priv const ROUTES: [(http.Method, str); 35] = [
     (.Delete, "/api/statuses/{id}"),
     (.Post, "/api/images"),
     (.Get, "/images/{id}"),
+    (.Post, "/graphql"),
+    (.Delete, "/api/attachments/{id}"),
 ]
 
 /// The most a request may carry, for the routes that take images. MCP sends them as base64.
@@ -89,11 +91,13 @@ pub layer Web(hosts: Vec<str>): http.App needs { sql.Db, std.sys.Random } {
             return failure(403, "ptrack only answers requests from its own page. To open it under another name, add that name to PTRACK_HOSTS.")
         }
         if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id() == 35 { return graphql(req).with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff") }
         let answer = try { respond(find_caller(req)?, req)? } catch {
             Error.NotFound { message } => failure(404, message)
             Error.Invalid { message } => failure(422, message)
             Error.Conflict { message } => failure(409, message)
             Error.Denied { message } => failure(401, message).with_header("WWW-Authenticate", "Bearer")
+            Error.Forbidden { message } => failure(403, message)
             Error.Storage { message } => failure(500, message)
         }
         // An image never changes, and the page draws it again after every refresh.
@@ -110,10 +114,24 @@ priv fn failure(status: u16, message: str) -> http.Response {
     http.Response.json(status, Failure { error: message.clone() })
 }
 
+/// The API for other programs. It has its own form for errors, and takes API keys only.
+priv fn graphql(req: http.Request) -> http.Response needs { sql.Db } {
+    let host = req.header("host") ?? "localhost"
+    // Behind a proxy ptrack can't see how it was reached. A bare name means the usual port of a
+    // proxy, because ptrack doesn't use that port itself.
+    let secure = req.header("x-forwarded-proto") == .Some("https") || (try host.find(":")).ok() is .None
+    let answer = match try find_caller(req) {
+        .Ok(caller) => answer_graphql(caller, "${if secure { "https" } else { "http" }}://$host", req.body_bytes()),
+        .Err(e) => if e is .Denied { message } { graphql_refusal(message) } else { graphql_trouble(e.message()) },
+    }
+    http.Response.text(answer.0, answer.1).with_content_type("application/json")
+}
+
 /// A request that carries an API key stands or falls with it, and never falls back to the cookie.
 priv fn find_caller(req: http.Request) -> Caller needs { sql.Db } fails { Error } {
-    if req.header("authorization") is .Some(_) {
-        let caller = key_caller(req.bearer() ?? "")?
+    if req.header("authorization") is .Some(raw) {
+        // Programs made for Linear send the key by itself.
+        let caller = key_caller(req.bearer() ?? raw.trim())?
         if caller is .Nobody { fail denied("That API key isn't valid. It may have been revoked.") }
         return caller
     }
@@ -209,6 +227,15 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
     }
     if caller is .Nobody { fail denied("Sign in first.") }
     let me = caller.actor()
+    if caller is .Key { access, .. } && !access.is_full() {
+        match req.route_id() {
+            // MCP checks every tool by itself.
+            29 => (),
+            33 => if !access.may("comments:create") { access.need("issues:create")? },
+            34 => access.need("read")?,
+            _ => fail Error.Forbidden { message: "This API key is limited, and this address needs one with full access. Limited keys work with /graphql." },
+        }
+    }
     match req.route_id() {
         3 => http.Response.json(200, workspace(me)?),
         4 => http.Response.json(200, Revision { revision: revision()? }),
@@ -247,11 +274,11 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
             done()
         }
         26 => http.Response.json(200, list_keys(caller)?),
-        27 => http.Response.json(201, create_key(caller, body<NamedBody>(req)?.name)?),
+        27 => http.Response.json(201, create_key(caller, body<NewKey>(req)?)?),
         28 => { revoke_key(caller, id_param(req, 0)?)?; done() }
         29 => {
-            if !(caller is .Key { .. }) { fail denied("MCP needs an API key.") }
-            let answer = answer_mcp(me, req.body_bytes(), req.header("mcp-protocol-version") ?? "") catch {
+            let .Key { access, .. } = caller else { fail denied("MCP needs an API key.") }
+            let answer = answer_mcp(me, access, req.body_bytes(), req.header("mcp-protocol-version") ?? "") catch {
                 mcp.Error { message, .. } => fail Error.Storage { message }
             }
             match move answer {
@@ -271,6 +298,7 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
             let kind = image.mime.clone()
             http.Response.bytes(200, move image.data).with_content_type(kind)
         }
+        36 => { remove_attachment(me, id_param(req, 0)?)?; done() }
         _ => fail not_found("There is nothing at this address."),
     }
 }

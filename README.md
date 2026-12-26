@@ -62,7 +62,7 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 | Created, updated and completed dates | the same |
 | Comments | the same authors and dates, but replies aren't nested |
 | Blocks, related and duplicate links | the same |
-| Attachments, such as pull requests | links at the end of the description |
+| Attachments, such as pull requests | attachments on the issue; a file kept at Linear becomes a link in the description |
 | Statuses | the same names; ptrack adds the ones it doesn't have, and the dry run lists them |
 | Estimates | rounded to whole numbers |
 | Archived issues | copied like the rest |
@@ -102,14 +102,18 @@ ptrack user add NAME         # also: password NAME, remove NAME, list
 
 Everyone with a login can see and change everything. Five wrong passwords in a row lock a login for a minute. A browser stays signed in for 30 days, and changing your password signs out your other browsers.
 
-For programs and agents, click your name in the browser and create an API key. It works on issues as you, and its changes show up as `Your Name (key name)`. It can't create keys or change passwords. ptrack stores only hashes, so copy a key when you make it. You can revoke it at any time.
+For programs and agents, click your name in the browser and create an API key. It works on issues as you, and its changes show up as `Your Name (key name)`. Choose whether it may do everything or only some things, such as create issues, and in which teams. No key can create other keys or change passwords. ptrack stores only hashes, so copy a key when you make it. You can revoke it at any time.
+
+### Let other programs add issues
+
+Programs use the API at `/graphql`. It speaks the issue-tracking part of Linear's API, so a program or SDK made for Linear works once you change its address and its key.
 
 ```sh
-curl -H "Authorization: Bearer ptk_..." http://localhost:7878/api/workspace
-
-# store a picture, then put ![name](/images/...) in an issue or comment
-curl -H "Authorization: Bearer ptk_..." --data-binary @shot.png http://localhost:7878/api/images
+curl http://localhost:7878/graphql -H "Authorization: ptk_..." -H "Content-Type: application/json" \
+  -d '{"query": "mutation { issueCreate(input: {teamId: \"PT\", title: \"The nightly backup failed\"}) { issue { identifier url } } }"}'
 ```
+
+[docs/api.md](docs/api.md) has more examples, the permissions a key can have, and what is different from Linear.
 
 ### Use it from an agent
 
@@ -155,7 +159,10 @@ If you change the database, change it for both the web server and the MCP comman
 | `status.blood` | statuses and what they mean |
 | `image.blood` | stored images |
 | `auth.blood` | logins, sessions and API keys |
-| `api.blood` | web API |
+| `api.blood` | web server and the API behind the page |
+| `linear_api.blood` | the API for other programs: what `/graphql` answers |
+| `linear_schema.blood` | the part of Linear's schema it speaks |
+| `graphql.blood` | GraphQL: reads requests and checks them |
 | `page.blood` | the browser interface (HTML, CSS and JavaScript) |
 | `tools.blood` | MCP server |
 | `linear.blood` | import from Linear |

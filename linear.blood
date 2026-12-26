@@ -126,7 +126,7 @@ priv struct LinearComment {
 @std.Json(rename_all: "camelCase")
 priv struct LinearRelation { kind: str, issue: LinearRef, related_issue: LinearRef }
 @derive(std.Json)
-priv struct LinearAttachment { title: str, url: str, issue: LinearRef }
+priv struct LinearAttachment { title: str, url: str, subtitle: Option<str> = .None, issue: LinearRef }
 
 /// Everything an import needs, already read from Linear.
 pub struct LinearData {
@@ -157,7 +157,7 @@ pub const LINEAR_QUERIES: [(str, str); 8] = [
     ("issues", "query($$after: String) { page: issues(first: 100, after: $$after, includeArchived: true) { nodes { id number title description priority estimate dueDate sortOrder createdAt updatedAt completedAt canceledAt trashed labelIds team { id } state { name kind: type } assignee { id } creator { id } project { id } parent { id } } pageInfo { hasNextPage endCursor } } }"),
     ("comments", "query($$after: String) { page: comments(first: 100, after: $$after, includeArchived: true) { nodes { body createdAt editedAt issue { id } user { id } externalUser { name } botActor { name } } pageInfo { hasNextPage endCursor } } }"),
     ("links", "query($$after: String) { page: issueRelations(first: 100, after: $$after, includeArchived: true) { nodes { kind: type issue { id } relatedIssue { id } } pageInfo { hasNextPage endCursor } } }"),
-    ("attachments", "query($$after: String) { page: attachments(first: 100, after: $$after, includeArchived: true) { nodes { title url issue { id } } pageInfo { hasNextPage endCursor } } }"),
+    ("attachments", "query($$after: String) { page: attachments(first: 100, after: $$after, includeArchived: true) { nodes { title subtitle url issue { id } } pageInfo { hasNextPage endCursor } } }"),
 ]
 
 priv fn read_page<T: std.Json>(raw: str, mut into: Vec<T>) -> LinearPageInfo fails { std.json.Bad } {
@@ -414,7 +414,7 @@ priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 n
     let count = sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>() catch { e => fail storage(e) }
     let shade = COLORS[count.to_u64() % COLORS.len()].clone()
     if color is .Some(c) { shade = clean_color(c) ?? shade }
-    let made = sql"INSERT INTO ${sql.ident(table)}(name, color) VALUES($label, $shade) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    let made = sql"INSERT INTO ${sql.ident(table)}(name, color, uid) VALUES($label, $shade, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     made.n
 }
 
@@ -459,8 +459,12 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()
     for l in data.labels { labels.insert(l.id.clone(), l.clone()) }
+    // Files kept at Linear go into the text, where images are copied. Everything else is a link.
     let attached: Map<str, str> = Map.new()
+    let links: Vec<LinearAttachment> = []
     for a in data.attachments {
+        let web = a.url.starts_with("https://") || a.url.starts_with("http://")
+        if web && a.url.len() <= MAX_URL && !a.url.starts_with("https://uploads.linear.app/") { links.push(a.clone()); continue }
         let list = attached.get_cloned(a.issue.id) ?? ""
         list.push("- [${tidy(a.title, 200, a.url).replace("[", "(").replace("]", ")")}](${a.url})\n")
         attached.insert(a.issue.id.clone(), list)
@@ -514,9 +518,16 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         if r.kind != "blocks" && r.kind != "duplicate" && r.kind != "related" { continue }
         if known.get_cloned(r.issue.id) is .Some(from) && known.get_cloned(r.related_issue.id) is .Some(to) {
             let kind = r.kind.clone()
-            run_in(sql"INSERT OR IGNORE INTO relations(issue_id, kind, other_id) VALUES($from, $kind, $to)")?
+            run_in(sql"INSERT OR IGNORE INTO relations(issue_id, kind, other_id, uid) VALUES($from, $kind, $to, ${sql.frag(NEW_UID)})")?
             out.links += 1
         }
+    }
+    for a in links {
+        if !fresh.contains(a.issue.id) { continue }
+        let id = known.get_cloned(a.issue.id) ?? 0
+        let (url, title) = (a.url.clone(), tidy(a.title, MAX_TITLE, a.url))
+        let note: Option<str> = if a.subtitle is .Some(s) && !s.trim().is_empty() { .Some(tidy(s, MAX_TITLE, "")) } else { .None }
+        run_in(sql"INSERT OR IGNORE INTO attachments(issue_id, url, title, subtitle, creator, created_at, updated_at, uid) VALUES($id, $url, $title, $note, 'Linear', ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)})")?
     }
     let comments = data.comments.clone()
     comments.sort_by({ a, b => a.created_at.cmp(b.created_at) })
@@ -531,7 +542,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         let body = c.body.clone()
         let created = c.created_at.clone()
         let edited = c.edited_at ?? created.clone()
-        run_in(sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at) VALUES($id, $author, $body, $created, $edited)")?
+        run_in(sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at, uid) VALUES($id, $author, $body, $created, $edited, ${sql.frag(NEW_UID)})")?
         out.comments += 1
     }
     // This comes last, when every issue that a text may mention exists.
@@ -548,7 +559,8 @@ priv fn ensure_team_in(team: LinearTeam) -> i64 needs { sql.Db } fails { Error }
     let found = sql"SELECT id FROM teams WHERE key = $key".scalar_opt<i64>() catch { e => fail storage(e) }
     if found is .Some(id) { return id }
     let name = tidy(team.name, MAX_NAME, key)
-    let made = sql"INSERT INTO teams(key, name) VALUES($key, $name) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    let source = team.id.clone()
+    let made = sql"INSERT INTO teams(key, name, uid) VALUES($key, $name, $source) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     made.n
 }
 
@@ -568,7 +580,9 @@ priv fn insert_linear_issue_in(i: LinearIssue, team: i64, number: i64, status: s
     let updated = i.updated_at.clone()
     let finished: Option<str> = .None
     if finishes_in(status)? { finished = .Some((i.completed_at ?? i.canceled_at ?? i.updated_at).clone()) }
-    let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, estimate, due_date, sort_order, created_at, updated_at, completed_at) VALUES($team, $number, $title, $text, $status, $priority, $assignee, $project, $estimate, $due, $order, $created, $updated, $finished) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    // Programs that know the issue by its id at Linear can go on using that id.
+    let source = i.id.clone()
+    let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, estimate, due_date, sort_order, created_at, updated_at, completed_at, uid) VALUES($team, $number, $title, $text, $status, $priority, $assignee, $project, $estimate, $due, $order, $created, $updated, $finished, $source) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     let creator = "Linear"
     if i.creator is .Some(u) { creator = people.get_cloned(u.id) ?? creator }
     let id = row.n

@@ -9,6 +9,8 @@ pub enum Error {
     Conflict { message: str }
     /// The caller isn't signed in, or may not do this.
     Denied { message: str }
+    /// The API key isn't allowed to do this.
+    Forbidden { message: str }
     Storage { message: str }
 }
 
@@ -18,6 +20,7 @@ pub fn Error.message(e: Error) -> str {
         .Invalid { message } => message.clone(),
         .Conflict { message } => message.clone(),
         .Denied { message } => message.clone(),
+        .Forbidden { message } => message.clone(),
         .Storage { message } => message.clone(),
     }
 }
@@ -81,11 +84,16 @@ pub struct Relation {
     pub status: str
 }
 
+/// A link that a program attached to an issue, such as a pull request.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Attachment { pub id: i64, pub title: str, pub subtitle: Option<str>, pub url: str }
+
 @derive(std.Json, Eq, Show)
 pub struct IssueDetail {
     pub issue: Issue
     pub children: Vec<Issue>
     pub relations: Vec<Relation>
+    pub attachments: Vec<Attachment>
     pub comments: Vec<Comment>
     pub activity: Vec<Activity>
 }
