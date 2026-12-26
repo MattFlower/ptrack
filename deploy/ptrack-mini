@@ -47,8 +47,12 @@ EOF
 
 need_container() {
   command -v container >/dev/null || die "Apple Container isn't installed. Get it from https://github.com/apple/container/releases or run: brew install container"
-  container system status >/dev/null 2>&1 || container system start --enable-kernel-install >&2
+  service_is_up || container system start --enable-kernel-install >&2
 }
+
+# Over SSH, "container system status" reports a service that is running as missing, so ask it
+# for something instead.
+service_is_up() { container list --quiet >/dev/null 2>&1; }
 
 is_running() { container list --quiet 2>/dev/null | grep -qx "$NAME"; }
 exists() { container list --all --quiet 2>/dev/null | grep -qx "$NAME"; }
@@ -141,6 +145,11 @@ start() {
 
 # launchd runs this every minute, because Apple Container has no restart policy.
 keep_running() {
+  # At login something else, such as Homebrew, may be starting the service already.
+  for _ in $(seq 1 15); do
+    if service_is_up; then break; fi
+    sleep 2
+  done
   need_container
   if is_running; then return 0; fi
   say "$(date '+%Y-%m-%d %H:%M:%S') starting ptrack"
