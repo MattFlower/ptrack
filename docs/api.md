@@ -40,6 +40,11 @@ mutation {
   attachmentCreate(input: { issueId: "PT-12", url: "https://example.com/pr/7", title: "PR 7", subtitle: "Merged" }) { success }
 }
 
+# Only make sure that a link is there. One that already is keeps its subtitle and metadata.
+mutation {
+  attachmentLinkURL(issueId: "PT-12", url: "https://example.com/pr/7") { success }
+}
+
 # My unfinished bugs, 50 at a time.
 query($after: String) {
   issues(

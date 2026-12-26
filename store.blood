@@ -597,10 +597,11 @@ pub fn delete_relation(id: i64) needs { sql.Db } fails { Error } {
 
 priv const MAX_URL: u64 = 4000
 
-/// Attaches a link to an issue and returns its row and whether it is new. An issue has one attachment per address, so a
-/// program can send the same one again to change what it says. Without a title, the old one or
-/// the address itself is used.
-priv fn attach_in(issue: i64, actor: str, url: str, title: Option<str>, subtitle: Option<str>, metadata: str) -> (i64, bool) needs { sql.Db } fails { Error } {
+/// Attaches a link to an issue and returns its row and whether it is new. An issue has one
+/// attachment per address, so a program can send the same one again to change what it says.
+/// Without a title, the old one or the address itself is used. With `keep`, an attachment that is
+/// already there also keeps its subtitle and metadata.
+priv fn attach_in(issue: i64, actor: str, url: str, title: Option<str>, subtitle: Option<str>, metadata: str, keep: bool) -> (i64, bool) needs { sql.Db } fails { Error } {
     let link = clean("A link", url, MAX_URL)?
     // The page shows these as links, so an address that runs a script must never get in.
     let start = std.text.ascii_lower_str(link)
@@ -614,7 +615,8 @@ priv fn attach_in(issue: i64, actor: str, url: str, title: Option<str>, subtitle
             let name = clean("A title", t, MAX_TITLE)?
             run_in(sql"UPDATE attachments SET title = $name WHERE id = $id")?
         }
-        run_in(sql"UPDATE attachments SET subtitle = $note, metadata = $metadata, updated_at = ${sql.frag(NOW)} WHERE id = $id")?
+        if !keep { run_in(sql"UPDATE attachments SET subtitle = $note, metadata = $metadata WHERE id = $id")? }
+        run_in(sql"UPDATE attachments SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
         return (id, false)
     }
     let name = clean("A title", title ?? link[..link.floor_char_boundary(MAX_TITLE)], MAX_TITLE)?

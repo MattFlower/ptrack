@@ -230,7 +230,8 @@ priv fn Api.answer(mut a: Api, node: Node, p: Plan) -> std.json.Value needs { sq
     if p.constant is .Some(value) { return value.clone() }
     if p.subs.is_empty() { return a.scalar(node, p.name)? }
     if p.ty.starts_with("__") { return a.describe(node, p)? }
-    // A key that can't read may still ask who it belongs to, and see what it just changed.
+    // A key that can't read may still ask who it belongs to, and for what `check_unread` allows of
+    // the things it just changed.
     if !(node is .Payload { .. }) && !(node is .Root && p.name == "viewer") && p.name != "organization" { a.access.need("read")? }
     if p.ty.ends_with("Connection") || p.ty == "IssueSearchPayload" {
         let nodes = if node is .Root { a.root_many(p)? } else { a.many(node, p.name)? }
@@ -955,12 +956,20 @@ priv fn needed_scope(mutation: str) -> str {
 /// A key that can't read gets back what it needs to refer to a thing later, and nothing it
 /// didn't already know.
 priv fn check_unread(p: Plan) fails { Error } {
+    let sent = given(p.args, "input") ?? p.args.clone()
     for part in p.subs {
         for f in part.subs {
             let open = match part.ty {
                 "Issue" => "id identifier number url".split(" ").contains(f.name) || (p.name == "issueCreate" && f.name == "title"),
-                "Comment" => "id body createdAt".split(" ").contains(f.name),
-                "Attachment" => "id url title subtitle".split(" ").contains(f.name),
+                // What was there before may hold texts by someone else.
+                "Comment" => "id createdAt".split(" ").contains(f.name) || (f.name == "body" && given_text(sent, "body") is .Some(_)),
+                // A title of null keeps the old one, but a subtitle of null clears it.
+                "Attachment" => match f.name {
+                    "id" | "url" => true,
+                    "title" => given_text(sent, "title") is .Some(_),
+                    "subtitle" => p.name == "attachmentCreate" || given(sent, "subtitle") is .Some(_),
+                    _ => false,
+                },
                 _ => f.name == "id" || f.name == "type",
             }
             if !open && f.constant is .None { fail Error.Forbidden { message: "This API key can't read, so it can't ask for \"${f.name}\" here. Leave that out, or use a key with the permission \"Read\"." } }
@@ -1064,13 +1073,14 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
             run_in(sql"DELETE FROM comments WHERE id = $row")?
             gone = it.uid.clone()
         }
-        "attachmentCreate" => made.push(a.attach_in(input)?),
-        "attachmentLinkURL" => made.push(a.attach_in(p.args)?),
+        "attachmentCreate" => made.push(a.attach_in(input, false)?),
+        // This has no way to say what the subtitle and metadata are, so it must not clear them.
+        "attachmentLinkURL" => made.push(a.attach_in(p.args, true)?),
         "attachmentUpdate" => {
             let it = a.find_attachment(id)?
             let metadata = if given(input, "metadata") is .Some(v) && v is .Object { .. } { std.text.show(v) } else { it.metadata.clone() }
             let subtitle = if given(input, "subtitle") is .Some(_) { given_text(input, "subtitle") } else { it.subtitle.clone() }
-            let row = attach_in(it.issue_id, a.author(.Null)?, it.url, given_text(input, "title"), subtitle, metadata)?.0
+            let row = attach_in(it.issue_id, a.author(.Null)?, it.url, given_text(input, "title"), subtitle, metadata, false)?.0
             made = a.attachments_where(sql"a.id = $row")?
         }
         "attachmentDelete" => {
@@ -1167,12 +1177,12 @@ priv fn Api.update_issue_in(mut a: Api, it: IssueRec, input: std.json.Value) -> 
 }
 
 /// Attaches a link, or replaces the one with the same address.
-priv fn Api.attach_in(mut a: Api, input: std.json.Value) -> Node needs { sql.Db } fails { Error } {
+priv fn Api.attach_in(mut a: Api, input: std.json.Value, keep: bool) -> Node needs { sql.Db } fails { Error } {
     let it = a.find_issue(given_text(input, "issueId") ?? "")?
     let metadata = std.text.show(given(input, "metadata") ?? std.json.object().finish())
     if metadata == "null" { metadata = "{}" }
     let uid = own_id(input)?
-    let (row, fresh) = attach_in(it.id, a.author(input)?, given_text(input, "url") ?? "", given_text(input, "title"), given_text(input, "subtitle"), metadata)?
+    let (row, fresh) = attach_in(it.id, a.author(input)?, given_text(input, "url") ?? "", given_text(input, "title"), given_text(input, "subtitle"), metadata, keep)?
     // The id of an attachment never changes, not even when a program sends it again with another.
     if fresh { set_uid_in("attachments", row, uid)? }
     for n in a.attachments_where(sql"a.id = $row")? { return n.clone() }

@@ -219,6 +219,60 @@ test "an issue has one attachment per address" {
     }
 }
 
+test "linking an address again keeps what its attachment says" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let _ = quick("First")?
+        let key = key_for("bot", [], .None)?
+        let shown = "attachment { title subtitle metadata }"
+        provide { Web([]) } {
+            let made = answer(key, "mutation { attachmentCreate(input: {issueId: \"PT-1\", url: \"https://example.com/1\", title: \"PR 1\", subtitle: \"Merged\", metadata: {n: 1}}) { $shown } }", "")
+            assert made == r#"{"data":{"attachmentCreate":{"attachment":{"title":"PR 1","subtitle":"Merged","metadata":{"n":1}}}}}"#
+            let link = answer(key, "mutation { attachmentLinkURL(issueId: \"PT-1\", url: \" https://example.com/1 \") { $shown } }", "")
+            assert link == made.replace("attachmentCreate", "attachmentLinkURL")
+            let named = answer(key, "mutation { attachmentLinkURL(issueId: \"PT-1\", url: \"https://example.com/1\", title: \"PR one\") { $shown } }", "")
+            assert named == link.replace("PR 1", "PR one")
+            let fresh = answer(key, "mutation { attachmentLinkURL(issueId: \"PT-1\", url: \"https://example.com/2\") { $shown } }", "")
+            assert fresh == r#"{"data":{"attachmentLinkURL":{"attachment":{"title":"https://example.com/2","subtitle":null,"metadata":{}}}}}"#
+            // Creating it again still replaces everything it says.
+            assert answer(key, "mutation { attachmentCreate(input: {issueId: \"PT-1\", url: \"https://example.com/1\", title: \"PR 1\"}) { $shown } }", "").contains(r#""subtitle":null,"metadata":{}"#)
+            assert get_issue("PT-1")?.attachments.len() == 2
+        }
+    }
+}
+
+test "keys without Read don't see texts that others wrote" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let _ = quick("First")?
+        let full = key_for("bot", [], .None)?
+        let maker = key_for("maker", ["issues:create"], .None)?
+        provide { Web([]) } {
+            assert answer(full, "mutation { attachmentCreate(input: {id: \"$MY_ID\", issueId: \"PT-1\", url: \"https://example.com/1\", title: \"Draft budget\", subtitle: \"Finance review\"}) { success } }", "").contains("true")
+            let link = "attachmentLinkURL(issueId: \"PT-1\", url: \"https://example.com/1\""
+            for q in ["attachmentUpdate(id: \"$MY_ID\", input: {title: \"Mine\"}) { attachment { id subtitle } }", "attachmentUpdate(id: \"$MY_ID\", input: {title: \"Mine\", metadata: {n: 1}}) { attachment { text: subtitle } }", "$link) { attachment { title } }", "$link, title: null) { attachment { title } }", "$link, title: \"Mine\") { attachment { subtitle } }"] {
+                let got = answer(maker, "mutation { $q }", "")
+                assert got.contains("FORBIDDEN") && !got.contains("Draft") && !got.contains("Finance")
+            }
+            let _ = add_comment("ada", "PT-1", "Private")?
+            let note = sql"SELECT uid FROM comments".scalar<str>()?
+            let writer = key_for("writer", ["write"], .None)?
+            assert answer(writer, "mutation { commentUpdate(id: \"$note\", input: {}) { comment { body } } }", "").contains("FORBIDDEN")
+            assert answer(writer, "mutation { commentUpdate(id: \"$note\", input: {body: \"Mine\"}) { comment { body } } }", "").contains(r#"{"body":"Mine"}"#)
+            // Nothing was changed by those, and what a key sent itself it may see.
+            let now = get_issue("PT-1")?.attachments[0]
+            assert now.title == "Draft budget" && now.subtitle == .Some("Finance review")
+            assert answer(maker, "mutation { $link) { attachment { id url } } }", "").contains(MY_ID)
+            assert answer(maker, "mutation { attachmentUpdate(id: \"$MY_ID\", input: {title: \"Mine\", subtitle: \"Too\"}) { attachment { title subtitle } } }", "").contains(r#"{"title":"Mine","subtitle":"Too"}"#)
+            assert answer(maker, "mutation { attachmentUpdate(id: \"$MY_ID\", input: {title: \"Mine\", subtitle: null}) { attachment { subtitle } } }", "").contains(r#"{"subtitle":null}"#)
+            assert get_issue("PT-1")?.attachments[0].subtitle is .None
+            assert answer(maker, "mutation { attachmentCreate(input: {issueId: \"PT-1\", url: \"https://example.com/2\", title: \"New\"}) { attachment { title subtitle } } }", "").contains(r#"{"title":"New","subtitle":null}"#)
+        }
+    }
+}
+
 test "API requests may hold text in any language, also in triple quotes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
@@ -327,7 +381,7 @@ test "everything programs can refer to has a lasting id" {
         let i = quick("One")?.identifier
         let _ = add_comment("ada", i, "Hi")?
         add_relation("ada", i, "related", "ENG-7")?
-        let _ = attach_in(1, "ada", "https://example.com/x", .None, .None, "{}")?
+        let _ = attach_in(1, "ada", "https://example.com/x", .None, .None, "{}", false)?
         for t in PUBLIC {
             let rows = sql"SELECT count(*) FROM ${sql.ident(t)}".scalar<i64>()?
             let named = sql"SELECT count(DISTINCT uid) FROM ${sql.ident(t)}".scalar<i64>()?
