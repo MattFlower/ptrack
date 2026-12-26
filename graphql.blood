@@ -43,9 +43,11 @@ priv fn read_tokens(src: str) -> Vec<Token> fails { GqlError } {
             let first = line
             if src[i..].starts_with("\"\"\"") {
                 i += 3
-                while i < n && !src[i..].starts_with("\"\"\"") {
+                // Only cut the text at a quote or a backslash. Elsewhere, "i" may be inside a letter
+                // of more than one byte, and cutting there stops the whole program.
+                while i < n && !(src.byte(i) == '"' && src[i..].starts_with("\"\"\"")) {
                     if src.byte(i) == '\n' { line += 1 }
-                    i += if src[i..].starts_with("\\\"\"\"") { 4 } else { 1 }
+                    i += if src.byte(i) == '\\' && src[i..].starts_with("\\\"\"\"") { 4 } else { 1 }
                 }
                 if i >= n { fail GqlError { message: "A block of text is never closed.", line: first, syntax: true } }
                 out.push(Token { kind: .Text, text: block_text(src[start + 3..i]), line: first })
@@ -82,12 +84,19 @@ priv fn read_tokens(src: str) -> Vec<Token> fails { GqlError } {
     out
 }
 
+/// How many spaces and tabs a line starts with.
+priv fn margin(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { n += 1 }
+    n
+}
+
 /// The text of a `"""block"""`, without the indentation its lines share.
 priv fn block_text(raw: str) -> str {
     let lines = raw.replace("\\\"\"\"", "\"\"\"").split("\n")
     let indent: Option<u64> = .None
     for i in 1..lines.len() {
-        let depth = lines[i].len() - lines[i].trim_start().len()
+        let depth = margin(lines[i])
         if !lines[i].trim().is_empty() && depth < (indent ?? 1000) { indent = .Some(depth) }
     }
     let out = ""
@@ -526,7 +535,8 @@ priv fn moment(text: str, durations: bool) -> Option<str> needs { sql.Db } {
                 _ => return .None,
             }
         }
-        if !digits.is_empty() { return .None }
+        // "P", "PT" and "P1DT" stop before saying how long.
+        if !digits.is_empty() || rest.ends_with("P") || rest.ends_with("T") { return .None }
         if past { months = -months; seconds = -seconds }
         from = "now"
     } else if rest.len() < 10 || !std.text.is_ascii_digit(rest.byte(0)) {
@@ -601,6 +611,34 @@ priv fn Planner.wanted(p: Planner, x: Selection) -> bool fails { GqlError } {
     true
 }
 
+/// Whether two values are written the same way. A variable only equals itself.
+priv fn same_written(a: Written, b: Written) -> bool {
+    match a {
+        .Variable { name } => b is .Variable { name: other } && name == other,
+        .Plain { value } => b is .Plain { value: other } && std.text.show(value) == std.text.show(other),
+        .Items { items } => {
+            let .Items { items: others } = b else { return false }
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() { if !same_written(items[i], others[i]) { return false } }
+            true
+        }
+        .Fields { fields } => b is .Fields { fields: others } && same_args(fields, others),
+    }
+}
+
+/// The same, for named values, whose order doesn't matter.
+priv fn same_args(a: [(str, Written)], b: [(str, Written)]) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let found = false
+        // Only the first of a name counts. Trying them all takes far too long when names repeat at
+        // every level.
+        for y in b { if x.0 == y.0 { found = same_written(x.1, y.1); break } }
+        if !found { return false }
+    }
+    true
+}
+
 /// Collects the fields of a selection by their name in the answer, with fragments put in place.
 /// The same field may be asked for more than once, each time for other parts of it.
 priv fn Planner.gather(p: Planner, on: str, from: [Selection], mut seen: Vec<str>, mut out: Vec<Selection>) fails { GqlError } {
@@ -612,6 +650,7 @@ priv fn Planner.gather(p: Planner, on: str, from: [Selection], mut seen: Vec<str
                 for i in 0..out.len() {
                     if out[i].key != x.key { continue }
                     if out[i].name != x.name { fail bad("\"${x.key}\" stands for both \"${out[i].name}\" and \"${x.name}\". Give one of them another name.") }
+                    if !same_args(out[i].args, x.args) { fail bad("Fields \"${x.key}\" conflict because they have differing arguments. Give one of them another name.") }
                     for sub in x.subs { out[i].subs.push(sub.clone()) }
                     known = true
                 }

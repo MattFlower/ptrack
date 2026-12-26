@@ -176,6 +176,7 @@ test "API lists are filtered and read page by page" {
                 // The clock in this test stands still in 1970.
                 (r#"{"createdAt":{"gt":"-P1D"}}"#, 8),
                 (r#"{"createdAt":{"gt":"P3650W"}}"#, 0),
+                (r#"{"createdAt":{"gt":"-P1DT2H"}}"#, 8),
                 (r#"{"title":{"containsIgnoreCase":"NUMBER"},"state":{"type":{"nin":["completed"]}}}"#, 7),
                 (r#"{"id":{"in":["pt-1","WEB-1"]}}"#, 2),
                 (r#"{"parent":{"null":true},"children":{"length":{"gt":0}}}"#, 0),
@@ -183,6 +184,9 @@ test "API lists are filtered and read page by page" {
             for c in cases {
                 let got = answer(key, count, "{\"f\":${c.0}}")
                 assert !got.contains("errors") && got.count("title") == c.1
+            }
+            for d in ["P", "-P", "PT", "P1DT", "P1", "P1X"] {
+                assert ask(key, count, "{\"f\":{\"createdAt\":{\"gt\":\"$d\"}}}").status == 400
             }
             assert answer(key, "{ searchIssues(term: \"number 2\") { totalCount nodes { identifier } } }", "").contains(r#""totalCount":1,"nodes":[{"identifier":"PT-2"}]"#)
         }
@@ -215,6 +219,76 @@ test "an issue has one attachment per address" {
     }
 }
 
+test "API requests may hold text in any language, also in triple quotes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let _ = quick("First")?
+        let key = key_for("bot", ["comments:create"], .None)?
+        provide { Web([]) } {
+            // A no-break space takes two bytes and doesn't count as indentation.
+            let texts: Vec<(str, str)> = [
+                ("Café — done 🎉", "Café — done 🎉"),
+                ("é\\\"\"\"ü\\é", "é\"\"\"ü\\é"),
+                ("\n é\n\u{a0}ü\n  日本", "é\n\u{a0}ü\n  日本"),
+                ("\n    One\n      Two\n\n    Three\n", "One\n  Two\n\nThree"),
+            ]
+            for t in texts {
+                assert ask(key, "mutation { commentCreate(input: {issueId: \"PT-1\", body: \"\"\"${t.0}\"\"\"}) { success } } # é—", "").status == 200
+                let all = get_issue("PT-1")?.comments
+                assert all[all.len() - 1].body == t.1
+            }
+            assert ask(key, "{ viewer(x: \"\"\"é— ", "").status == 400
+        }
+    }
+}
+
+test "the same API field with other arguments is refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let _ = quick("First")?
+        let _ = quick("Second")?
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            for q in ["{ issue(id: \"PT-1\") { identifier } issue(id: \"PT-2\") { title } }", "query($$a: String!, $$b: String!) { issue(id: $$a) { identifier } issue(id: $$b) { title } }", "{ issues(first: 1) { nodes { id } } issues { nodes { id } } }", "{ ...A issue(id: \"PT-2\") { title } } fragment A on Query { issue(id: \"PT-1\") { id } }", "{ viewer { assignedIssues(first: 1) { nodes { id } } } viewer { assignedIssues(first: 2) { nodes { id } } } }"] {
+                let got = ask(key, q, r#"{"a":"PT-1","b":"PT-2"}"#)
+                assert got.status == 400 && got.body_text()?.contains("differing arguments") && !got.body_text()?.contains("locations")
+            }
+            assert answer(key, "{ issue(id: \"PT-2\") { identifier } issue(id: \"PT-2\") { title } }", "") == r#"{"data":{"issue":{"identifier":"PT-2","title":"Second"}}}"#
+            assert ask(key, "{ issues(first: 1, filter: {number: {eq: 1}, title: {in: [\"First\"]}}) { nodes { id } } issues(filter: {title: {in: [\"First\"]}, number: {eq: 1}}, first: 1) { nodes { title } } }", "").status == 200
+        }
+    }
+}
+
+test "API lists without dates stay right when an item between pages is deleted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        run_in(sql"DELETE FROM labels")?
+        // "a b" belongs after "a", and "B" after both.
+        for n in ["B", "d", "a b", "a", "C"] { let _ = create_named(.Label, n, .None)? }
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            let page = "query($$after: String, $$before: String, $$last: Int) { issueLabels(first: 2, after: $$after, before: $$before, last: $$last) { nodes { name } pageInfo { startCursor endCursor } } }"
+            let first = answer(key, page, "")
+            assert first.contains(r#"[{"name":"a"},{"name":"a b"}]"#)
+            let end = std.text.show(std.json.decode<std.json.Value>(first)?.get("data")?.get("issueLabels")?.get("pageInfo")?.get("endCursor")?)
+            run_in(sql"DELETE FROM labels WHERE name = 'a b'")?
+            let _ = create_named(.Label, "A A", .None)?
+            assert answer(key, page, "{\"after\":$end}").contains(r#"[{"name":"B"},{"name":"C"}]"#)
+            assert answer(key, page, "{\"before\":$end}").contains(r#"[{"name":"a"},{"name":"A A"}]"#)
+
+            for old in ["after", "before"] { assert answer(key, page, "{\"$old\":\"999999999_$MY_ID\"}").contains("isn't a cursor of this list") }
+
+            // Statuses keep the order they have in ptrack.
+            let states = answer(key, "{ workflowStates { nodes { name } } }", "")
+            let names = std.text.join([std.json.encode(s.name) for s in list_statuses()?], "},{\"name\":")
+            assert states.contains("[{\"name\":$names}]")
+        }
+    }
+}
+
 test "API requests that ask for too much are refused" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
@@ -232,6 +306,10 @@ test "API requests that ask for too much are refused" {
             for i in 0..11 { deep = "id assignedIssues { nodes { assignee { $deep } } }" }
             assert answer(key, "{ viewer { $deep } }", "").contains("too complex")
             assert ask(key, "{ viewer ".repeat(20000), "").status == 400
+            // Names that repeat at every level, compared with themselves.
+            let twice = "1"
+            for i in 0..14 { twice = "{a:$twice a:$twice}" }
+            assert ask(key, "{ issues(filter: $twice) { nodes { id } } issues(filter: $twice) { nodes { id } } }", "").status == 400
             assert ask(key, "{ viewer { ...A } } fragment A on User { assignedIssues { nodes { assignee { ...A } } } }", "").status == 400
             assert ask(key, "query($$f: IssueFilter) { issues(filter: $$f) { nodes { id } } }", "{\"f\":${"{\"and\":[".repeat(5000)}${"]}".repeat(5000)}}").status == 400
         }
@@ -268,5 +346,36 @@ test "the API describes itself" {
             let about = answer(key, "{ __schema { queryType { name } types { name } } __type(name: \"Issue\") { kind fields { name type { kind ofType { name } } } } none: __type(name: \"Nope\") { name } }", "")
             assert about.contains(r#""queryType":{"name":"Query"}"#) && about.contains(r#"{"name":"title","type":{"kind":"NON_NULL","ofType":{"name":"String"}}}"#) && about.contains(r#""none":null"#)
         }
+    }
+}
+
+test "imported ids and link titles have the form the API expects" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = ada()?
+        let data = read_linear()?
+        let (big, small) = (MY_ID.upper(), MY_ID.clone())
+        for i in 0..data.issues.len() { if data.issues[i].id == "i1" { data.issues[i].id = big.clone() } }
+        for i in 0..data.teams.len() { if data.teams[i].id == "t1" { data.teams[i].id = "ABCDEF01-2345-4678-9ABC-DEF012345678" } }
+        for i in 0..data.issues.len() { if data.issues[i].team.id == "t1" { data.issues[i].team.id = "ABCDEF01-2345-4678-9ABC-DEF012345678" } }
+        for i in 0..data.attachments.len() {
+            data.attachments[i].issue.id = big.clone()
+            data.attachments[i].title = " "
+            data.attachments[i].url = "https://example.com/${"é".repeat(400)}"
+        }
+        let _ = import_linear(data, [], false)?
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            for id in [big, small.clone()] {
+                assert answer(key, "query($$id: String!) { issue(id: $$id) { id identifier } }", "{\"id\":\"$id\"}") == "{\"data\":{\"issue\":{\"id\":\"$small\",\"identifier\":\"ENG-7\"}}}"
+            }
+        }
+        provide { Web([]) } {
+            for id in ["ABCDEF01-2345-4678-9ABC-DEF012345678", "abcdef01-2345-4678-9abc-def012345678"] {
+                assert answer(key, "{ team(id: \"$id\") { id key } }", "") == r#"{"data":{"team":{"id":"abcdef01-2345-4678-9abc-def012345678","key":"ENG"}}}"#
+            }
+        }
+        let links = get_issue("ENG-7")?.attachments
+        assert links.len() == 1 && links[0].title.len() <= MAX_TITLE && links[0].title.starts_with("https://example.com/é") && links[0].url.len() == 820
     }
 }

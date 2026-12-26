@@ -18,9 +18,9 @@ priv struct TeamRec { id: i64, uid: str, key: str, name: str, issues: i64 }
 @derive(sql.Row)
 priv struct NamedRec { id: i64, uid: str, name: str, color: str }
 @derive(sql.Row)
-priv struct StatusRec { id: i64, uid: str, key: str, name: str, kind: str }
+priv struct StatusRec { id: i64, uid: str, key: str, name: str, kind: str, position: i64 }
 /// A status as one team sees it. Linear's statuses belong to a team, and programs rely on that.
-priv struct StateRec { uid: str, team: i64, key: str, name: str, kind: str, place: i64 }
+priv struct StateRec { uid: str, team: i64, key: str, name: str, kind: str, place: i64, rank: str }
 @derive(sql.Row)
 priv struct IssueRec {
     id: i64
@@ -197,7 +197,7 @@ priv fn Api.load_in(mut a: Api) needs { sql.Db } fails { Error } {
     a.users = sql"SELECT id, uid, name, color FROM users ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
     a.labels = sql"SELECT id, uid, name, color FROM labels ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
     a.projects = sql"SELECT id, uid, name, color FROM projects ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
-    let ids = sql"SELECT id, uid, key, name, kind FROM statuses".query_as<StatusRec>() catch { e => fail storage(e) }
+    let ids = sql"SELECT id, uid, key, name, kind, position FROM statuses".query_as<StatusRec>() catch { e => fail storage(e) }
     a.states = []
     let order = list_statuses()?
     for t in a.teams {
@@ -206,7 +206,7 @@ priv fn Api.load_in(mut a: Api) needs { sql.Db } fails { Error } {
                 if s.id != order[i].id { continue }
                 let h = std.enc.hex_str(std.crypto.sha256("${t.uid}/${s.uid}"))
                 let uid = "${h[..8]}-${h[8..12]}-5${h[13..16]}-a${h[17..20]}-${h[20..32]}"
-                a.states.push(StateRec { uid, team: t.id, key: s.key.clone(), name: s.name.clone(), kind: s.kind.clone(), place: i.to_i64() })
+                a.states.push(StateRec { uid, team: t.id, key: s.key.clone(), name: s.name.clone(), kind: s.kind.clone(), place: i.to_i64(), rank: "${sortable(t.id)}/${kind_rank(s.kind)}/${sortable(s.position)}/${sortable(s.id)}" })
             }
         }
     }
@@ -250,23 +250,57 @@ priv fn Node.date(n: Node, changed: bool) -> Option<str> {
     }
 }
 
-/// One page of a list. A cursor is the date and id of an item, so pages stay right while items
-/// are added, and even when the item itself is gone.
+/// A number that sorts correctly as text.
+priv fn sortable(n: i64) -> str { "${1_000_000_000_000 + n}" }
+
+/// The order of the kinds of statuses in `list_statuses`.
+priv fn kind_rank(kind: str) -> u64 { match kind { "backlog" => 0, "unstarted" => 1, "started" => 2, "completed" => 3, _ => 4 } }
+
+/// Where something without dates belongs in a list. It depends on nothing else in the list.
+priv fn Node.place(n: Node) -> str {
+    match n {
+        .User { it } => std.text.ascii_lower_str(it.name),
+        .Label { it } => std.text.ascii_lower_str(it.name),
+        .Project { it } => std.text.ascii_lower_str(it.name),
+        .Team { it } => sortable(it.id),
+        .State { it } => it.rank.clone(),
+        .Relation { it } => sortable(it.id),
+        _ => "",
+    }
+}
+
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_hexdigit(text.byte(i)) { return false } }
+    true
+}
+
+/// Whether an item comes after a cursor.
+priv fn beyond(item: str, cursor: str, newest_first: bool) -> bool { if newest_first { item < cursor } else { item > cursor } }
+
+/// One page of a list. A cursor is the date or place of an item and its id, so pages stay right
+/// while items are added, and even when the item itself is gone.
 priv fn Api.page(mut a: Api, nodes: [Node], p: Plan) -> std.json.Value needs { sql.Db } fails { Error } {
     let changed = p.text("orderBy") == .Some("updatedAt")
     let filter = p.arg("filter")
     let rows: Vec<(str, Node)> = []
     for i in 0..nodes.len() {
         if !(filter is .Null) && !a.fits(.Some(nodes[i].clone()), filter)? { continue }
-        // Things without dates keep the order they are in.
-        let date = nodes[i].date(changed) ?? "${999_999_999 - i}"
         let id = a.scalar(nodes[i], "id")?
-        if id is .Str { value } { rows.push(("${date}_$value", nodes[i].clone())) }
+        if id is .Str { value } {
+            // Hexadecimal sorts like the text it stands for.
+            let mark = if nodes[i].date(changed) is .Some(date) { "${date}_$value" } else { std.enc.hex_str("${nodes[i].place()}\t$value") }
+            rows.push((mark, nodes[i].clone()))
+        }
     }
-    rows.sort_by(|x, y| std.text.cmp(y.0, x.0))
+    let newest = nodes.len() > 0 && nodes[0].date(changed) is .Some(_)
+    rows.sort_by(|x, y| if newest { std.text.cmp(y.0, x.0) } else { std.text.cmp(x.0, y.0) })
+    for name in ["after", "before"] {
+        // Such a cursor belongs to another list or an older ptrack, and would quietly end this one.
+        if nodes.len() > 0 && !newest && p.text(name) is .Some(cursor) && !is_hex(cursor) { fail invalid("\"$name\" isn't a cursor of this list. Start again without it.") }
+    }
     let (from, to) = (0u64, rows.len())
-    if p.text("after") is .Some(cursor) { while from < to && rows[from].0 >= cursor { from += 1 } }
-    if p.text("before") is .Some(cursor) { while to > from && rows[to - 1].0 <= cursor { to -= 1 } }
+    if p.text("after") is .Some(cursor) { while from < to && !beyond(rows[from].0, cursor, newest) { from += 1 } }
+    if p.text("before") is .Some(cursor) { while to > from && !beyond(cursor, rows[to - 1].0, newest) { to -= 1 } }
     if page_size(p, "last")? is .Some(n) && p.arg("first") is .Null {
         if to - from > n { from = to - n }
     } else {
@@ -683,7 +717,7 @@ priv fn named(list: [NamedRec], kind: str, given: str) -> NamedRec fails { Error
 }
 
 priv fn Api.find_team(a: Api, given: str) -> TeamRec fails { Error } {
-    for t in a.teams { if t.uid == given || same_text(t.key, given) { return t.clone() } }
+    for t in a.teams { if same_text(t.uid, given) || same_text(t.key, given) { return t.clone() } }
     for t in a.teams { if same_text(t.name, given) { return t.clone() } }
     fail missing("Team", given)
 }

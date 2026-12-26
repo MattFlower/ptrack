@@ -402,7 +402,7 @@ priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, dry_run: bool
 /// Makes a Linear name acceptable to ptrack, which allows one line of limited length.
 priv fn tidy(raw: str, max: u64, fallback: str) -> str {
     let text = raw.replace("\n", " ").replace("\r", " ").replace("\t", " ").trim()
-    if text.is_empty() { return fallback.clone() }
+    if text.is_empty() { text = fallback.trim() }
     if text.len() <= max { text.clone() } else { text[..text.floor_char_boundary(max)].trim() }
 }
 
@@ -559,7 +559,7 @@ priv fn ensure_team_in(team: LinearTeam) -> i64 needs { sql.Db } fails { Error }
     let found = sql"SELECT id FROM teams WHERE key = $key".scalar_opt<i64>() catch { e => fail storage(e) }
     if found is .Some(id) { return id }
     let name = tidy(team.name, MAX_NAME, key)
-    let source = team.id.clone()
+    let source = team.id.lower()
     let made = sql"INSERT INTO teams(key, name, uid) VALUES($key, $name, $source) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     made.n
 }
@@ -581,7 +581,7 @@ priv fn insert_linear_issue_in(i: LinearIssue, team: i64, number: i64, status: s
     let finished: Option<str> = .None
     if finishes_in(status)? { finished = .Some((i.completed_at ?? i.canceled_at ?? i.updated_at).clone()) }
     // Programs that know the issue by its id at Linear can go on using that id.
-    let source = i.id.clone()
+    let source = i.id.lower()
     let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, estimate, due_date, sort_order, created_at, updated_at, completed_at, uid) VALUES($team, $number, $title, $text, $status, $priority, $assignee, $project, $estimate, $due, $order, $created, $updated, $finished, $source) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     let creator = "Linear"
     if i.creator is .Some(u) { creator = people.get_cloned(u.id) ?? creator }
