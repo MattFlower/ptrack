@@ -7,6 +7,8 @@ pub enum Error {
     NotFound { message: str }
     Invalid { message: str }
     Conflict { message: str }
+    /// The caller isn't signed in, or may not do this.
+    Denied { message: str }
     Storage { message: str }
 }
 
@@ -15,6 +17,7 @@ pub fn Error.message(e: Error) -> str {
         .NotFound { message } => message.clone(),
         .Invalid { message } => message.clone(),
         .Conflict { message } => message.clone(),
+        .Denied { message } => message.clone(),
         .Storage { message } => message.clone(),
     }
 }

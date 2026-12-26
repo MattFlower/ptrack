@@ -13,19 +13,22 @@ priv const USAGE: str = """
                                               (- writes to standard output)
       ptrack import linear [--dry-run] [--team KEY]... [--db FILE]
                                               copy issues from Linear, all teams by default
+      ptrack user add NAME [--db FILE]        give someone a login (asks for a password)
+      ptrack user password NAME               set a new password and sign them out everywhere
+      ptrack user remove NAME                 take away a login and its API keys
+      ptrack user list                        show who has a login
       ptrack --version
 
     Environment:
       PTRACK_DB     database file (default: ~/.ptrack/ptrack.db)
       PTRACK_PORT   port for the web interface (default: 7878)
-      PTRACK_USER   your name in comments and history (default: your login name)
       PTRACK_LISTEN address to listen on: 127.0.0.1 (default) or 0.0.0.0 for every network
       PTRACK_HOSTS  extra names the web interface may be opened under, separated by commas
       LINEAR_API_KEY  personal API key for ptrack import linear
     """
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Serve, Mcp, Backup, ImportLinear, Help, Version }
+pub enum Mode { Serve, Mcp, Backup, ImportLinear, UserAdd, UserPassword, UserRemove, UserList, Help, Version }
 
 @derive(Eq, Show)
 pub struct Options {
@@ -36,6 +39,8 @@ pub struct Options {
     pub file: str = ""
     pub teams: Vec<str> = []
     pub dry_run: bool = false
+    /// The person a `user` command is about.
+    pub name: str = ""
 }
 
 pub fn parse_args(argv: [str]) -> Options fails { Error } {
@@ -49,7 +54,7 @@ pub fn parse_args(argv: [str]) -> Options fails { Error } {
             "-h" | "--help" | "help" => out.mode = .Help,
             "--version" => out.mode = .Version,
             "--dry-run" => out.dry_run = true,
-            "backup" | "import" | "--port" | "--db" | "--team" => {
+            "backup" | "import" | "user" | "--port" | "--db" | "--team" => {
                 i += 1
                 if i >= argv.len() { fail invalid("$arg needs a value.") }
                 let value = argv[i].clone()
@@ -58,6 +63,20 @@ pub fn parse_args(argv: [str]) -> Options fails { Error } {
                     "import" => {
                         if value != "linear" { fail invalid("ptrack can only import from linear.") }
                         out.mode = .ImportLinear
+                    }
+                    "user" => {
+                        out.mode = match value {
+                            "add" => .UserAdd,
+                            "password" => .UserPassword,
+                            "remove" => .UserRemove,
+                            "list" => .UserList,
+                            _ => fail invalid("Use ptrack user add, password, remove or list."),
+                        }
+                        if out.mode != .UserList {
+                            i += 1
+                            if i >= argv.len() { fail invalid("ptrack user $value needs a name.") }
+                            out.name = argv[i].clone()
+                        }
                     }
                     "--port" => out.port = .Some(value),
                     "--db" => out.db = .Some(value),
@@ -91,6 +110,39 @@ priv fn parse_listen(text: str) -> u32 fails { Error } {
         "" | "127.0.0.1" => http.LOOPBACK,
         "0.0.0.0" => http.ANY_ADDR,
         _ => fail invalid("PTRACK_LISTEN must be 127.0.0.1 or 0.0.0.0."),
+    }
+}
+
+/// Asks for a new password twice without showing it, or reads one line when input is piped in.
+priv fn ask_password() -> str needs { std.sys.Stdio, std.sys.Tty } fails { Error, std.sys.IoError } {
+    let first = match try std.sys.Tty.prompt_no_echo("New password: ", MAX_PASSWORD) {
+        .Ok(typed) => typed,
+        .Err(std.sys.IoError { kind: .Other { .. }, .. }) => {
+            let line = std.bytes.Bytes.new()
+            let _ = std.sys.Stdio.read_in(mut line)?
+            return password_text(line)?.trim_end().clone()
+        }
+        .Err(std.sys.IoError { kind, path }) => fail std.sys.io(kind, path),
+    }
+    let second = std.sys.Tty.prompt_no_echo("Again: ", MAX_PASSWORD)?
+    let password = password_text(first)?
+    if password != password_text(second)? { fail invalid("Those passwords aren't the same.") }
+    password
+}
+
+priv fn password_text(bytes: std.bytes.Bytes) -> str fails { Error } {
+    std.text.from_utf8(bytes.view_of().to_vec()) catch { std.Malformed { .. } => fail invalid("That password isn't valid text.") }
+}
+
+priv fn manage_logins(options: Options) needs { sql.Db, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Error, std.sys.IoError } {
+    let name = options.name.trim()
+    match options.mode {
+        .UserAdd => { add_login(name, ask_password()?)?; std.sys.Stdio.write_out("$name can sign in now.\n")? }
+        .UserPassword => { reset_password(name, ask_password()?)?; std.sys.Stdio.write_out("The password for $name was changed.\n")? }
+        .UserRemove => { remove_login(name)?; std.sys.Stdio.write_out("$name can no longer sign in.\n")? }
+        _ => {
+            for l in list_logins()? { std.sys.Stdio.write_out("${l.name}  (since ${l.created_at[..10]}, ${l.keys} API keys)\n")? }
+        }
     }
 }
 
@@ -135,7 +187,7 @@ pub fn main() -> u8 {
             match options.mode {
                 .Help => { std.sys.Stdio.write_out(USAGE)?; 0 }
                 .Version => { std.sys.Stdio.write_out("ptrack $VERSION\n")?; 0 }
-                .Serve | .Mcp | .Backup | .ImportLinear => {
+                _ => {
                     let path = database_path(options)?
                     provide { sql.sqlite.Open(path, .{}) } {
                         migrate()?
@@ -150,16 +202,18 @@ pub fn main() -> u8 {
                                 let summary = import_linear(read_linear()?, options.teams, options.dry_run)?
                                 std.sys.Stdio.write_out(summary.report(options.dry_run))?
                             }
+                        } else if options.mode != .Serve {
+                            manage_logins(options)?
                         } else {
                             let port = parse_port(options.port ?? std.sys.Env.var("PTRACK_PORT") ?? "$DEFAULT_PORT")?
-                            let me = std.sys.Env.var("PTRACK_USER") ?? std.sys.Env.var("USER") ?? "me"
                             let hosts = parse_hosts(std.sys.Env.var("PTRACK_HOSTS") ?? "")
                             let listener = http.listen_on(parse_listen(std.sys.Env.var("PTRACK_LISTEN") ?? "")?, port)?
                             defer { std.sys.Net.close(move listener) ?? () }
                             let signals = std.sys.Signals.open([.Int, .Term])?
                             defer signals.close() ?? ()
                             std.sys.Stdio.eprintln("ptrack is running at http://localhost:$port (database: $path)")
-                            provide { Web(me, hosts) } {
+                            if !has_logins()? { std.sys.Stdio.eprintln("Nobody can sign in yet. Make a login with: ptrack user add NAME") }
+                            provide { Web(hosts) } {
                                 http.serve_on_signals(listener, signals, http.ServeOptions { drain_ms: 500 }, { _ => .Continue })?
                             }
                         }
@@ -168,7 +222,7 @@ pub fn main() -> u8 {
                 }
             }
         } catch {
-            Error.Invalid { message } | Error.NotFound { message } | Error.Conflict { message } | Error.Storage { message } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }
+            Error.Invalid { message } | Error.NotFound { message } | Error.Conflict { message } | Error.Denied { message } | Error.Storage { message } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("ptrack: ${std.text.show(kind)} $path"); 1 }
             mcp.Error { message, .. } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }
             mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }

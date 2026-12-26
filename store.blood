@@ -672,5 +672,9 @@ pub fn rename_named(kind: NamedKind, id: i64, name: str) needs { sql.Db } fails 
 }
 
 pub fn delete_named(kind: NamedKind, id: i64) needs { sql.Db } fails { Error } {
+    if kind == .User {
+        let logins = sql"SELECT count(*) FROM accounts WHERE user_id = $id".scalar<i64>() catch { e => fail storage(e) }
+        if logins > 0 { fail Error.Conflict { message: "That person has a login. Remove it on the server first, with: ptrack user remove NAME" } }
+    }
     write_one(sql"DELETE FROM ${sql.ident(kind.table())} WHERE id = $id", "That ${kind.noun()} no longer exists.")?
 }

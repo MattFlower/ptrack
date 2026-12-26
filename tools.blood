@@ -166,10 +166,21 @@ priv fn summary(i: Issue) -> IssueSummary {
     }
 }
 
+priv fn new_session() -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config { instructions: .Some(INSTRUCTIONS.clone()), ..mcp.Session.Config.new("ptrack", VERSION.clone()) }
+    mcp.Session.new(move config, tool_catalog()?)?
+}
+
+priv fn run_call(actor: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db } {
+    match try call_tool(actor, call.name, call.arguments_raw) {
+        .Ok(text) => mcp.Tool.Result.text(text),
+        .Err(e) => mcp.Tool.Result.error(e.message()),
+    }
+}
+
 /// Serves MCP until the client closes stdin. Changes are credited to the client's own name.
 pub fn serve_mcp() needs { sql.Db, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
-    let config = mcp.Session.Config { instructions: .Some(INSTRUCTIONS.clone()), ..mcp.Session.Config.new("ptrack", VERSION.clone()) }
-    let session = mcp.Session.new(move config, tool_catalog()?)?
+    let session = new_session()?
     let runner = mcp.stdio.Runner.new()
     let actor = "agent"
     while runner.next(mut session)? is .Some(event) {
@@ -177,13 +188,33 @@ pub fn serve_mcp() needs { sql.Db, std.sys.Stdio } fails { mcp.Error, mcp.stdio.
             .Initialized { client, .. } => actor = client.name.clone(),
             .CallTool(call) => {
                 let who = match call.meta.client_info { .Some(info) => info.name.clone(), .None => actor.clone() }
-                let result = match try call_tool(who, call.name, call.arguments_raw) {
-                    .Ok(text) => mcp.Tool.Result.text(text),
-                    .Err(e) => mcp.Tool.Result.error(e.message()),
-                }
-                let _ = session.reply_tool(call.id, move result)
+                let _ = session.reply_tool(call.id, run_call(who, call))
             }
             _ => (),
         }
     }
+}
+
+@derive(std.Json)
+priv struct McpMethod { method: str = "" }
+
+/// Answers one MCP message sent over HTTP, or `.None` when it needs no answer. Nothing is kept
+/// between requests: a client that uses the older handshake gets a session that has already been
+/// through it.
+pub fn answer_mcp(actor: str, message: [u8], version: str) -> Option<Vec<u8>> needs { sql.Db } fails { mcp.Error } {
+    let session = new_session()?
+    let method = (std.json.decode_bytes<McpMethod>(message) ?? McpMethod {}).method
+    let modern = mcp.Version.parse(version) is .Some(v) && v.era() is .Modern
+    if method != "initialize" && !modern {
+        let spoken = if version.is_empty() { "2025-06-18" } else { version.clone() }
+        let hello = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":${std.json.encode(spoken)},\"capabilities\":{},\"clientInfo\":{\"name\":\"http\",\"version\":\"1\"}}}"
+        let _ = session.feed(hello)
+        let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        let _ = session.take_outbound()
+    }
+    if session.feed(message) is .Some(event) {
+        if event is .CallTool(call) { let _ = session.reply_tool(call.id, run_call(actor, call)) }
+    }
+    for out in session.take_outbound() { return .Some(out.bytes.view_of().to_vec()) }
+    .None
 }

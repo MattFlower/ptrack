@@ -5,8 +5,15 @@ priv fn quick(title: str) -> Issue needs { sql.Db } fails { Error } {
     create_issue("ada", NewIssue { title: title.clone() })?
 }
 
-priv fn send(method: http.Method, path: str, json: str) -> http.TestRes needs { http.App } {
-    http.call_req(http.TestReq.new(method, path).host("localhost:7878").body_json(json))
+/// Sends a request from a browser signed in with `token`.
+priv fn send(token: str, method: http.Method, path: str, json: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.new(method, path).host("localhost:7878").header("Cookie", "ptrack_session=$token").body_json(json))
+}
+
+/// Makes a login for "ada" and signs in.
+priv fn ada() -> str needs { sql.Db, std.sys.Random } fails { Error } {
+    add_login("ada", "correct horse")?
+    sign_in("ada", "correct horse")?
 }
 
 test "issues are numbered per team and start with sensible defaults" {
@@ -142,31 +149,33 @@ test "bad values are refused with a reason" {
 }
 
 test "the web API creates, edits, comments on and deletes an issue" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
-        provide { Web("ada", ["mini.local"]) } {
-            assert send(.Get, "/", "").status == 200
-            assert send(.Get, "/issue/PT-1", "").status == 200
-            assert send(.Post, "/api/issues", r#"{"title":"From the web"}"#).status == 201
-            assert send(.Patch, "/api/issues/PT-1", r#"{"status":"in_progress"}"#).json<Issue>()?.status == "in_progress"
-            assert send(.Post, "/api/issues/PT-1/comments", r#"{"body":"On it"}"#).json<Comment>()?.author == "ada"
-            assert send(.Post, "/api/users", r#"{"name":"Grace"}"#).status == 201
-            assert send(.Get, "/api/workspace", "").json<Workspace>()?.users.len() == 1
-            assert send(.Post, "/api/issues", r#"{"title":""}"#).status == 422
-            assert send(.Post, "/api/issues", "nonsense").status == 422
-            assert send(.Post, "/api/issues", r#"{"title":"x","typo":1}"#).status == 422
-            assert send(.Post, "/api/nothing", r#"{"name":"x"}"#).status == 404
-            assert send(.Delete, "/api/issues/PT-1", "").status == 200
-            assert send(.Get, "/api/issues/PT-1", "").status == 404
+        let me = ada()?
+        provide { Web(["mini.local"]) } {
+            assert send(me, .Get, "/", "").status == 200
+            assert send(me, .Get, "/issue/PT-1", "").status == 200
+            assert send(me, .Post, "/api/issues", r#"{"title":"From the web"}"#).status == 201
+            assert send(me, .Patch, "/api/issues/PT-1", r#"{"status":"in_progress"}"#).json<Issue>()?.status == "in_progress"
+            assert send(me, .Post, "/api/issues/PT-1/comments", r#"{"body":"On it"}"#).json<Comment>()?.author == "ada"
+            assert send(me, .Post, "/api/users", r#"{"name":"Grace"}"#).status == 201
+            assert send(me, .Get, "/api/workspace", "").json<Workspace>()?.users.len() == 2
+            assert send(me, .Post, "/api/issues", r#"{"title":""}"#).status == 422
+            assert send(me, .Post, "/api/issues", "nonsense").status == 422
+            assert send(me, .Post, "/api/issues", r#"{"title":"x","typo":1}"#).status == 422
+            assert send(me, .Post, "/api/nothing", r#"{"name":"x"}"#).status == 404
+            assert send(me, .Delete, "/api/issues/PT-1", "").status == 200
+            assert send(me, .Get, "/api/issues/PT-1", "").status == 404
         }
     }
 }
 
 test "other websites cannot reach the web API" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
-        provide { Web("ada", ["mini.local"]) } {
-            let post = http.TestReq.post("/api/issues").body_json(r#"{"title":"x"}"#)
+        let me = ada()?
+        provide { Web(["mini.local"]) } {
+            let post = http.TestReq.post("/api/issues").header("Cookie", "ptrack_session=$me").body_json(r#"{"title":"x"}"#)
             assert http.call_req(post.clone().host("localhost:7878").header("Origin", "https://evil.example")).status == 403
             assert http.call_req(post.clone().host("evil.example")).status == 403
             assert http.call_req(post.clone().host("localhost:7878").header("Origin", "http://localhost:7878")).status == 201
@@ -302,4 +311,172 @@ test "a Linear import stops when an identifier is already taken" {
         assert list_issues(IssueFilter {})?.len() == 1
         assert (try import_linear(read_linear()?, ["NOPE"], false)) is .Err(Error.NotFound { .. })
     }
+}
+
+test "nothing but the page and the sign-in is open to strangers" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        provide { Web([]) } {
+            assert send("", .Get, "/api/session", "").body_text()?.contains(r#""logins":false"#)
+            let me = ada()?
+            assert send("", .Get, "/api/session", "").body_text()? == r#"{"me":null,"logins":true}"#
+            for i in 0..ROUTES.len() {
+                let (method, path) = ROUTES[i]
+                let open = !path.starts_with("/api") && path != "/mcp"
+                if path == "/api/session" && method != .Delete { continue }
+                let got = send("", method, path.replace("{id}", "1").replace("{kind}", "labels"), "{}").status
+                assert got == (if open { 200 } else { 401 })
+                assert send("0000", method, path.replace("{id}", "1").replace("{kind}", "labels"), "{}").status == got
+            }
+            assert send(me, .Get, "/api/workspace", "").status == 200
+        }
+    }
+}
+
+test "signing in, changing the password and signing out" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let other = ada()?
+        provide { Web(["mini.local"]) } {
+            let post = http.TestReq.post("/api/session").body_json(r#"{"name":"ADA","password":"correct horse"}"#)
+            let plain = http.call_req(post.clone().host("localhost:7878").header("Origin", "http://localhost:7878"))
+            assert plain.status == 200
+            let cookie = plain.header("set-cookie") ?? ""
+            assert cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict") && !cookie.contains("Secure")
+            assert (http.call_req(post.clone().host("mini.local").header("Origin", "https://mini.local")).header("set-cookie") ?? "").contains("Secure")
+            let me = http.Cookie.get(cookie, "ptrack_session") ?? ""
+            assert send(me, .Get, "/api/session", "").body_text()?.contains(r#""me":"ada""#)
+
+            assert send(me, .Post, "/api/password", r#"{"current":"wrong","password":"battery staple"}"#).status == 401
+            assert send(me, .Post, "/api/password", r#"{"current":"correct horse","password":"short"}"#).status == 422
+            assert send(me, .Post, "/api/password", r#"{"current":"correct horse","password":"battery staple"}"#).status == 200
+            assert send(me, .Get, "/api/workspace", "").status == 200
+            assert send(other, .Get, "/api/workspace", "").status == 401
+            assert (try sign_in("ada", "correct horse")).is_err()
+
+            assert send(me, .Delete, "/api/session", "").status == 200
+            assert send(me, .Get, "/api/workspace", "").status == 401
+        }
+    }
+}
+
+test "wrong passwords lock a login for a minute" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        assert (try sign_in("nobody", "correct horse")) is .Err(Error.Denied { .. })
+        for _ in 0..4 { assert (try sign_in("ada", "wrong")) is .Err(Error.Denied { .. }) }
+        // A right password starts the count again.
+        let _ = sign_in("ada", "correct horse")?
+        for _ in 0..5 { assert (try sign_in("ada", "wrong")) is .Err(Error.Denied { .. }) }
+        let locked = try sign_in("ada", "correct horse")
+        assert locked is .Err(Error.Denied { message }) && message.contains("Wait a minute")
+        run_in(sql"UPDATE accounts SET locked_until = '0001-01-01T00:00:00.000Z'")?
+        let _ = sign_in("ada", "correct horse")?
+    }
+}
+
+test "sessions run out" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let token = ada()?
+        assert session_caller(token)? is .Person { .. }
+        run_in(sql"UPDATE sessions SET expires_at = '0001-01-01T00:00:00.000Z'")?
+        assert session_caller(token)? is .Nobody
+    }
+}
+
+test "API keys work on issues, are stored hashed and can be revoked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        provide { Web([]) } {
+            let made = send(me, .Post, "/api/keys", r#"{"name":"laptop"}"#)
+            assert made.status == 201
+            let key = made.json<NewApiKey>()?.key
+            assert key.starts_with(API_KEY_PREFIX) && key.len() == 68
+            assert send(me, .Post, "/api/keys", r#"{"name":"Laptop"}"#).status == 409
+            let kept = sql"SELECT hash FROM api_keys".scalar<str>()?
+            assert kept.len() == 64 && !key.contains(kept)
+
+            // A key works under any host name, and its work is credited to the person and the key.
+            let ask = http.TestReq.post("/api/issues").host("10.0.0.5:7878").body_json(r#"{"title":"By key"}"#)
+            assert http.call_req(ask.clone().bearer(key)).status == 201
+            assert get_issue("PT-1")?.activity[0].actor == "ada (laptop)"
+            assert http.call_req(ask.clone().bearer("${key}0")).status == 401
+            // A bad key isn't rescued by a good cookie.
+            assert http.call_req(ask.clone().bearer("ptk_no").header("Cookie", "ptrack_session=$me")).status == 401
+
+            // A key can't make keys, list them or change the password.
+            for r in [("/api/keys", r#"{"name":"more"}"#), ("/api/password", r#"{"current":"correct horse","password":"battery staple"}"#)] {
+                assert http.call_req(http.TestReq.post(r.0).host("localhost").body_json(r.1).bearer(key)).status == 401
+            }
+            assert http.call_req(http.TestReq.get("/api/keys").host("localhost").bearer(key)).status == 401
+
+            let keys = send(me, .Get, "/api/keys", "").json<Vec<ApiKey>>()?
+            assert keys.len() == 1 && keys[0].last_used_at is .Some(_)
+            // Someone else can't revoke it.
+            add_login("grace", "another password")?
+            assert send(sign_in("grace", "another password")?, .Delete, "/api/keys/1", "").status == 404
+            assert send(me, .Delete, "/api/keys/1", "").status == 200
+            assert http.call_req(ask.clone().bearer(key)).status == 401
+        }
+    }
+}
+
+test "MCP over HTTP needs a key and works without a session" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let key = create_key(session_caller(me)?, "agent")?.key
+        provide { Web([]) } {
+            let ask = http.TestReq.post("/mcp").host("mini:7878")
+            let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"1"}}}"#
+            let call = r#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"create_issue","arguments":{"title":"Remote"}}}"#
+            assert http.call_req(ask.clone().body_json(hello)).status == 403
+            assert send(me, .Post, "/mcp", hello).status == 401
+            let first = http.call_req(ask.clone().bearer(key).body_json(hello))
+            assert first.status == 200 && first.body_text()?.contains(r#""protocolVersion":"2025-11-25""#)
+            let told = http.call_req(ask.clone().bearer(key).body_json(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))
+            assert told.status == 202 && told.body_text()? == ""
+            let made = http.call_req(ask.clone().bearer(key).header("MCP-Protocol-Version", "2025-11-25").body_json(call))
+            assert made.body_text()?.contains(r#""id":"a""#) && made.body_text()?.contains("PT-1")
+            assert get_issue("PT-1")?.activity[0].actor == "ada (agent)"
+            assert http.call_req(ask.clone().bearer(key).body_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)).body_text()?.contains("list_issues")
+            let modern = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+            assert http.call_req(ask.clone().bearer(key).header("MCP-Protocol-Version", "2026-07-28").body_json(modern)).body_text()?.contains("list_issues")
+            assert http.call_req(ask.clone().bearer(key).body_json("nonsense")).body_text()?.contains("-32700")
+            assert http.call_req(http.TestReq.get("/mcp").host("mini:7878").bearer(key)).status == 405
+        }
+    }
+}
+
+test "logins belong to people" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        // Someone who already exists, for example from an import, keeps their work.
+        let grace = create_named(.User, "Grace", .None)?
+        add_login("grace", "correct horse")?
+        assert list_users()?.len() == 1
+        assert (try add_login("Grace", "correct horse")) is .Err(Error.Conflict { .. })
+        assert (try add_login("Short", "1234567")) is .Err(Error.Invalid { .. })
+        assert list_users()?.len() == 1
+        assert (try delete_named(.User, grace.id)) is .Err(Error.Conflict { .. })
+        let token = sign_in("Grace", "correct horse")?
+        reset_password("grace", "battery staple")?
+        assert session_caller(token)? is .Nobody
+        remove_login("Grace")?
+        assert (try sign_in("Grace", "battery staple")).is_err()
+        assert (try remove_login("Grace")) is .Err(Error.NotFound { .. })
+        delete_named(.User, grace.id)?
+        assert !has_logins()?
+    }
+}
+
+test "login commands are parsed" {
+    let o = parse_args(["user", "add", "Grace Hopper", "--db", "x.db"])?
+    assert o.mode == .UserAdd && o.name == "Grace Hopper" && o.db == .Some("x.db")
+    assert parse_args(["user", "list"])?.mode == .UserList
+    assert (try parse_args(["user", "add"])).is_err()
+    assert (try parse_args(["user", "promote", "x"])).is_err()
 }

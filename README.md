@@ -23,12 +23,13 @@ curl -fsSLO https://raw.githubusercontent.com/MattFlower/ptrack/main/deploy/ptra
 bash ptrack-mini install
 ```
 
-That downloads the image, starts ptrack at <http://localhost:7878>, and adds a login item that starts it again after a restart or a crash. The mini has to log in by itself for that to work after a power cut: turn on automatic login in System Settings > Users & Groups.
+That downloads the image, asks for your name and a password, starts ptrack at <http://localhost:7878>, and adds a login item that starts it again after a restart or a crash. The mini has to log in by itself for that to work after a power cut: turn on automatic login in System Settings > Users & Groups.
 
 The script copies itself to `~/.ptrack/ptrack-mini`. Use that copy from then on:
 
 | Command | What it does |
 |---|---|
+| `user add NAME` | gives someone else a login; also `user password`, `user remove` and `user list` |
 | `update` | backs up, then switches to the newest image |
 | `start`, `stop`, `status`, `logs` | what they say |
 | `backup [FILE]`, `restore FILE` | copy the database out, or put a copy back |
@@ -37,17 +38,11 @@ The script copies itself to `~/.ptrack/ptrack-mini`. Use that copy from then on:
 
 Settings are in `~/.ptrack/mini.conf`. Issues live in a container volume named `ptrack-data`, not in `~/.ptrack`, so use `backup` to copy them.
 
-**Opening it from another computer.** ptrack has no login, so by default only the mini itself can open it. Pick one:
+**Opening it from another computer.** By default only the mini itself can open ptrack. Pick one:
 
-- An SSH tunnel: `ssh -L 7878:localhost:7878 mini`, then open <http://localhost:7878>.
-- Your whole network: `~/.ptrack/ptrack-mini install --lan`, then open `http://<mini-name>.local:7878`. Anyone on that network can read and change everything.
-- Another name, such as a Tailscale one: add `--host NAME`, because ptrack refuses names it doesn't know.
-
-**Using it from an agent on another computer:**
-
-```sh
-claude mcp add --scope user ptrack -- ssh mini '~/.ptrack/ptrack-mini mcp'
-```
+- Your whole network: `~/.ptrack/ptrack-mini install --lan`, then open `http://<mini-name>.local:7878` and sign in. This is plain HTTP, so someone who can listen in on your network could read passwords and issues. Use it only on a network you trust.
+- An SSH tunnel, which is encrypted: `ssh -L 7878:localhost:7878 mini`, then open <http://localhost:7878>.
+- An HTTPS proxy such as Tailscale Serve: run `~/.ptrack/ptrack-mini install --host NAME` with the name it uses, because ptrack refuses names it doesn't know.
 
 ### Move your issues from Linear
 
@@ -78,23 +73,50 @@ An import happens completely or not at all. You can run it again later: it adds 
 
 Linear can also export a CSV file (Settings > Administration > Import Export), but that has no comments or links between issues, so ptrack uses the API instead.
 
+If you make your login before importing, use the name you have in Linear, so that your imported issues belong to it. If you have already imported them, `user add` with that name gives the imported person a login.
+
 ### Use it in a browser
 
 ```sh
+bin/ptrack user add "Your Name"
 bin/ptrack
 ```
 
-Open <http://localhost:7878>. Press `?` for keyboard shortcuts and `Ctrl K` or `⌘K` for commands.
+Open <http://localhost:7878> and sign in. Press `?` for keyboard shortcuts and `Ctrl K` or `⌘K` for commands.
 
 Issues have a status, priority, assignee, project, labels, estimate, due date, parent and sub-issues, links (blocks, blocked by, related, duplicate), Markdown comments and a history. You can see them as a list or a board.
 
+### Logins and API keys
+
+Logins are made on the computer that runs ptrack, never in the browser, so nobody else can claim a new installation:
+
+```sh
+ptrack user add NAME         # also: password NAME, remove NAME, list
+```
+
+Everyone with a login can see and change everything. Five wrong passwords in a row lock a login for a minute. A browser stays signed in for 30 days, and changing your password signs out your other browsers.
+
+For programs and agents, click your name in the browser and create an API key. It works on issues as you, and its changes show up as `Your Name (key name)`. It can't create keys or change passwords. ptrack stores only hashes, so copy a key when you make it. You can revoke it at any time.
+
+```sh
+curl -H "Authorization: Bearer ptk_..." http://localhost:7878/api/workspace
+```
+
 ### Use it from an agent
+
+From any computer that can reach the web server, with an API key:
+
+```sh
+claude mcp add --scope user --transport http ptrack http://localhost:7878/mcp --header "Authorization: Bearer ptk_..."
+```
+
+On the computer that holds the database, without a key or a web server:
 
 ```sh
 claude mcp add --scope user ptrack -- "$PWD/bin/ptrack" mcp
 ```
 
-Other MCP clients need the same command, `ptrack mcp`, over stdio. The web server doesn't have to be running. If it is, changes an agent makes show up in the browser within about two seconds, under the agent's name.
+Other MCP clients can use either one. Anyone who can read the database file can use the second, so it needs no login; its changes are credited to the agent's own name. Changes show up in the browser within about two seconds.
 
 Tools: `get_workspace`, `list_issues`, `get_issue`, `create_issue`, `update_issue`, `delete_issue`, `add_comment`, `link_issues`, `unlink_issues`, `create_team`, `create_project`, `create_person`, `create_label`.
 
@@ -104,7 +126,6 @@ Tools: `get_workspace`, `list_issues`, `get_issue`, `create_issue`, `update_issu
 |---|---|---|
 | `--db FILE` | `PTRACK_DB` | `~/.ptrack/ptrack.db` |
 | `--port N` | `PTRACK_PORT` | `7878` |
-| | `PTRACK_USER` | your login name |
 | | `PTRACK_LISTEN` | `127.0.0.1`; `0.0.0.0` listens on every network |
 | | `PTRACK_HOSTS` | extra names it may be opened under, separated by commas |
 
@@ -112,7 +133,7 @@ If you change the database, change it for both the web server and the MCP comman
 
 ### Good to know
 
-- There is no login. Unless you change that, ptrack listens on this computer only. It always refuses requests from other websites. Don't put it behind a public proxy.
+- Unless you change that, ptrack listens on this computer only. It doesn't do HTTPS itself, so put it behind a proxy that does before you use it over a network you don't trust.
 - Blood is pre-alpha, and so is its SQLite engine. Back up the database with `ptrack backup FILE`, which is safe while ptrack is running.
 
 ### Work on it
@@ -122,6 +143,7 @@ If you change the database, change it for both the web server and the MCP comman
 | `model.blood` | types shared by everything |
 | `schema.blood` | database migrations |
 | `store.blood` | all reads, writes and validation |
+| `auth.blood` | logins, sessions and API keys |
 | `api.blood` | web API |
 | `page.blood` | the browser interface (HTML, CSS and JavaScript) |
 | `tools.blood` | MCP server |

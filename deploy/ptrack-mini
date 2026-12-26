@@ -17,7 +17,6 @@ IMAGE="ghcr.io/mattflower/ptrack:latest"
 PORT=7878
 BIND=127.0.0.1
 HOSTS=""
-PERSON="$(id -un)"
 # shellcheck source=/dev/null
 if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
 
@@ -30,9 +29,10 @@ usage: ptrack-mini COMMAND
 
   install [--lan | --local] [--host NAME]... [--port N] [--image IMAGE]
                     set up ptrack and start it now and at every login
-                    --lan   let other computers on your network open it (there is no login)
+                    --lan   let other computers on your network open it
                     --local this Mac only, which is how it starts out
                     --host  another name it may be opened under, such as a Tailscale name
+  user add NAME     give someone a login (also: password NAME, remove NAME, list)
   update            back up, then switch to the newest image
   start | stop      start it, or stop it until the next start
   status | logs     see how it is doing
@@ -62,7 +62,7 @@ save_config() {
   mkdir -p "$HOME_DIR"
   {
     say "# Settings for ptrack-mini. Run 'ptrack-mini start' after changing them."
-    printf 'IMAGE=%q\nPORT=%q\nBIND=%q\nHOSTS=%q\nPERSON=%q\n' "$IMAGE" "$PORT" "$BIND" "$HOSTS" "$PERSON"
+    printf 'IMAGE=%q\nPORT=%q\nBIND=%q\nHOSTS=%q\n' "$IMAGE" "$PORT" "$BIND" "$HOSTS"
   } > "$CONFIG"
 }
 
@@ -82,7 +82,7 @@ run_container() {
   container run --progress none --detach --name "$NAME" --init --read-only --cap-drop ALL \
     --cpus 2 --memory 512M \
     --publish "$BIND:$PORT:7878" --volume "$VOLUME:/data" \
-    --env "PTRACK_USER=$PERSON" --env "PTRACK_HOSTS=$HOSTS" \
+    --env "PTRACK_HOSTS=$HOSTS" \
     "$IMAGE" >/dev/null
 }
 
@@ -178,6 +178,22 @@ install_it() {
   if [ "$0" != "$SELF" ]; then cp "$0" "$SELF"; chmod 755 "$SELF"; fi
   start
   say "Manage it with $SELF"
+  if [ -z "$(container exec "$NAME" ptrack user list)" ]; then
+    if [ -t 0 ]; then
+      local person
+      read -r -p "Your name, for signing in [$(id -F)]: " person
+      manage_users add "${person:-$(id -F)}"
+    else
+      say "Make your login with: $SELF user add NAME"
+    fi
+  fi
+}
+
+manage_users() {
+  need_running
+  local flags=(--interactive)
+  if [ -t 0 ]; then flags+=(--tty); fi
+  container exec "${flags[@]}" "$NAME" ptrack user "$@"
 }
 
 # Checks a database file without leaving SQLite's helper files next to it.
@@ -235,6 +251,7 @@ command="${1:-help}"
 [ $# -eq 0 ] || shift
 case "$command" in
   install) install_it "$@" ;;
+  user) manage_users "$@" ;;
   update) update ;;
   start) start ;;
   stop) need_container; unload_agent; rm -f "$AGENT"; if is_running; then container stop "$NAME" >/dev/null; fi; say "Stopped." ;;

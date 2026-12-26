@@ -18,6 +18,7 @@ const PAGE_HTML: str = r###"<!doctype html>
 <header id="bar"></header>
 <div id="filters"></div>
 <div id="stage"><main id="issues" tabindex="-1"></main><aside id="panel" hidden></aside></div>
+<main id="gate" hidden></main>
 <div id="toast" role="status" aria-live="polite" hidden></div>
 <noscript>ptrack needs JavaScript.</noscript>
 <script src="/app.js"></script>
@@ -177,6 +178,15 @@ kbd { font: 11px var(--mono); border: 1px solid var(--rule); border-bottom-width
 .manage h3 { margin: 0 0 6px; font-size: 13px; }
 .manage form { display: flex; gap: 6px; margin-top: 6px; } .manage form input { min-width: 0; flex: 1; padding: 4px 8px; }
 .manage form input.key { flex: 0 0 62px; }
+.manage-keys h3 { margin: 0; font-size: 13px; } .manage-keys form input { flex: 1; min-width: 0; }
+#gate { flex: 1; display: grid; place-content: center; padding: 24px; }
+#gate form { width: min(320px, calc(100vw - 48px)); }
+#gate .btn { text-align: center; }
+#gate .brand { justify-content: center; margin-bottom: 18px; font-size: 22px; }
+.form label { display: grid; gap: 4px; font-size: 13px; color: var(--soft); }
+.form label input { font-size: 14px; color: var(--ink); }
+.wrong { color: var(--clay); min-height: 1.45em; margin: 0; }
+.secret { display: block; padding: 10px; background: var(--ground); border-radius: 6px; font: 12.5px/1.5 var(--mono); overflow-wrap: anywhere; user-select: all; }
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: 90vw; padding: 10px 16px; border-radius: 8px; background: var(--ink); color: var(--ground); box-shadow: var(--shadow); z-index: 20; }
 @media (max-width: 860px) {
   #panel { position: fixed; inset: 0; width: auto; border-radius: 0; z-index: 5; }
@@ -235,6 +245,8 @@ async function api(method, path, body) {
     res = await fetch('/api/' + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined })
   } catch { throw new Error("Can't reach ptrack. Is it still running?") }
   const data = await res.json().catch(() => ({}))
+  // The session ran out, or was ended somewhere else.
+  if (res.status === 401 && ws && path !== 'password') { location.reload(); throw new Error('Sign in again.') }
   if (!res.ok) throw new Error(data.error || 'Something went wrong.')
   return data
 }
@@ -443,6 +455,7 @@ function renderBar() {
     h('div.seg', { id: 'seg' }),
     h('button.btn', { onclick: commands, title: 'Commands (Ctrl+K or Cmd+K)' }, 'Commands'),
     h('button.btn', { onclick: manage }, 'Set up'),
+    h('button.btn', { onclick: account, title: 'Your account and API keys' }, ws.me),
     h('button.btn.main', { onclick: () => compose(), title: 'New issue (C)' }, 'New issue'))
   $('seg').replaceChildren(...[['List', false], ['Board', true]].map(([name, on]) => h('button', { 'aria-pressed': String(view.board === on), onclick: () => setBoard(on) }, name)))
 }
@@ -705,12 +718,68 @@ function manage() {
   draw()
 }
 
+// ---- Signing in and your account ----
+
+function gate(logins) {
+  for (const id of ['bar', 'filters', 'stage']) $(id).hidden = true
+  $('gate').hidden = false
+  const brand = h('div.brand', null, h('img', { src: '/favicon.svg', alt: '' }), 'ptrack')
+  if (!logins) {
+    $('gate').replaceChildren(h('div', null, brand, h('p', null, 'Nobody has a login yet. Make the first one on the computer that runs ptrack, then reload this page:'),
+      h('code.secret', null, 'ptrack user add "Your Name"'), h('p.faint', null, 'On a Mac set up with ptrack-mini, that is:'), h('code.secret', null, '~/.ptrack/ptrack-mini user add "Your Name"')))
+    return
+  }
+  const name = h('input', { name: 'username', autocomplete: 'username', required: true })
+  const password = h('input', { name: 'password', type: 'password', autocomplete: 'current-password', required: true })
+  const wrong = h('p.wrong', { role: 'alert' })
+  const button = h('button.btn.main', null, 'Sign in')
+  $('gate').replaceChildren(h('form.form', { onsubmit: async (e) => {
+    e.preventDefault()
+    button.disabled = true
+    try { await api('POST', 'session', { name: name.value, password: password.value }); location.reload() } catch (e) { wrong.textContent = e.message; button.disabled = false; password.select() }
+  } }, brand, h('label', null, 'Name', name), h('label', null, 'Password', password), wrong, button))
+  name.focus()
+}
+
+async function signOut() { try { await api('DELETE', 'session') } catch (e) { toast(e.message); return } location.reload() }
+
+async function account() {
+  const box = h('div')
+  const el = dialog('', h('h2', null, ws.me), box, h('div.actions', null, h('button.btn', { onclick: () => el.close() }, 'Done'), h('button.btn', { onclick: () => { el.close(); changePassword() } }, 'Change password'), h('div.gap'), h('button.btn.danger', { onclick: signOut }, 'Sign out')))
+  const attempt = async (work) => { try { await work() } catch (e) { toast(e.message) } }
+  async function draw(made) {
+    const keys = await api('GET', 'keys')
+    const name = h('input', { placeholder: 'What is it for? Such as: laptop agent', 'aria-label': 'Key name', required: true, maxlength: 80 })
+    box.replaceChildren(h('section.manage-keys', null, h('h3', null, 'API keys'),
+      h('p.faint', null, 'A key lets a program or agent work on issues as you. Send it as “Authorization: Bearer” to ' + location.origin + '/mcp or the web API.'),
+      made ? h('div', null, h('p', null, 'Copy the key for “' + made.name + '” now. It won’t be shown again.'), h('code.secret', null, made.key), h('div.actions', null, h('button.btn', { onclick: () => copySecret(made.key, 'Copied the key') }, 'Copy key'),
+        h('button.btn', { onclick: () => copySecret('claude mcp add --scope user --transport http ptrack ' + location.origin + '/mcp --header "Authorization: Bearer ' + made.key + '"', 'Copied the command') }, 'Copy Claude Code command'))) : null,
+      keys.map((k) => h('div.link', null, h('span', null, k.name), h('span.id', null, k.hint + '…'), h('span.count', null, k.last_used_at ? ['used ', ago(k.last_used_at)] : 'never used'), h('div.gap'),
+        h('button.x', { onclick: () => { if (confirm('Revoke “' + k.name + '”? Programs using it stop working at once.')) attempt(async () => { await api('DELETE', 'keys/' + k.id); await draw() }) } }, 'Revoke'))),
+      h('form.actions', { onsubmit: (e) => { e.preventDefault(); attempt(async () => draw(await api('POST', 'keys', { name: name.value }))) } }, name, h('button.btn', null, 'Create key'))))
+  }
+  await attempt(draw)
+}
+async function copySecret(text, said) { try { await navigator.clipboard.writeText(text); toast(said) } catch { toast("The browser didn't allow copying. Select the key and copy it yourself.") } }
+
+function changePassword() {
+  const field = (label, kind) => { const input = h('input', { type: 'password', autocomplete: kind, required: true, minlength: kind === 'new-password' ? 8 : null }); return [h('label', null, label, input), input] }
+  const [oldRow, old] = field('Current password', 'current-password'), [newRow, next] = field('New password, at least 8 characters', 'new-password'), [againRow, again] = field('New password again', 'new-password')
+  const wrong = h('p.wrong', { role: 'alert' })
+  const el = dialog('', h('h2', null, 'Change password'), h('form.form', { onsubmit: async (e) => {
+    e.preventDefault()
+    if (next.value !== again.value) { wrong.textContent = "The new passwords aren't the same."; return }
+    try { await api('POST', 'password', { current: old.value, password: next.value }); el.close(); toast('Password changed. Your other browsers were signed out.') } catch (e) { wrong.textContent = e.message }
+  } }, oldRow, newRow, againRow, wrong, h('div.actions', null, h('button.btn.main', null, 'Change password'), h('button.btn', { type: 'button', onclick: () => el.close() }, 'Cancel'))))
+  old.focus()
+}
+
 const KEYS = [['C', 'New issue'], ['/', 'Search'], ['J / K', 'Move down / up'], ['Enter', 'Open issue'], ['S', 'Status'], ['P', 'Priority'], ['A', 'Assignee'], ['L', 'Labels'], ['B', 'Switch list and board'], ['Esc', 'Close'], ['⌘K / Ctrl K', 'Commands'], ['?', 'This help']]
 const help = () => dialog('', h('h2', null, 'Keyboard shortcuts'), h('div.keys', null, KEYS.map(([k, t]) => h('div', null, t, h('kbd', null, k)))))
 function commands() {
   const i = cursor && issue(cursor)
   const on = i ? [['Set status of ', chooseStatus, 'S'], ['Set priority of ', choosePriority, 'P'], ['Assign ', chooseAssignee, 'A'], ['Label ', chooseLabels, 'L'], ['Set project of ', chooseProject], ['Set due date of ', chooseDue], ['Link ', chooseLink]].map(([t, fn, hint]) => ({ text: t + i.identifier, hint, run: () => fn(i) })) : []
-  menu('Type a command or find an issue', [...on, { text: 'New issue', hint: 'C', run: () => compose() }, { text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }, { text: 'Clear filters and show everything', run: clearFilters }, { text: 'Set up teams, people, projects and labels', run: manage }, { text: 'Keyboard shortcuts', hint: '?', run: help },
+  menu('Type a command or find an issue', [...on, { text: 'New issue', hint: 'C', run: () => compose() }, { text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }, { text: 'Clear filters and show everything', run: clearFilters }, { text: 'Set up teams, people, projects and labels', run: manage }, { text: 'Your account and API keys', run: account }, { text: 'Sign out', run: signOut }, { text: 'Keyboard shortcuts', hint: '?', run: help },
     ...ws.issues.map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), run: () => openIssue(o.identifier) }))])
 }
 
@@ -742,5 +811,11 @@ async function poll() {
 }
 setInterval(poll, 2000)
 document.addEventListener('visibilitychange', poll)
-refresh().then(route).catch((e) => toast(e.message))
+async function start() {
+  const session = await api('GET', 'session')
+  if (!session.me) { gate(session.logins); return }
+  await refresh()
+  route()
+}
+start().catch((e) => toast(e.message))
 "###

@@ -1,0 +1,238 @@
+/// Logins, browser sessions and API keys.
+///
+/// A login belongs to a person and is made on the server with `ptrack user add`, so a stranger on
+/// the network can't claim a new installation. Passwords are stored as Argon2id hashes. Session
+/// tokens and API keys are 256 random bits, so a plain SHA-256 of them is enough, and the
+/// database never holds one that would work.
+namespace ptrack
+
+// The OWASP minimum for Argon2id: 19 MiB, two passes, one lane.
+priv const ARGON_KIB: u32 = 19456
+priv const ARGON_PASSES: u32 = 2
+priv const MIN_PASSWORD: u64 = 8
+pub const MAX_PASSWORD: u64 = 1000
+priv const MAX_FAILURES: i64 = 5
+pub const SESSION_SECONDS: u64 = 2592000
+pub const API_KEY_PREFIX: str = "ptk_"
+
+/// Who a request comes from.
+@derive(Eq, Show)
+pub enum Caller {
+    Nobody
+    /// Someone signed in with a browser.
+    Person { account: i64, name: str, session: str }
+    /// A program using an API key. It can work on issues but can't manage keys or passwords, so a
+    /// leaked key can't be used to make more of them.
+    Key { account: i64, name: str, key_name: str }
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct ApiKey {
+    pub id: i64
+    pub name: str
+    /// The first characters, to tell keys apart.
+    pub hint: str
+    pub created_at: str
+    pub last_used_at: Option<str>
+}
+
+/// A key that was just made. This is the only time its secret is shown.
+@derive(std.Json, Eq, Show)
+pub struct NewApiKey { pub id: i64, pub name: str, pub key: str }
+
+@derive(sql.Row, Eq, Show)
+pub struct Login { pub name: str, pub created_at: str, pub keys: i64 }
+
+@derive(sql.Row)
+priv struct AccountRow { id: i64, name: str, salt: str, hash: str, locked: bool }
+@derive(sql.Row)
+priv struct CallerRow { id: i64, account: i64, name: str, label: str }
+
+priv fn denied(message: str) -> Error { Error.Denied { message: message.clone() } }
+
+priv fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { Error } {
+    std.text.to_hex(std.sys.Random.bytes(bytes) catch {
+        std.os.Errno { .. } => fail Error.Storage { message: "This computer couldn't provide random numbers." }
+    })
+}
+
+/// What is stored in place of a session token or an API key.
+priv fn fingerprint(secret: str) -> str { std.enc.hex_str(std.crypto.sha256(secret)) }
+
+priv fn hash_password(password: str, salt: str) -> str fails { Error } {
+    std.text.to_hex(std.crypto.argon2id(password, salt, ARGON_KIB, ARGON_PASSES, 1, 32) catch {
+        _ => fail Error.Storage { message: "The password couldn't be processed." }
+    })
+}
+
+priv fn check_password(password: str) fails { Error } {
+    if password.len() < MIN_PASSWORD { fail invalid("A password needs at least $MIN_PASSWORD characters.") }
+    if password.len() > MAX_PASSWORD { fail invalid("That password is too long.") }
+}
+
+priv fn change_in(q: sql.Query) -> i64 needs { sql.Db } fails { Error } {
+    q.exec() catch { e => fail storage(e) }
+}
+
+// ---- Logins ----
+
+pub fn has_logins() -> bool needs { sql.Db } fails { Error } {
+    let n = sql"SELECT count(*) FROM accounts".scalar<i64>() catch { e => fail storage(e) }
+    n > 0
+}
+
+pub fn list_logins() -> Vec<Login> needs { sql.Db } fails { Error } {
+    sql"SELECT u.name, a.created_at, (SELECT count(*) FROM api_keys k WHERE k.account_id = a.id) AS keys FROM accounts a JOIN users u ON u.id = a.user_id ORDER BY u.name".query_as<Login>() catch { e => fail storage(e) }
+}
+
+/// Gives a person a login, adding the person first if they don't exist yet.
+pub fn add_login(name: str, password: str) needs { sql.Db, std.sys.Random } fails { Error } {
+    let who = clean("A name", name, MAX_NAME)?
+    check_password(password)?
+    let salt = random_hex(16)?
+    let hash = hash_password(password, salt)?
+    let tx = begin()?
+    errdefer rollback(tx)
+    provide { sql.InTx(tx) } {
+        let person = ensure_named_in(.User, who, .None)?
+        let taken = sql"SELECT count(*) FROM accounts WHERE user_id = $person".scalar<i64>() catch { e => fail storage(e) }
+        if taken > 0 { fail Error.Conflict { message: "$who already has a login. To change its password, run: ptrack user password \"$who\"" } }
+        run_in(sql"INSERT INTO accounts(user_id, salt, hash, created_at) VALUES($person, $salt, $hash, ${sql.frag(NOW)})")?
+    }
+    commit(tx)?
+}
+
+/// Takes a login away, with its sessions and API keys. The person and their work stay.
+pub fn remove_login(name: str) needs { sql.Db } fails { Error } {
+    let who = name.trim().clone()
+    write_one(sql"DELETE FROM accounts WHERE user_id = (SELECT id FROM users WHERE name = $who)", "$who has no login.")?
+}
+
+/// Sets a password without asking for the old one, and signs that person out everywhere.
+pub fn reset_password(name: str, password: str) needs { sql.Db, std.sys.Random } fails { Error } {
+    let who = name.trim().clone()
+    let account = find_account(who)?
+    let .Some(a) = account else { fail not_found("$who has no login.") }
+    store_password(a.id, password, "")?
+}
+
+/// Changes the caller's own password and signs out their other browsers.
+pub fn change_password(caller: Caller, current: str, password: str) needs { sql.Db, std.sys.Random } fails { Error } {
+    let .Person { name, session, .. } = caller else { fail denied("Sign in to change your password.") }
+    let account = verify(name, current)?
+    store_password(account, password, session)?
+}
+
+priv fn store_password(account: i64, password: str, keep: str) needs { sql.Db, std.sys.Random } fails { Error } {
+    check_password(password)?
+    let salt = random_hex(16)?
+    let hash = hash_password(password, salt)?
+    let tx = begin()?
+    errdefer rollback(tx)
+    provide { sql.InTx(tx) } {
+        run_in(sql"UPDATE accounts SET salt = $salt, hash = $hash, failures = 0, locked_until = NULL WHERE id = $account")?
+        run_in(sql"DELETE FROM sessions WHERE account_id = $account AND token <> $keep")?
+    }
+    commit(tx)?
+}
+
+priv fn find_account(name: str) -> Option<AccountRow> needs { sql.Db } fails { Error } {
+    sql"SELECT a.id, u.name, a.salt, a.hash, COALESCE(a.locked_until > ${sql.frag(NOW)}, 0) AS locked FROM accounts a JOIN users u ON u.id = a.user_id WHERE u.name = $name".query_opt<AccountRow>() catch { e => fail storage(e) }
+}
+
+/// Checks a password and returns the account. Five wrong ones in a row lock the login for a
+/// minute, which makes guessing hopeless without locking anyone out for long.
+priv fn verify(name: str, password: str) -> i64 needs { sql.Db } fails { Error } {
+    if password.len() > MAX_PASSWORD { fail denied("That name and password don't match.") }
+    let account = find_account(name.trim())?
+    let .Some(a) = account else {
+        // Take as long as for a real login, so the time doesn't reveal which names exist.
+        let _ = hash_password(password, "no such account.")?
+        fail denied("That name and password don't match.")
+    }
+    if a.locked { fail denied("Too many wrong passwords. Wait a minute and try again.") }
+    let id = a.id
+    if !std.crypto.ct_eq(hash_password(password, a.salt)?, a.hash) {
+        run_in(sql"UPDATE accounts SET locked_until = CASE WHEN failures + 1 >= $MAX_FAILURES THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 minute') END, failures = CASE WHEN failures + 1 >= $MAX_FAILURES THEN 0 ELSE failures + 1 END WHERE id = $id")?
+        fail denied("That name and password don't match.")
+    }
+    run_in(sql"UPDATE accounts SET failures = 0, locked_until = NULL WHERE id = $id")?
+    id
+}
+
+// ---- Sessions ----
+
+/// Signs in and returns the token for the browser's cookie.
+pub fn sign_in(name: str, password: str) -> str needs { sql.Db, std.sys.Random } fails { Error } {
+    let account = verify(name, password)?
+    let token = random_hex(32)?
+    let stored = fingerprint(token)
+    run_in(sql"DELETE FROM sessions WHERE expires_at <= ${sql.frag(NOW)}")?
+    run_in(sql"INSERT INTO sessions(token, account_id, expires_at) VALUES($stored, $account, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+30 days'))")?
+    token
+}
+
+pub fn sign_out(caller: Caller) needs { sql.Db } fails { Error } {
+    if caller is .Person { session, .. } {
+        let token = session.clone()
+        run_in(sql"DELETE FROM sessions WHERE token = $token")?
+    }
+}
+
+pub fn session_caller(token: str) -> Caller needs { sql.Db } fails { Error } {
+    let stored = fingerprint(token)
+    let row = sql"SELECT 0 AS id, a.id AS account, u.name, '' AS label FROM sessions s JOIN accounts a ON a.id = s.account_id JOIN users u ON u.id = a.user_id WHERE s.token = $stored AND s.expires_at > ${sql.frag(NOW)}".query_opt<CallerRow>() catch { e => fail storage(e) }
+    let .Some(r) = row else { return .Nobody }
+    Caller.Person { account: r.account, name: r.name.clone(), session: stored }
+}
+
+// ---- API keys ----
+
+pub fn key_caller(secret: str) -> Caller needs { sql.Db } fails { Error } {
+    let stored = fingerprint(secret)
+    let row = sql"SELECT k.id, a.id AS account, u.name, k.name AS label FROM api_keys k JOIN accounts a ON a.id = k.account_id JOIN users u ON u.id = a.user_id WHERE k.hash = $stored".query_opt<CallerRow>() catch { e => fail storage(e) }
+    let .Some(r) = row else { return .Nobody }
+    let id = r.id
+    // Once a minute is precise enough and saves a write on most requests.
+    run_in(sql"UPDATE api_keys SET last_used_at = ${sql.frag(NOW)} WHERE id = $id AND (last_used_at IS NULL OR last_used_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 minute'))")?
+    Caller.Key { account: r.account, name: r.name.clone(), key_name: r.label.clone() }
+}
+
+priv fn account_of(caller: Caller) -> i64 fails { Error } {
+    match caller {
+        .Person { account, .. } => account,
+        _ => fail denied("Sign in with a browser to manage API keys."),
+    }
+}
+
+pub fn list_keys(caller: Caller) -> Vec<ApiKey> needs { sql.Db } fails { Error } {
+    let account = account_of(caller)?
+    sql"SELECT id, name, hint, created_at, last_used_at FROM api_keys WHERE account_id = $account ORDER BY id".query_as<ApiKey>() catch { e => fail storage(e) }
+}
+
+pub fn create_key(caller: Caller, name: str) -> NewApiKey needs { sql.Db, std.sys.Random } fails { Error } {
+    let account = account_of(caller)?
+    let label = clean("A key's name", name, MAX_NAME)?
+    let key = "$API_KEY_PREFIX${random_hex(32)?}"
+    let stored = fingerprint(key)
+    let hint = key[..12].clone()
+    let made = sql"INSERT INTO api_keys(account_id, name, hint, hash, created_at) VALUES($account, $label, $hint, $stored, ${sql.frag(NOW)}) RETURNING id AS n".returning_one<NumberRow>() catch {
+        sql.Error.UniqueViolation => fail Error.Conflict { message: "You already have a key named \"$label\"." }
+        e => fail storage(e)
+    }
+    NewApiKey { id: made.n, name: label, key }
+}
+
+pub fn revoke_key(caller: Caller, id: i64) needs { sql.Db } fails { Error } {
+    let account = account_of(caller)?
+    if change_in(sql"DELETE FROM api_keys WHERE id = $id AND account_id = $account")? == 0 { fail not_found("That key no longer exists.") }
+}
+
+/// The name that goes on comments and history.
+pub fn Caller.actor(c: Caller) -> str {
+    match c {
+        .Nobody => "",
+        .Person { name, .. } => name.clone(),
+        .Key { name, key_name, .. } => "$name ($key_name)",
+    }
+}

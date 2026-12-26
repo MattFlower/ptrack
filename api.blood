@@ -15,8 +15,17 @@ priv struct RelationBody { kind: str, issue: str }
 priv struct TeamBody { key: str, name: str }
 @derive(std.Json)
 priv struct NamedBody { name: str, color: Option<str> = .None }
+@derive(std.Json)
+priv struct SignInBody { name: str, password: str }
+@derive(std.Json)
+priv struct PasswordBody { current: str, password: str }
+/// `logins` is false until the first login exists, so the page can say how to make one.
+@derive(std.Json)
+priv struct SessionInfo { me: Option<str>, logins: bool }
 
-priv const ROUTES: [(http.Method, str); 22] = [
+priv const COOKIE: str = "ptrack_session"
+
+priv const ROUTES: [(http.Method, str); 30] = [
     (.Get, "/"),
     (.Get, "/app.css"),
     (.Get, "/app.js"),
@@ -39,10 +48,18 @@ priv const ROUTES: [(http.Method, str); 22] = [
     (.Delete, "/api/{kind}/{id}"),
     (.Get, "/issue/{id}"),
     (.Get, "/favicon.svg"),
+    (.Get, "/api/session"),
+    (.Post, "/api/session"),
+    (.Delete, "/api/session"),
+    (.Post, "/api/password"),
+    (.Get, "/api/keys"),
+    (.Post, "/api/keys"),
+    (.Delete, "/api/keys/{id}"),
+    (.Post, "/mcp"),
 ]
 
-/// Serves ptrack as the person named `me`. Besides localhost it answers to the names in `hosts`.
-pub layer Web(me: str, hosts: Vec<str>): http.App needs { sql.Db } {
+/// Serves ptrack. Besides localhost it answers browsers under the names in `hosts`.
+pub layer Web(hosts: Vec<str>): http.App needs { sql.Db, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..ROUTES.len() {
             b.add(ROUTES[i].0, ROUTES[i].1, i.to_u32())?
@@ -50,14 +67,17 @@ pub layer Web(me: str, hosts: Vec<str>): http.App needs { sql.Db } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if !is_trusted(req, hosts) {
+        // Browsers never add an API key by themselves, so requests with one can't be forged by
+        // another website and may use any name for this server.
+        if req.header("authorization") is .None && !is_trusted(req, hosts) {
             return failure(403, "ptrack only answers requests from its own page. To open it under another name, add that name to PTRACK_HOSTS.")
         }
         if http.unmatched_response(req) is .Some(answer) { return answer }
-        let answer = try { respond(me, req)? } catch {
+        let answer = try { respond(find_caller(req)?, req)? } catch {
             Error.NotFound { message } => failure(404, message)
             Error.Invalid { message } => failure(422, message)
             Error.Conflict { message } => failure(409, message)
+            Error.Denied { message } => failure(401, message).with_header("WWW-Authenticate", "Bearer")
             Error.Storage { message } => failure(500, message)
         }
         answer
@@ -72,8 +92,35 @@ priv fn failure(status: u16, message: str) -> http.Response {
     http.Response.json(status, Failure { error: message.clone() })
 }
 
-/// ptrack has no login, so it must not answer other websites open in the same browser. The Host
-/// check stops DNS rebinding, and the Origin check stops cross-site writes.
+/// A request that carries an API key stands or falls with it, and never falls back to the cookie.
+priv fn find_caller(req: http.Request) -> Caller needs { sql.Db } fails { Error } {
+    if req.header("authorization") is .Some(_) {
+        let caller = key_caller(req.bearer() ?? "")?
+        if caller is .Nobody { fail denied("That API key isn't valid. It may have been revoked.") }
+        return caller
+    }
+    match http.Cookie.get(req.header("cookie") ?? "", COOKIE) {
+        .Some(token) => session_caller(token)?,
+        .None => .Nobody,
+    }
+}
+
+/// The cookie that keeps a browser signed in. An empty token removes it.
+priv fn session_cookie(req: http.Request, token: str) -> str fails { Error } {
+    let options = http.CookieOptions {
+        // A Secure cookie would be lost over plain HTTP, which is how ptrack is served without a proxy.
+        secure: (req.header("origin") ?? "").starts_with("https://"),
+        same_site: .Strict,
+        max_age: .Some(if token.is_empty() { 0 } else { SESSION_SECONDS }),
+    }
+    match http.Cookie.format(COOKIE, token, options) {
+        .Some(text) => text,
+        .None => fail Error.Storage { message: "The sign-in cookie couldn't be made." },
+    }
+}
+
+/// ptrack must not answer other websites open in the same browser. The Host check stops DNS
+/// rebinding, and the Origin check stops cross-site writes.
 priv fn is_trusted(req: http.Request, hosts: [str]) -> bool {
     let host = req.header("host") ?? ""
     let colon = host.find(":") ?? host.len()
@@ -117,11 +164,27 @@ priv fn page(move text: str, kind: str) -> http.Response {
 
 priv fn done() -> http.Response { http.Response.json(200, Done { ok: true }) }
 
-priv fn respond(me: str, req: http.Request) -> http.Response needs { sql.Db } fails { Error } {
+priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.Db, std.sys.Random } fails { Error } {
+    // What anyone may see: the page itself, which holds no data, and the way in.
     match req.route_id() {
-        0 | 20 => page(PAGE_HTML.clone(), "text/html; charset=utf-8"),
-        1 => page(PAGE_CSS.clone(), "text/css; charset=utf-8"),
-        2 => page(PAGE_JS.clone(), "text/javascript; charset=utf-8"),
+        0 | 20 => return page(PAGE_HTML.clone(), "text/html; charset=utf-8"),
+        1 => return page(PAGE_CSS.clone(), "text/css; charset=utf-8"),
+        2 => return page(PAGE_JS.clone(), "text/javascript; charset=utf-8"),
+        21 => return page(FAVICON.clone(), "image/svg+xml"),
+        22 => {
+            let me: Option<str> = if caller is .Nobody { .None } else { .Some(caller.actor()) }
+            return http.Response.json(200, SessionInfo { me, logins: has_logins()? })
+        }
+        23 => {
+            let input = body<SignInBody>(req)?
+            let token = sign_in(input.name, input.password)?
+            return done().with_header("Set-Cookie", session_cookie(req, token)?)
+        }
+        _ => (),
+    }
+    if caller is .Nobody { fail denied("Sign in first.") }
+    let me = caller.actor()
+    match req.route_id() {
         3 => http.Response.json(200, workspace(me)?),
         4 => http.Response.json(200, Revision { revision: revision()? }),
         5 => http.Response.json(201, create_issue(me, body<NewIssue>(req)?)?),
@@ -149,7 +212,28 @@ priv fn respond(me: str, req: http.Request) -> http.Response needs { sql.Db } fa
         }
         18 => { rename_named(kind_param(req)?, id_param(req, 1)?, body<NamedBody>(req)?.name)?; done() }
         19 => { delete_named(kind_param(req)?, id_param(req, 1)?)?; done() }
-        21 => page(FAVICON.clone(), "image/svg+xml"),
+        24 => {
+            sign_out(caller)?
+            done().with_header("Set-Cookie", session_cookie(req, "")?)
+        }
+        25 => {
+            let input = body<PasswordBody>(req)?
+            change_password(caller, input.current, input.password)?
+            done()
+        }
+        26 => http.Response.json(200, list_keys(caller)?),
+        27 => http.Response.json(201, create_key(caller, body<NamedBody>(req)?.name)?),
+        28 => { revoke_key(caller, id_param(req, 0)?)?; done() }
+        29 => {
+            if !(caller is .Key { .. }) { fail denied("MCP needs an API key.") }
+            let answer = answer_mcp(me, req.body_bytes(), req.header("mcp-protocol-version") ?? "") catch {
+                mcp.Error { message, .. } => fail Error.Storage { message }
+            }
+            match move answer {
+                .Some(bytes) => http.Response.bytes(200, move bytes).with_content_type("application/json"),
+                .None => http.Response.empty(202),
+            }
+        }
         _ => fail not_found("There is nothing at this address."),
     }
 }
