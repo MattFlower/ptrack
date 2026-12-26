@@ -1,3 +1,137 @@
 ### What is this?
 
 I like Linear for tracking projects and I use it at work. I'm cheap however and in today's day and age I no longer need to pay for software anymore. That's why I built ptrack.
+
+ptrack is a local issue tracker with a web interface and an MCP server. It is written in [Blood](https://blood-lang.org), builds to one binary, and keeps everything in one SQLite file on your computer.
+
+### Build it
+
+You need macOS 15+ on Apple silicon or Linux, and [Blood 0.0.23](https://github.com/anomalyco/blood#get-started).
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
+mkdir -p bin && blood build ptrack.main -o bin/ptrack
+```
+
+### Run it on a Mac mini
+
+This runs ptrack in [Apple Container](https://github.com/apple/container), using the image that GitHub builds from this repository. You need a Mac with Apple silicon and Apple Container (`brew install container`). On the mini:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/MattFlower/ptrack/main/deploy/ptrack-mini
+bash ptrack-mini install
+```
+
+That downloads the image, starts ptrack at <http://localhost:7878>, and adds a login item that starts it again after a restart or a crash. The mini has to log in by itself for that to work after a power cut: turn on automatic login in System Settings > Users & Groups.
+
+The script copies itself to `~/.ptrack/ptrack-mini`. Use that copy from then on:
+
+| Command | What it does |
+|---|---|
+| `update` | backs up, then switches to the newest image |
+| `start`, `stop`, `status`, `logs` | what they say |
+| `backup [FILE]`, `restore FILE` | copy the database out, or put a copy back |
+| `import-linear` | copies your issues from Linear (see below) |
+| `uninstall` | removes the container and the login item, and keeps your issues |
+
+Settings are in `~/.ptrack/mini.conf`. Issues live in a container volume named `ptrack-data`, not in `~/.ptrack`, so use `backup` to copy them.
+
+**Opening it from another computer.** ptrack has no login, so by default only the mini itself can open it. Pick one:
+
+- An SSH tunnel: `ssh -L 7878:localhost:7878 mini`, then open <http://localhost:7878>.
+- Your whole network: `~/.ptrack/ptrack-mini install --lan`, then open `http://<mini-name>.local:7878`. Anyone on that network can read and change everything.
+- Another name, such as a Tailscale one: add `--host NAME`, because ptrack refuses names it doesn't know.
+
+**Using it from an agent on another computer:**
+
+```sh
+claude mcp add --scope user ptrack -- ssh mini '~/.ptrack/ptrack-mini mcp'
+```
+
+### Move your issues from Linear
+
+```sh
+~/.ptrack/ptrack-mini import-linear --dry-run    # on the mini
+~/.ptrack/ptrack-mini import-linear
+
+LINEAR_API_KEY=... bin/ptrack import linear --dry-run    # without a container
+```
+
+Make a personal API key in Linear under Settings > Security & access. Read access is enough. The key is used for the import and not stored. The import only reads from Linear. Add `--team KEY` to copy one team; repeat it for more.
+
+| Linear | In ptrack |
+|---|---|
+| Identifiers such as `ENG-42` | the same, and new issues carry on from the highest number |
+| Title, description, priority, due date, labels, project, assignee, parent | the same; a label in a group becomes `Group/Label` |
+| Created, updated and completed dates | the same |
+| Comments | the same authors and dates, but replies aren't nested |
+| Blocks, related and duplicate links | the same |
+| Attachments, such as pull requests | links at the end of the description |
+| Statuses | the nearest of ptrack's six; the dry run lists how each one is translated |
+| Estimates | rounded to whole numbers |
+| Archived issues | copied like the rest |
+| Cycles, initiatives, milestones, project descriptions, documents, history, deleted issues | not copied |
+| Uploaded images and files | not copied; they stay on Linear's servers, and the import tells you how many issues and comments use them |
+
+An import happens completely or not at all. You can run it again later: it adds new issues and leaves the ones it already copied alone, so changes made in Linear after the first import don't come across.
+
+Linear can also export a CSV file (Settings > Administration > Import Export), but that has no comments or links between issues, so ptrack uses the API instead.
+
+### Use it in a browser
+
+```sh
+bin/ptrack
+```
+
+Open <http://localhost:7878>. Press `?` for keyboard shortcuts and `Ctrl K` or `⌘K` for commands.
+
+Issues have a status, priority, assignee, project, labels, estimate, due date, parent and sub-issues, links (blocks, blocked by, related, duplicate), Markdown comments and a history. You can see them as a list or a board.
+
+### Use it from an agent
+
+```sh
+claude mcp add --scope user ptrack -- "$PWD/bin/ptrack" mcp
+```
+
+Other MCP clients need the same command, `ptrack mcp`, over stdio. The web server doesn't have to be running. If it is, changes an agent makes show up in the browser within about two seconds, under the agent's name.
+
+Tools: `get_workspace`, `list_issues`, `get_issue`, `create_issue`, `update_issue`, `delete_issue`, `add_comment`, `link_issues`, `unlink_issues`, `create_team`, `create_project`, `create_person`, `create_label`.
+
+### Settings
+
+| Option | Variable | Default |
+|---|---|---|
+| `--db FILE` | `PTRACK_DB` | `~/.ptrack/ptrack.db` |
+| `--port N` | `PTRACK_PORT` | `7878` |
+| | `PTRACK_USER` | your login name |
+| | `PTRACK_LISTEN` | `127.0.0.1`; `0.0.0.0` listens on every network |
+| | `PTRACK_HOSTS` | extra names it may be opened under, separated by commas |
+
+If you change the database, change it for both the web server and the MCP command.
+
+### Good to know
+
+- There is no login. Unless you change that, ptrack listens on this computer only. It always refuses requests from other websites. Don't put it behind a public proxy.
+- Blood is pre-alpha, and so is its SQLite engine. Back up the database with `ptrack backup FILE`, which is safe while ptrack is running.
+
+### Work on it
+
+| File | What it holds |
+|---|---|
+| `model.blood` | types shared by everything |
+| `schema.blood` | database migrations |
+| `store.blood` | all reads, writes and validation |
+| `api.blood` | web API |
+| `page.blood` | the browser interface (HTML, CSS and JavaScript) |
+| `tools.blood` | MCP server |
+| `linear.blood` | import from Linear |
+| `main.blood` | command line |
+| `Dockerfile` | container image, which also runs the tests |
+| `deploy/ptrack-mini` | setup script for a Mac with Apple Container |
+
+```sh
+blood check && blood test
+```
+
+Every push to `main` is tested, built and published as `ghcr.io/mattflower/ptrack:latest` for arm64. To build the image yourself, give Apple's builder more than its usual 2 GB of memory first (`container builder start --memory 8G`), then run `container build -t ptrack:dev .` and `deploy/ptrack-mini install --image ptrack:dev`.

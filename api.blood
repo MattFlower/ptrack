@@ -1,0 +1,155 @@
+/// The JSON API and the static page behind the browser interface.
+namespace ptrack
+
+@derive(std.Json)
+priv struct Revision { revision: i64 }
+@derive(std.Json)
+priv struct Failure { error: str }
+@derive(std.Json)
+priv struct Done { ok: bool }
+@derive(std.Json)
+priv struct CommentBody { body: str }
+@derive(std.Json)
+priv struct RelationBody { kind: str, issue: str }
+@derive(std.Json)
+priv struct TeamBody { key: str, name: str }
+@derive(std.Json)
+priv struct NamedBody { name: str, color: Option<str> = .None }
+
+priv const ROUTES: [(http.Method, str); 22] = [
+    (.Get, "/"),
+    (.Get, "/app.css"),
+    (.Get, "/app.js"),
+    (.Get, "/api/workspace"),
+    (.Get, "/api/revision"),
+    (.Post, "/api/issues"),
+    (.Get, "/api/issues/{id}"),
+    (.Patch, "/api/issues/{id}"),
+    (.Delete, "/api/issues/{id}"),
+    (.Post, "/api/issues/{id}/comments"),
+    (.Post, "/api/issues/{id}/relations"),
+    (.Patch, "/api/comments/{id}"),
+    (.Delete, "/api/comments/{id}"),
+    (.Delete, "/api/relations/{id}"),
+    (.Post, "/api/teams"),
+    (.Patch, "/api/teams/{id}"),
+    (.Delete, "/api/teams/{id}"),
+    (.Post, "/api/{kind}"),
+    (.Patch, "/api/{kind}/{id}"),
+    (.Delete, "/api/{kind}/{id}"),
+    (.Get, "/issue/{id}"),
+    (.Get, "/favicon.svg"),
+]
+
+/// Serves ptrack as the person named `me`. Besides localhost it answers to the names in `hosts`.
+pub layer Web(me: str, hosts: Vec<str>): http.App needs { sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..ROUTES.len() {
+            b.add(ROUTES[i].0, ROUTES[i].1, i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !is_trusted(req, hosts) {
+            return failure(403, "ptrack only answers requests from its own page. To open it under another name, add that name to PTRACK_HOSTS.")
+        }
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let answer = try { respond(me, req)? } catch {
+            Error.NotFound { message } => failure(404, message)
+            Error.Invalid { message } => failure(422, message)
+            Error.Conflict { message } => failure(409, message)
+            Error.Storage { message } => failure(500, message)
+        }
+        answer
+            .with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Referrer-Policy", "no-referrer")
+            .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    }
+}
+
+priv fn failure(status: u16, message: str) -> http.Response {
+    http.Response.json(status, Failure { error: message.clone() })
+}
+
+/// ptrack has no login, so it must not answer other websites open in the same browser. The Host
+/// check stops DNS rebinding, and the Origin check stops cross-site writes.
+priv fn is_trusted(req: http.Request, hosts: [str]) -> bool {
+    let host = req.header("host") ?? ""
+    let colon = host.find(":") ?? host.len()
+    let name = std.text.ascii_lower_str(host[..colon].clone())
+    let known = name == "localhost" || name == "127.0.0.1"
+    for h in hosts { if h == name { known = true } }
+    if !known { return false }
+    match req.header("origin") {
+        .Some(origin) => origin == "http://$host" || origin == "https://$host",
+        .None => true,
+    }
+}
+
+priv fn body<T: std.Json>(req: http.Request) -> T fails { Error } {
+    std.json.decode_bytes<T>(req.body_bytes()) catch {
+        e => fail invalid("The request body isn't valid: ${std.text.show(e)}"),
+    }
+}
+
+priv fn text_param(req: http.Request, at: u64) -> str { req.param(at) ?? "" }
+
+priv fn id_param(req: http.Request, at: u64) -> i64 fails { Error } {
+    std.num.parse_i64(text_param(req, at)) catch {
+        std.Malformed { .. } => fail invalid("That id isn't a number."),
+        std.Overflow => fail invalid("That id isn't a number."),
+    }
+}
+
+priv fn kind_param(req: http.Request) -> NamedKind fails { Error } {
+    match text_param(req, 0) {
+        "users" => .User,
+        "projects" => .Project,
+        "labels" => .Label,
+        _ => fail not_found("There is nothing at this address."),
+    }
+}
+
+priv fn page(move text: str, kind: str) -> http.Response {
+    http.Response.text(200, text).with_content_type(kind)
+}
+
+priv fn done() -> http.Response { http.Response.json(200, Done { ok: true }) }
+
+priv fn respond(me: str, req: http.Request) -> http.Response needs { sql.Db } fails { Error } {
+    match req.route_id() {
+        0 | 20 => page(PAGE_HTML.clone(), "text/html; charset=utf-8"),
+        1 => page(PAGE_CSS.clone(), "text/css; charset=utf-8"),
+        2 => page(PAGE_JS.clone(), "text/javascript; charset=utf-8"),
+        3 => http.Response.json(200, workspace(me)?),
+        4 => http.Response.json(200, Revision { revision: revision()? }),
+        5 => http.Response.json(201, create_issue(me, body<NewIssue>(req)?)?),
+        6 => http.Response.json(200, get_issue(text_param(req, 0))?),
+        7 => http.Response.json(200, update_issue(me, text_param(req, 0), body<IssuePatch>(req)?)?),
+        8 => { delete_issue(text_param(req, 0))?; done() }
+        9 => http.Response.json(201, add_comment(me, text_param(req, 0), body<CommentBody>(req)?.body)?),
+        10 => {
+            let link = body<RelationBody>(req)?
+            add_relation(me, text_param(req, 0), link.kind, link.issue)?
+            done()
+        }
+        11 => { edit_comment(id_param(req, 0)?, body<CommentBody>(req)?.body)?; done() }
+        12 => { delete_comment(id_param(req, 0)?)?; done() }
+        13 => { delete_relation(id_param(req, 0)?)?; done() }
+        14 => {
+            let team = body<TeamBody>(req)?
+            http.Response.json(201, create_team(team.key, team.name)?)
+        }
+        15 => { rename_team(id_param(req, 0)?, body<NamedBody>(req)?.name)?; done() }
+        16 => { delete_team(id_param(req, 0)?)?; done() }
+        17 => {
+            let input = body<NamedBody>(req)?
+            http.Response.json(201, create_named(kind_param(req)?, input.name, input.color)?)
+        }
+        18 => { rename_named(kind_param(req)?, id_param(req, 1)?, body<NamedBody>(req)?.name)?; done() }
+        19 => { delete_named(kind_param(req)?, id_param(req, 1)?)?; done() }
+        21 => page(FAVICON.clone(), "image/svg+xml"),
+        _ => fail not_found("There is nothing at this address."),
+    }
+}

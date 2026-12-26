@@ -1,0 +1,178 @@
+/// Command line: `ptrack` serves the browser interface and `ptrack mcp` serves agents.
+namespace ptrack
+
+pub const VERSION: str = "0.1.0"
+priv const DEFAULT_PORT: u16 = 7878
+priv const USAGE: str = """
+    ptrack: a small local issue tracker
+
+    Usage:
+      ptrack [serve] [--port N] [--db FILE]   open the tracker at http://localhost:7878
+      ptrack mcp [--db FILE]                  serve MCP on stdin and stdout
+      ptrack backup FILE [--db FILE]          copy the database safely while it is in use
+                                              (- writes to standard output)
+      ptrack import linear [--dry-run] [--team KEY]... [--db FILE]
+                                              copy issues from Linear, all teams by default
+      ptrack --version
+
+    Environment:
+      PTRACK_DB     database file (default: ~/.ptrack/ptrack.db)
+      PTRACK_PORT   port for the web interface (default: 7878)
+      PTRACK_USER   your name in comments and history (default: your login name)
+      PTRACK_LISTEN address to listen on: 127.0.0.1 (default) or 0.0.0.0 for every network
+      PTRACK_HOSTS  extra names the web interface may be opened under, separated by commas
+      LINEAR_API_KEY  personal API key for ptrack import linear
+    """
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Serve, Mcp, Backup, ImportLinear, Help, Version }
+
+@derive(Eq, Show)
+pub struct Options {
+    pub mode: Mode = .Serve
+    pub port: Option<str> = .None
+    pub db: Option<str> = .None
+    /// Where a backup goes.
+    pub file: str = ""
+    pub teams: Vec<str> = []
+    pub dry_run: bool = false
+}
+
+pub fn parse_args(argv: [str]) -> Options fails { Error } {
+    let out = Options {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        match arg {
+            "serve" => out.mode = .Serve,
+            "mcp" => out.mode = .Mcp,
+            "-h" | "--help" | "help" => out.mode = .Help,
+            "--version" => out.mode = .Version,
+            "--dry-run" => out.dry_run = true,
+            "backup" | "import" | "--port" | "--db" | "--team" => {
+                i += 1
+                if i >= argv.len() { fail invalid("$arg needs a value.") }
+                let value = argv[i].clone()
+                match arg {
+                    "backup" => { out.mode = .Backup; out.file = value }
+                    "import" => {
+                        if value != "linear" { fail invalid("ptrack can only import from linear.") }
+                        out.mode = .ImportLinear
+                    }
+                    "--port" => out.port = .Some(value),
+                    "--db" => out.db = .Some(value),
+                    _ => out.teams.push(value),
+                }
+            }
+            _ => fail invalid("Unknown argument \"$arg\". Run ptrack --help."),
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn parse_port(text: str) -> u16 fails { Error } {
+    let n = std.num.parse_u64(text.trim()) ?? 0
+    if n == 0 || n > 65535 { fail invalid("\"$text\" isn't a port number.") }
+    n.to_u16()
+}
+
+pub fn parse_hosts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let name = std.text.ascii_lower_str(part.trim())
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+priv fn parse_listen(text: str) -> u32 fails { Error } {
+    match text.trim() {
+        "" | "127.0.0.1" => http.LOOPBACK,
+        "0.0.0.0" => http.ANY_ADDR,
+        _ => fail invalid("PTRACK_LISTEN must be 127.0.0.1 or 0.0.0.0."),
+    }
+}
+
+/// Copies the database while other processes may be using it. Emptying the write-ahead log and
+/// then holding the write lock guarantees that the main file alone is complete and stays still.
+priv fn backup(path: str, target: str) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    let ready = false
+    for _ in 0..20 {
+        let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate) catch { e => fail storage(e) }
+        let tx = begin()?
+        defer rollback(tx)
+        // A write that slipped in before the lock is in the log, so start over.
+        let log = std.sys.Fs.read("$path-wal") ?? []
+        if log.is_empty() {
+            bytes = std.sys.Fs.read(path)?
+            ready = true
+            break
+        }
+    }
+    if !ready { fail Error.Storage { message: "The database is too busy to copy. Try again." } }
+    if target == "-" {
+        std.sys.Stdio.write_out(bytes)?
+    } else {
+        if std.sys.Fs.exists(target)? { fail Error.Conflict { message: "$target already exists." } }
+        std.sys.Fs.write(target, bytes)?
+    }
+}
+
+priv fn database_path(options: Options) -> str needs { std.sys.Env } fails { Error } {
+    if options.db is .Some(path) { return path.clone() }
+    if std.sys.Env.var("PTRACK_DB") is .Some(path) && !path.is_empty() { return path }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { fail invalid("HOME isn't set. Choose a database with --db FILE.") }
+    std.path.join(home, ".ptrack/ptrack.db")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let options = parse_args(std.os.args())?
+            match options.mode {
+                .Help => { std.sys.Stdio.write_out(USAGE)?; 0 }
+                .Version => { std.sys.Stdio.write_out("ptrack $VERSION\n")?; 0 }
+                .Serve | .Mcp | .Backup | .ImportLinear => {
+                    let path = database_path(options)?
+                    provide { sql.sqlite.Open(path, .{}) } {
+                        migrate()?
+                        if options.mode is .Mcp {
+                            serve_mcp()?
+                        } else if options.mode is .Backup {
+                            backup(path, options.file)?
+                        } else if options.mode is .ImportLinear {
+                            let key = check_linear_key(std.sys.Env.var("LINEAR_API_KEY") ?? "")?
+                            std.sys.Stdio.eprintln("Reading from Linear...")
+                            provide { LinearApi.Curl(key) } {
+                                let summary = import_linear(read_linear()?, options.teams, options.dry_run)?
+                                std.sys.Stdio.write_out(summary.report(options.dry_run))?
+                            }
+                        } else {
+                            let port = parse_port(options.port ?? std.sys.Env.var("PTRACK_PORT") ?? "$DEFAULT_PORT")?
+                            let me = std.sys.Env.var("PTRACK_USER") ?? std.sys.Env.var("USER") ?? "me"
+                            let hosts = parse_hosts(std.sys.Env.var("PTRACK_HOSTS") ?? "")
+                            let listener = http.listen_on(parse_listen(std.sys.Env.var("PTRACK_LISTEN") ?? "")?, port)?
+                            defer { std.sys.Net.close(move listener) ?? () }
+                            let signals = std.sys.Signals.open([.Int, .Term])?
+                            defer signals.close() ?? ()
+                            std.sys.Stdio.eprintln("ptrack is running at http://localhost:$port (database: $path)")
+                            provide { Web(me, hosts) } {
+                                http.serve_on_signals(listener, signals, http.ServeOptions { drain_ms: 500 }, { _ => .Continue })?
+                            }
+                        }
+                    }
+                    0
+                }
+            }
+        } catch {
+            Error.Invalid { message } | Error.NotFound { message } | Error.Conflict { message } | Error.Storage { message } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("ptrack: ${std.text.show(kind)} $path"); 1 }
+            mcp.Error { message, .. } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }
+            mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("ptrack: $message"); 1 }
+            _ => { std.sys.Stdio.eprintln("ptrack: could not start. Check that the database file is a ptrack database and is writable."); 1 }
+        }
+    }
+}

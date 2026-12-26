@@ -1,0 +1,305 @@
+/// Tests for the store, the web API and the MCP tools, all on an in-memory database.
+namespace ptrack
+
+priv fn quick(title: str) -> Issue needs { sql.Db } fails { Error } {
+    create_issue("ada", NewIssue { title: title.clone() })?
+}
+
+priv fn send(method: http.Method, path: str, json: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.new(method, path).host("localhost:7878").body_json(json))
+}
+
+test "issues are numbered per team and start with sensible defaults" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = create_team("web", "Website")?
+        let a = quick("First")?
+        let b = quick("Second")?
+        let c = create_issue("ada", NewIssue { title: "Third", team: .Some("WEB") })?
+        assert list_teams()?[0].key == "PT"
+        assert a.identifier == "PT-1"
+        assert b.identifier == "PT-2"
+        assert c.identifier == "WEB-1"
+        assert a.status == "todo"
+        assert a.priority == "none"
+        assert a.labels.is_empty()
+    }
+}
+
+test "a rejected create leaves nothing behind" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let before = revision()?
+        assert (try create_issue("ada", NewIssue { title: "x", labels: ["Bug", "Missing"] })) is .Err(Error.NotFound { .. })
+        assert list_issues(IssueFilter {})?.is_empty()
+        assert revision()? == before
+        assert quick("next")?.identifier == "PT-1"
+    }
+}
+
+test "a patch changes only the fields it names, and null clears one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = create_named(.User, "Grace", .None)?
+        let made = create_issue("ada", NewIssue { title: "Ship", assignee: .Some("grace"), estimate: .Some(3), labels: ["bug"] })?
+        assert made.assignee == .Some("Grace")
+        let next = update_issue("ada", "pt-1", std.json.decode<IssuePatch>(r#"{"estimate":null,"status":"done"}"#)?)?
+        assert next.estimate == .None
+        assert next.assignee == .Some("Grace")
+        assert next.labels == ["Bug"]
+        assert next.completed_at.is_some()
+        let reopened = update_issue("ada", "PT-1", IssuePatch { status: .Set("todo") })?
+        assert reopened.completed_at == .None
+    }
+}
+
+test "history records each changed field once and skips changes that do nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = quick("One")?
+        let _ = update_issue("bot", "PT-1", IssuePatch { priority: .Set("High"), title: .Set("One") })?
+        let log = get_issue("PT-1")?.activity
+        assert log.len() == 2
+        assert log[1].field == "priority"
+        assert log[1].actor == "bot"
+        assert log[1].old_value == .Some("none")
+        assert log[1].new_value == .Some("high")
+    }
+}
+
+test "sub-issues roll up and cannot form a loop" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = quick("Parent")?
+        let _ = create_issue("ada", NewIssue { title: "Child", parent: .Some("PT-1"), status: .Some("done") })?
+        let _ = create_issue("ada", NewIssue { title: "Grandchild", parent: .Some("PT-2") })?
+        let top = get_issue("PT-1")?
+        assert top.issue.children == 1
+        assert top.issue.children_done == 1
+        assert top.children[0].identifier == "PT-2"
+        assert (try update_issue("ada", "PT-1", IssuePatch { parent: .Set("PT-3") })) is .Err(Error.Invalid { .. })
+        assert (try update_issue("ada", "PT-1", IssuePatch { parent: .Set("PT-1") })) is .Err(Error.Invalid { .. })
+        delete_issue("PT-1")?
+        assert get_issue("PT-2")?.issue.parent == .None
+    }
+}
+
+test "links read correctly from both sides and block until finished" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = quick("A")?
+        let _ = quick("B")?
+        add_relation("ada", "PT-2", "blocked_by", "PT-1")?
+        assert get_issue("PT-1")?.relations[0].kind == "blocks"
+        assert get_issue("PT-2")?.relations[0].kind == "blocked_by"
+        assert get_issue("PT-2")?.issue.blocked_by == 1
+        assert (try add_relation("ada", "PT-1", "blocks", "PT-2")) is .Err(Error.Conflict { .. })
+        let _ = update_issue("ada", "PT-1", IssuePatch { status: .Set("done") })?
+        assert get_issue("PT-2")?.issue.blocked_by == 0
+        delete_relation(get_issue("PT-1")?.relations[0].id)?
+        assert get_issue("PT-2")?.relations.is_empty()
+    }
+}
+
+test "filters combine and search treats wildcards as text" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = create_issue("ada", NewIssue { title: "Reach 50% coverage", labels: ["Chore"] })?
+        let _ = create_issue("ada", NewIssue { title: "Reach 500 users", status: .Some("backlog") })?
+        assert list_issues(IssueFilter { query: .Some("50%") })?.len() == 1
+        assert list_issues(IssueFilter { query: .Some("users reach") })?.len() == 1
+        assert list_issues(IssueFilter { query: .Some("pt-2") })?.len() == 1
+        assert list_issues(IssueFilter { status: ["todo", "backlog"] })?.len() == 2
+        assert list_issues(IssueFilter { status: ["todo"], label: .Some("chore") })?.len() == 1
+        assert list_issues(IssueFilter { limit: .Some(1) })?.len() == 1
+        assert (try list_issues(IssueFilter { status: ["nope"] })) is .Err(Error.Invalid { .. })
+    }
+}
+
+test "SQL in text is stored as text" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let nasty = "'); DROP TABLE issues; --"
+        assert quick(nasty)?.title == nasty
+        assert list_issues(IssueFilter { query: .Some(nasty) })?.len() == 1
+    }
+}
+
+test "bad values are refused with a reason" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = quick("A")?
+        assert (try quick("   ")) is .Err(Error.Invalid { .. })
+        assert (try update_issue("a", "PT-1", IssuePatch { due_date: .Set("2026-02-30") })) is .Err(Error.Invalid { .. })
+        assert (try update_issue("a", "PT-1", IssuePatch { estimate: .Set(-1) })) is .Err(Error.Invalid { .. })
+        assert (try get_issue("PT-99")) is .Err(Error.NotFound { .. })
+        assert (try get_issue("nonsense")) is .Err(Error.Invalid { .. })
+        assert (try get_issue("PT-99999999999999999999")) is .Err(Error.NotFound { .. })
+        assert (try create_named(.Label, "bug", .None)) is .Err(Error.Conflict { .. })
+        assert (try create_named(.Label, "x", .Some("red;"))) is .Err(Error.Invalid { .. })
+        assert (try delete_team(1)) is .Err(Error.Conflict { .. })
+    }
+}
+
+test "the web API creates, edits, comments on and deletes an issue" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        provide { Web("ada", ["mini.local"]) } {
+            assert send(.Get, "/", "").status == 200
+            assert send(.Get, "/issue/PT-1", "").status == 200
+            assert send(.Post, "/api/issues", r#"{"title":"From the web"}"#).status == 201
+            assert send(.Patch, "/api/issues/PT-1", r#"{"status":"in_progress"}"#).json<Issue>()?.status == "in_progress"
+            assert send(.Post, "/api/issues/PT-1/comments", r#"{"body":"On it"}"#).json<Comment>()?.author == "ada"
+            assert send(.Post, "/api/users", r#"{"name":"Grace"}"#).status == 201
+            assert send(.Get, "/api/workspace", "").json<Workspace>()?.users.len() == 1
+            assert send(.Post, "/api/issues", r#"{"title":""}"#).status == 422
+            assert send(.Post, "/api/issues", "nonsense").status == 422
+            assert send(.Post, "/api/issues", r#"{"title":"x","typo":1}"#).status == 422
+            assert send(.Post, "/api/nothing", r#"{"name":"x"}"#).status == 404
+            assert send(.Delete, "/api/issues/PT-1", "").status == 200
+            assert send(.Get, "/api/issues/PT-1", "").status == 404
+        }
+    }
+}
+
+test "other websites cannot reach the web API" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        provide { Web("ada", ["mini.local"]) } {
+            let post = http.TestReq.post("/api/issues").body_json(r#"{"title":"x"}"#)
+            assert http.call_req(post.clone().host("localhost:7878").header("Origin", "https://evil.example")).status == 403
+            assert http.call_req(post.clone().host("evil.example")).status == 403
+            assert http.call_req(post.clone().host("localhost:7878").header("Origin", "http://localhost:7878")).status == 201
+            assert http.call_req(post.clone().host("Mini.local:7878").header("Origin", "http://Mini.local:7878")).status == 201
+            assert http.call_req(post.clone().host("mini.local").header("Origin", "https://mini.local")).status == 201
+            assert http.call_req(post.clone().host("mini.local").header("Origin", "https://evil.example")).status == 403
+        }
+    }
+}
+
+test "every MCP tool in the catalog runs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let calls: Vec<(str, str)> = [
+            ("get_workspace", "{}"),
+            ("create_person", r#"{"name":"Grace"}"#),
+            ("create_project", r#"{"name":"Launch"}"#),
+            ("create_label", r#"{"name":"Docs"}"#),
+            ("create_team", r#"{"key":"WEB","name":"Website"}"#),
+            ("create_issue", r#"{"title":"One","assignee":"Grace","project":"Launch","labels":["Docs"]}"#),
+            ("create_issue", r#"{"title":"Two"}"#),
+            ("list_issues", r#"{"assignee":"Grace"}"#),
+            ("update_issue", r#"{"issue":"PT-1","changes":{"status":"done"}}"#),
+            ("add_comment", r#"{"issue":"PT-1","body":"Finished"}"#),
+            ("link_issues", r#"{"issue":"PT-1","relation":"blocks","other":"PT-2"}"#),
+            ("get_issue", r#"{"issue":"PT-1"}"#),
+            ("unlink_issues", r#"{"relation_id":1}"#),
+            ("delete_issue", r#"{"issue":"PT-2"}"#),
+        ]
+        for c in calls { let _ = call_tool("claude", c.0, c.1)? }
+        let catalog = tool_catalog()?
+        for t in catalog.tools() {
+            assert calls.any({ c => c.0 == t.name })
+        }
+        assert get_issue("PT-1")?.comments[0].author == "claude"
+        assert (try call_tool("claude", "list_issues", r#"{"asignee":"Grace"}"#)) is .Err(Error.Invalid { .. })
+    }
+}
+
+test "MCP lists say when there are more issues" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = quick("A")?
+        let _ = quick("B")?
+        assert call_tool("c", "list_issues", r#"{"limit":1}"#)?.contains(r#""more":true"#)
+        assert call_tool("c", "list_issues", r#"{"limit":2}"#)?.contains(r#""more":false"#)
+    }
+}
+
+test "the command line is parsed" {
+    assert parse_args([])?.mode == .Serve
+    let o = parse_args(["mcp", "--db", "x.db"])?
+    assert o.mode == .Mcp && o.db == .Some("x.db")
+    assert (try parse_args(["--db"])).is_err()
+    assert (try parse_args(["--what"])).is_err()
+    assert parse_port("8080")? == 8080
+    assert (try parse_port("70000")).is_err()
+}
+
+test "import and backup arguments are parsed" {
+    let o = parse_args(["import", "linear", "--team", "ENG", "--team", "OPS", "--dry-run"])?
+    assert o.mode == .ImportLinear && o.dry_run
+    assert o.teams == ["ENG", "OPS"]
+    assert parse_args(["backup", "x.db"])?.file == "x.db"
+    assert (try parse_args(["import", "jira"])).is_err()
+    assert (try parse_args(["backup"])).is_err()
+    assert parse_hosts(" Mini.local, ptrack.example ,") == ["mini.local", "ptrack.example"]
+}
+
+/// Answers each query from a small workspace. Issues come in two pages.
+layer LinearApi.Sample: LinearApi {
+    fn send(body: str) -> str fails { Error } {
+        let last = r#""pageInfo":{"hasNextPage":false,"endCursor":null}}}}"#
+        let nodes = if body.contains("teams(") { r#"{"id":"t1","key":"ENG","name":"Engineering"},{"id":"t2","key":"OPS","name":"Ops"}"# }
+            else if body.contains("users(") { r#"{"id":"u1","name":"Sam Lee","displayName":"sam"},{"id":"u2","name":"Sam Lee","displayName":"sam2"}"# }
+            else if body.contains("projects(") { r##"{"id":"p1","name":"Launch","color":"#112233"}"## }
+            else if body.contains("issueLabels(") { r##"{"id":"l1","name":"Bug","color":"#ff0000","parent":null},{"id":"l2","name":"API","color":"#00ff00","parent":{"name":"Area"}}"## }
+            else if body.contains("comments(") { r#"{"body":"second","createdAt":"2025-01-03T00:00:00.000Z","editedAt":null,"issue":{"id":"i1"},"user":null,"externalUser":null,"botActor":{"name":"GitHub"}},{"body":"first ![](https://uploads.linear.app/x)","createdAt":"2025-01-02T00:00:00.000Z","editedAt":null,"issue":{"id":"i1"},"user":{"id":"u2"},"externalUser":null,"botActor":null},{"body":"on a project","createdAt":"2025-01-02T00:00:00.000Z","editedAt":null,"issue":null,"user":null,"externalUser":null,"botActor":null}"# }
+            else if body.contains("issueRelations(") { r#"{"kind":"blocks","issue":{"id":"i1"},"relatedIssue":{"id":"i2"}},{"kind":"similar","issue":{"id":"i1"},"relatedIssue":{"id":"i2"}}"# }
+            else if body.contains("attachments(") { r#"{"title":"PR [1]","url":"https://example.com/1","issue":{"id":"i1"}}"# }
+            else if body.contains(r#""after":"next""#) { r#"{"id":"i1","number":7,"title":"Parent","description":"Text","priority":1,"estimate":2.5,"dueDate":"2025-02-01","sortOrder":-3.5,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-05T00:00:00.000Z","completedAt":null,"canceledAt":null,"trashed":null,"labelIds":["l1","l2"],"team":{"id":"t1"},"state":{"name":"Code Review","kind":"started"},"assignee":{"id":"u1"},"creator":{"id":"u2"},"project":{"id":"p1"},"parent":null},{"id":"i3","number":1,"title":"Trash","priority":0,"sortOrder":1,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-01T00:00:00.000Z","trashed":true,"labelIds":[],"team":{"id":"t1"},"state":{"name":"Todo","kind":"unstarted"}}"# }
+            else {
+                last = r#""pageInfo":{"hasNextPage":true,"endCursor":"next"}}}}"#
+                r#"{"id":"i2","number":9,"title":"Child","description":null,"priority":0,"estimate":null,"dueDate":null,"sortOrder":2,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-04T00:00:00.000Z","completedAt":"2025-01-04T00:00:00.000Z","canceledAt":null,"trashed":null,"labelIds":[],"team":{"id":"t1"},"state":{"name":"Shipped","kind":"completed"},"assignee":null,"creator":null,"project":null,"parent":{"id":"i1"}},{"id":"i4","number":1,"title":"Other team","priority":0,"sortOrder":1,"createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-01T00:00:00.000Z","labelIds":[],"team":{"id":"t2"},"state":{"name":"Todo","kind":"unstarted"}}"#
+            }
+        "{\"data\":{\"page\":{\"nodes\":[$nodes],$last"
+    }
+}
+
+test "a Linear import keeps identifiers, dates, people, links and comments" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let trial = import_linear(data, [], true)?
+        assert trial.issues == 3
+        assert list_issues(IssueFilter {})?.is_empty()
+
+        let done = import_linear(data, ["eng"], false)?
+        assert done.issues == 2 && done.comments == 2 && done.links == 1 && done.deleted == 1 && done.files == 1
+        let top = get_issue("ENG-7")?
+        assert top.issue.status == "in_review"
+        assert top.issue.priority == "urgent"
+        assert top.issue.assignee == .Some("Sam Lee")
+        assert top.issue.project == .Some("Launch")
+        assert top.issue.labels == ["Area/API", "Bug"]
+        assert top.issue.estimate == .Some(3)
+        assert top.issue.created_at == "2025-01-01T00:00:00.000Z"
+        assert top.issue.updated_at == "2025-01-05T00:00:00.000Z"
+        assert top.issue.description.contains("[PR (1)](https://example.com/1)")
+        assert top.comments[0].author == "Sam Lee (sam2)"
+        assert top.comments[1].author == "GitHub"
+        assert top.activity[0].actor == "Sam Lee (sam2)"
+        assert top.children[0].identifier == "ENG-9"
+        assert top.children[0].completed_at == .Some("2025-01-04T00:00:00.000Z")
+        assert top.relations[0].kind == "blocks"
+        assert create_issue("ada", NewIssue { title: "New", team: .Some("ENG") })?.identifier == "ENG-10"
+
+        // Running again adds the other team and keeps edits made in ptrack.
+        let _ = update_issue("ada", "ENG-7", IssuePatch { title: .Set("Edited here") })?
+        let again = import_linear(data, [], false)?
+        assert again.issues == 1 && again.already == 2 && again.comments == 0
+        assert get_issue("ENG-7")?.issue.title == "Edited here"
+        assert get_issue("OPS-1")?.issue.title == "Other team"
+    }
+}
+
+test "a Linear import stops when an identifier is already taken" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = create_team("OPS", "Mine")?
+        let _ = create_issue("ada", NewIssue { title: "Mine", team: .Some("OPS") })?
+        assert (try import_linear(read_linear()?, [], false)) is .Err(Error.Conflict { .. })
+        assert list_issues(IssueFilter {})?.len() == 1
+        assert (try import_linear(read_linear()?, ["NOPE"], false)) is .Err(Error.NotFound { .. })
+    }
+}

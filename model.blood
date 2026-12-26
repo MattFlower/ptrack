@@ -1,0 +1,156 @@
+/// Types shared by the store, the web API and the MCP server.
+namespace ptrack
+
+/// Everything that can go wrong in a request, already phrased for the person who made it.
+@derive(Eq, Show)
+pub enum Error {
+    NotFound { message: str }
+    Invalid { message: str }
+    Conflict { message: str }
+    Storage { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotFound { message } => message.clone(),
+        .Invalid { message } => message.clone(),
+        .Conflict { message } => message.clone(),
+        .Storage { message } => message.clone(),
+    }
+}
+
+pub const STATUSES: [str; 6] = ["backlog", "todo", "in_progress", "in_review", "done", "canceled"]
+pub const PRIORITIES: [str; 5] = ["none", "urgent", "high", "medium", "low"]
+pub const RELATION_KINDS: [str; 4] = ["blocks", "blocked_by", "related", "duplicate_of"]
+
+/// One issue as every client sees it. People, projects and labels appear by name and other
+/// issues by identifier (`PT-12`), so nobody has to resolve ids.
+@derive(std.Json, Eq, Show)
+pub struct Issue {
+    pub identifier: str
+    pub team: str
+    pub title: str
+    pub description: str
+    pub status: str
+    pub priority: str
+    pub assignee: Option<str>
+    pub project: Option<str>
+    pub parent: Option<str>
+    pub labels: Vec<str>
+    pub estimate: Option<i64>
+    pub due_date: Option<str>
+    pub children: i64
+    pub children_done: i64
+    /// Number of unfinished issues blocking this one.
+    pub blocked_by: i64
+    pub sort_order: f64
+    pub created_at: str
+    pub updated_at: str
+    pub completed_at: Option<str>
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Comment {
+    pub id: i64
+    pub author: str
+    pub body: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// A change to one field of an issue.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Activity {
+    pub id: i64
+    pub actor: str
+    pub field: str
+    pub old_value: Option<str>
+    pub new_value: Option<str>
+    pub created_at: str
+}
+
+/// A link to another issue, read from the side of the issue being viewed.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Relation {
+    pub id: i64
+    pub kind: str
+    pub identifier: str
+    pub title: str
+    pub status: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IssueDetail {
+    pub issue: Issue
+    pub children: Vec<Issue>
+    pub relations: Vec<Relation>
+    pub comments: Vec<Comment>
+    pub activity: Vec<Activity>
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Team { pub id: i64, pub key: str, pub name: str, pub issues: i64 }
+
+/// A person, project or label.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Named { pub id: i64, pub name: str, pub color: str, pub issues: i64 }
+
+@derive(std.Json, Eq, Show)
+pub struct Workspace {
+    pub revision: i64
+    pub me: str
+    pub teams: Vec<Team>
+    pub users: Vec<Named>
+    pub projects: Vec<Named>
+    pub labels: Vec<Named>
+    pub issues: Vec<Issue>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct NewIssue {
+    pub title: str
+    pub team: Option<str> = .None
+    pub description: Option<str> = .None
+    pub status: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub assignee: Option<str> = .None
+    pub project: Option<str> = .None
+    pub parent: Option<str> = .None
+    pub labels: Vec<str> = []
+    pub estimate: Option<i64> = .None
+    pub due_date: Option<str> = .None
+}
+
+/// Changes to an issue. A missing key leaves the field alone and `null` clears it.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct IssuePatch {
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub description: std.FieldPatch<str> = .Unchanged
+    pub status: std.FieldPatch<str> = .Unchanged
+    pub priority: std.FieldPatch<str> = .Unchanged
+    pub assignee: std.FieldPatch<str> = .Unchanged
+    pub project: std.FieldPatch<str> = .Unchanged
+    pub parent: std.FieldPatch<str> = .Unchanged
+    pub labels: std.FieldPatch<Vec<str>> = .Unchanged
+    pub estimate: std.FieldPatch<i64> = .Unchanged
+    pub due_date: std.FieldPatch<str> = .Unchanged
+    pub sort_order: std.FieldPatch<f64> = .Unchanged
+}
+
+/// Filters for listing issues. Unset filters match everything.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct IssueFilter {
+    pub query: Option<str> = .None
+    pub team: Option<str> = .None
+    pub status: Vec<str> = []
+    pub priority: Option<str> = .None
+    pub assignee: Option<str> = .None
+    pub unassigned: bool = false
+    pub project: Option<str> = .None
+    pub label: Option<str> = .None
+    pub parent: Option<str> = .None
+    pub limit: Option<i64> = .None
+}

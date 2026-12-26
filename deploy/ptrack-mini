@@ -1,0 +1,253 @@
+#!/bin/bash
+# Runs ptrack on a Mac with Apple Container. See "Run it on a Mac mini" in the README.
+set -euo pipefail
+
+HOME_DIR="$HOME/.ptrack"
+CONFIG="$HOME_DIR/mini.conf"
+SELF="$HOME_DIR/ptrack-mini"
+LABEL="local.ptrack"
+AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
+NAME="ptrack"
+VOLUME="ptrack-data"
+# launchd and ssh start with a short PATH.
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# Defaults, which mini.conf can change.
+IMAGE="ghcr.io/mattflower/ptrack:latest"
+PORT=7878
+BIND=127.0.0.1
+HOSTS=""
+PERSON="$(id -un)"
+# shellcheck source=/dev/null
+if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'ptrack-mini: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+usage: ptrack-mini COMMAND
+
+  install [--lan | --local] [--host NAME]... [--port N] [--image IMAGE]
+                    set up ptrack and start it now and at every login
+                    --lan   let other computers on your network open it (there is no login)
+                    --local this Mac only, which is how it starts out
+                    --host  another name it may be opened under, such as a Tailscale name
+  update            back up, then switch to the newest image
+  start | stop      start it, or stop it until the next start
+  status | logs     see how it is doing
+  backup [FILE]     copy the database, by default into ~/.ptrack/backups
+  restore FILE      replace the database with a backup
+  import-linear [--dry-run] [--team KEY]...
+                    copy issues from Linear (asks for your API key)
+  mcp               MCP server on standard input and output, for agents
+  uninstall         remove the container and login item, and keep the data
+EOF
+}
+
+need_container() {
+  command -v container >/dev/null || die "Apple Container isn't installed. Get it from https://github.com/apple/container/releases or run: brew install container"
+  container system status >/dev/null 2>&1 || container system start --enable-kernel-install >&2
+}
+
+is_running() { container list --quiet 2>/dev/null | grep -qx "$NAME"; }
+exists() { container list --all --quiet 2>/dev/null | grep -qx "$NAME"; }
+
+need_running() {
+  need_container
+  is_running || die "ptrack isn't running. Start it with: ptrack-mini start"
+}
+
+save_config() {
+  mkdir -p "$HOME_DIR"
+  {
+    say "# Settings for ptrack-mini. Run 'ptrack-mini start' after changing them."
+    printf 'IMAGE=%q\nPORT=%q\nBIND=%q\nHOSTS=%q\nPERSON=%q\n' "$IMAGE" "$PORT" "$BIND" "$HOSTS" "$PERSON"
+  } > "$CONFIG"
+}
+
+remove_container() {
+  if exists; then
+    container stop "$NAME" >/dev/null 2>&1 || true
+    container delete "$NAME" >/dev/null
+  fi
+}
+
+run_container() {
+  if ! container volume inspect "$VOLUME" >/dev/null 2>&1; then
+    container volume create "$VOLUME" >/dev/null
+  fi
+  # A new volume belongs to root, and ptrack doesn't run as root.
+  container run --progress none --rm --user 0 --volume "$VOLUME:/data" --entrypoint chown "$IMAGE" ptrack:ptrack /data
+  container run --progress none --detach --name "$NAME" --init --read-only --cap-drop ALL \
+    --cpus 2 --memory 512M \
+    --publish "$BIND:$PORT:7878" --volume "$VOLUME:/data" \
+    --env "PTRACK_USER=$PERSON" --env "PTRACK_HOSTS=$HOSTS" \
+    "$IMAGE" >/dev/null
+}
+
+wait_until_up() {
+  for _ in $(seq 1 30); do
+    if curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/"; then return 0; fi
+    sleep 0.5
+  done
+  container logs "$NAME" 2>&1 | tail -20 >&2 || true
+  die "ptrack didn't answer on port $PORT."
+}
+
+load_agent() {
+  mkdir -p "$(dirname "$AGENT")"
+  cat > "$AGENT" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$SELF</string><string>keep-running</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>$HOME_DIR/mini.log</string>
+  <key>StandardErrorPath</key><string>$HOME_DIR/mini.log</string>
+</dict>
+</plist>
+EOF
+  unload_agent
+  launchctl bootstrap "gui/$(id -u)" "$AGENT" \
+    || say "Couldn't add the login item, so ptrack won't restart by itself. Log in at the Mac's own screen and run: ptrack-mini start"
+}
+
+unload_agent() {
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  # bootout returns before the job is gone.
+  for _ in $(seq 1 20); do
+    launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || return 0
+    sleep 0.1
+  done
+}
+
+start() {
+  need_container
+  unload_agent
+  remove_container
+  run_container
+  wait_until_up
+  load_agent
+  say "ptrack is running at http://localhost:$PORT"
+  if [ "$BIND" = "0.0.0.0" ]; then
+    local h
+    for h in ${HOSTS//,/ }; do say "                     http://$h:$PORT"; done
+  fi
+}
+
+# launchd runs this every minute, because Apple Container has no restart policy.
+keep_running() {
+  need_container
+  if is_running; then return 0; fi
+  say "$(date '+%Y-%m-%d %H:%M:%S') starting ptrack"
+  if exists; then container start "$NAME" >/dev/null || { remove_container; run_container; }
+  else run_container; fi
+}
+
+add_host() {
+  case "$1" in ""|*[!A-Za-z0-9.-]*) die "--host takes a plain name or IPv4 address" ;; esac
+  case ",$HOSTS," in *",$1,"*) ;; *) HOSTS="${HOSTS:+$HOSTS,}$1" ;; esac
+}
+
+install_it() {
+  local address
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --lan)
+        BIND=0.0.0.0
+        add_host "$(scutil --get LocalHostName).local"
+        address="$(ipconfig getifaddr "$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')" 2>/dev/null || true)"
+        if [ -n "$address" ]; then add_host "$address"; fi ;;
+      --local) BIND=127.0.0.1; HOSTS="" ;;
+      --host) [ $# -ge 2 ] || die "--host needs a name"; add_host "$2"; shift ;;
+      --port) [ $# -ge 2 ] || die "--port needs a number"; PORT="$2"; shift ;;
+      --image) [ $# -ge 2 ] || die "--image needs a name"; IMAGE="$2"; shift ;;
+      *) die "install doesn't know $1" ;;
+    esac
+    shift
+  done
+  case "$PORT" in ""|*[!0-9]*) die "--port needs a number" ;; esac
+  [ "$(uname -m)" = arm64 ] || die "Apple Container needs a Mac with Apple silicon."
+  need_container
+  container image inspect "$IMAGE" >/dev/null 2>&1 || container image pull "$IMAGE"
+  save_config
+  if [ "$0" != "$SELF" ]; then cp "$0" "$SELF"; chmod 755 "$SELF"; fi
+  start
+  say "Manage it with $SELF"
+}
+
+# Checks a database file without leaving SQLite's helper files next to it.
+is_sound() {
+  local uri="${1//%/%25}"; uri="${uri//\?/%3f}"; uri="${uri//#/%23}"
+  [ "$(sqlite3 "file:$uri?immutable=1" 'PRAGMA integrity_check' 2>/dev/null)" = ok ]
+}
+
+backup() {
+  need_running
+  local file="${1:-}"
+  if [ -z "$file" ]; then
+    mkdir -p "$HOME_DIR/backups"
+    file="$HOME_DIR/backups/ptrack-$(date +%Y%m%d-%H%M%S).db"
+  fi
+  [ ! -e "$file" ] || die "$file already exists."
+  if ! (umask 077; container exec "$NAME" ptrack backup - > "$file.part"); then rm -f "$file.part"; die "The backup failed."; fi
+  is_sound "$file.part" || die "The backup is damaged. It was left at $file.part"
+  mv "$file.part" "$file"
+  say "Backed up to $file"
+}
+
+restore() {
+  local file="${1:-}"
+  [ -f "$file" ] || die "restore needs a backup file"
+  is_sound "$file" || die "$file isn't a working database."
+  backup
+  unload_agent
+  remove_container
+  container run --progress none --rm --interactive --user 0 --volume "$VOLUME:/data" --entrypoint sh "$IMAGE" -c \
+    'cat > /data/new.db && chown ptrack:ptrack /data/new.db && rm -f /data/ptrack.db-wal /data/ptrack.db-shm && mv /data/new.db /data/ptrack.db' < "$file"
+  start
+}
+
+update() {
+  need_running
+  backup
+  container image pull "$IMAGE"
+  start
+}
+
+import_linear() {
+  need_running
+  if [ -z "${LINEAR_API_KEY:-}" ]; then
+    say "Make a personal API key in Linear under Settings > Security & access. Read access is enough."
+    read -r -s -p "Linear API key: " LINEAR_API_KEY; say ""
+  fi
+  export LINEAR_API_KEY
+  case " $* " in *" --dry-run "*) ;; *) backup ;; esac
+  # Naming the variable without a value keeps the key out of the process list.
+  container exec --env LINEAR_API_KEY "$NAME" ptrack import linear "$@"
+}
+
+command="${1:-help}"
+[ $# -eq 0 ] || shift
+case "$command" in
+  install) install_it "$@" ;;
+  update) update ;;
+  start) start ;;
+  stop) need_container; unload_agent; rm -f "$AGENT"; if is_running; then container stop "$NAME" >/dev/null; fi; say "Stopped." ;;
+  status) need_container; container list --all | awk -v n="$NAME" 'NR==1 || $1==n' ;;
+  logs) need_container; container logs "$@" "$NAME" ;;
+  backup) backup "$@" ;;
+  restore) restore "$@" ;;
+  import-linear) import_linear "$@" ;;
+  mcp) need_running; exec container exec --interactive "$NAME" ptrack mcp ;;
+  uninstall) need_container; unload_agent; rm -f "$AGENT"; remove_container
+    say "Removed. Your issues are still in the volume $VOLUME, and backups in $HOME_DIR/backups."
+    say "To delete the issues too: container volume delete $VOLUME" ;;
+  keep-running) keep_running ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,189 @@
+/// The MCP server: the tracker as tools for coding agents, over stdin and stdout.
+namespace ptrack
+
+priv const INSTRUCTIONS: str = "ptrack is the user's local issue tracker. Issues are named by identifier, such as PT-12. People, projects and labels are named by name. Call get_workspace to see which teams, people, projects and labels exist. Set an issue to in_progress when you start on it and done when it is finished, and leave a comment saying what changed."
+
+priv const ISSUE_FIELDS: str = r#""description":{"type":["string","null"],"description":"Markdown."},"status":{"type":"string","enum":["backlog","todo","in_progress","in_review","done","canceled"]},"priority":{"type":"string","enum":["none","urgent","high","medium","low"]},"assignee":{"type":["string","null"],"description":"Name of an existing person."},"project":{"type":["string","null"],"description":"Name of an existing project."},"parent":{"type":["string","null"],"description":"Identifier of the parent issue."},"labels":{"type":"array","items":{"type":"string"},"description":"Names of existing labels. Replaces the whole set."},"estimate":{"type":["integer","null"],"minimum":0,"maximum":1000},"due_date":{"type":["string","null"],"description":"YYYY-MM-DD.","format":"date"}"#
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NoArgs {}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IssueArgs { issue: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct UpdateArgs { issue: str, changes: IssuePatch }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CommentArgs { issue: str, body: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LinkArgs { issue: str, relation: str, other: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct UnlinkArgs { relation_id: i64 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NameArgs { name: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LabelArgs { name: str, color: Option<str> = .None }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TeamArgs { key: str, name: str }
+
+/// A compact row for issue lists, which leave out descriptions to save the agent's context.
+@derive(std.Json)
+priv struct IssueSummary {
+    identifier: str
+    title: str
+    status: str
+    priority: str
+    assignee: Option<str>
+    project: Option<str>
+    parent: Option<str>
+    labels: Vec<str>
+    due_date: Option<str>
+    blocked_by: i64
+    updated_at: str
+}
+@derive(std.Json)
+priv struct IssueList { issues: Vec<IssueSummary>, more: bool }
+@derive(std.Json)
+priv struct Overview { teams: Vec<Team>, people: Vec<Named>, projects: Vec<Named>, labels: Vec<Named>, statuses: Vec<str>, priorities: Vec<str> }
+
+priv fn tool(name: str, about: str, schema: str, read_only: bool, destructive: bool) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), about.clone(), mcp.Schema.parse(schema)?).with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(read_only),
+        destructive_hint: .Some(destructive),
+        open_world_hint: .Some(false),
+    })
+}
+
+pub fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let named = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#
+    let issue = r#"{"type":"object","properties":{"issue":{"type":"string","description":"Identifier, such as PT-12."}},"required":["issue"],"additionalProperties":false}"#
+    mcp.Catalog.new(tools: [
+        tool("get_workspace", "List the teams, people, projects and labels that exist, with issue counts, and the allowed statuses and priorities.", r#"{"type":"object","properties":{},"additionalProperties":false}"#, true, false)?,
+        tool("list_issues", "Find issues. Every filter is optional and they combine with AND. Results leave out descriptions; use get_issue for those.", r#"{"type":"object","properties":{"query":{"type":"string","description":"Words that must all appear in the title, description or identifier."},"team":{"type":"string","description":"Team key, such as PT."},"status":{"type":"array","items":{"type":"string","enum":["backlog","todo","in_progress","in_review","done","canceled"]}},"priority":{"type":"string","enum":["none","urgent","high","medium","low"]},"assignee":{"type":"string"},"unassigned":{"type":"boolean"},"project":{"type":"string"},"label":{"type":"string"},"parent":{"type":"string","description":"List the sub-issues of this issue."},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"additionalProperties":false}"#, true, false)?,
+        tool("get_issue", "Read one issue with its description, sub-issues, links, comments and history.", issue, true, false)?,
+        tool("create_issue", "Create an issue. Only the title is required. The status starts as todo, and the team defaults to the parent's team or the first one.", "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"team\":{\"type\":\"string\",\"description\":\"Team key, such as PT.\"},$ISSUE_FIELDS},\"required\":[\"title\"],\"additionalProperties\":false}", false, false)?,
+        tool("update_issue", "Change fields of an issue. Fields left out of changes stay as they are, and null clears one.", "{\"type\":\"object\",\"properties\":{\"issue\":{\"type\":\"string\",\"description\":\"Identifier, such as PT-12.\"},\"changes\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},$ISSUE_FIELDS},\"additionalProperties\":false}},\"required\":[\"issue\",\"changes\"],\"additionalProperties\":false}", false, false)?,
+        tool("delete_issue", "Permanently delete an issue with its comments and history. To drop work but keep the record, set its status to canceled instead.", issue, false, true)?,
+        tool("add_comment", "Comment on an issue in Markdown.", r#"{"type":"object","properties":{"issue":{"type":"string","description":"Identifier, such as PT-12."},"body":{"type":"string"}},"required":["issue","body"],"additionalProperties":false}"#, false, false)?,
+        tool("link_issues", "Link two issues, read as: issue, relation, other. For example PT-1 blocks PT-2.", r#"{"type":"object","properties":{"issue":{"type":"string"},"relation":{"type":"string","enum":["blocks","blocked_by","related","duplicate_of"]},"other":{"type":"string"}},"required":["issue","relation","other"],"additionalProperties":false}"#, false, false)?,
+        tool("unlink_issues", "Remove a link between issues, using its id from get_issue.", r#"{"type":"object","properties":{"relation_id":{"type":"integer"}},"required":["relation_id"],"additionalProperties":false}"#, false, true)?,
+        tool("create_team", "Create a team. Its key prefixes the identifiers of its issues.", r#"{"type":"object","properties":{"key":{"type":"string","description":"1 to 6 letters."},"name":{"type":"string"}},"required":["key","name"],"additionalProperties":false}"#, false, false)?,
+        tool("create_project", "Create a project to group issues.", named, false, false)?,
+        tool("create_person", "Add a person issues can be assigned to.", named, false, false)?,
+        tool("create_label", "Create a label.", r#"{"type":"object","properties":{"name":{"type":"string"},"color":{"type":"string","description":"Such as #2f7f79. Chosen for you if left out."}},"required":["name"],"additionalProperties":false}"#, false, false)?,
+    ])?
+}
+
+priv fn args<T: std.Json>(raw: str) -> T fails { Error } {
+    std.json.decode<T>(raw) catch { e => fail invalid("Those arguments aren't valid: ${std.text.show(e)}") }
+}
+
+/// Runs one tool and returns its result as JSON text.
+pub fn call_tool(actor: str, name: str, raw: str) -> str needs { sql.Db } fails { Error } {
+    match name {
+        "get_workspace" => {
+            let _ = args<NoArgs>(raw)?
+            std.json.encode(Overview {
+                teams: list_teams()?,
+                people: list_users()?,
+                projects: list_projects()?,
+                labels: list_labels()?,
+                statuses: [s.clone() for s in STATUSES],
+                priorities: [p.clone() for p in PRIORITIES],
+            })
+        }
+        "list_issues" => {
+            let filter = args<IssueFilter>(raw)?
+            let limit = std.num.clamp(filter.limit ?? 50, 1, 200)
+            // One extra row tells the agent whether the list was cut short.
+            filter.limit = .Some(limit + 1)
+            let found = list_issues(filter)?
+            let out: Vec<IssueSummary> = []
+            for i in found {
+                if out.len() == limit.to_u64() { break }
+                out.push(summary(i))
+            }
+            std.json.encode(IssueList { issues: out, more: found.len() > limit.to_u64() })
+        }
+        "get_issue" => std.json.encode(get_issue(args<IssueArgs>(raw)?.issue)?),
+        "create_issue" => std.json.encode(create_issue(actor, args<NewIssue>(raw)?)?),
+        "update_issue" => {
+            let a = args<UpdateArgs>(raw)?
+            std.json.encode(update_issue(actor, a.issue, a.changes)?)
+        }
+        "delete_issue" => {
+            let a = args<IssueArgs>(raw)?
+            delete_issue(a.issue)?
+            "{\"deleted\":true}"
+        }
+        "add_comment" => {
+            let a = args<CommentArgs>(raw)?
+            std.json.encode(add_comment(actor, a.issue, a.body)?)
+        }
+        "link_issues" => {
+            let a = args<LinkArgs>(raw)?
+            add_relation(actor, a.issue, a.relation, a.other)?
+            "{\"linked\":true}"
+        }
+        "unlink_issues" => {
+            delete_relation(args<UnlinkArgs>(raw)?.relation_id)?
+            "{\"unlinked\":true}"
+        }
+        "create_team" => {
+            let a = args<TeamArgs>(raw)?
+            std.json.encode(create_team(a.key, a.name)?)
+        }
+        "create_project" => std.json.encode(create_named(.Project, args<NameArgs>(raw)?.name, .None)?),
+        "create_person" => std.json.encode(create_named(.User, args<NameArgs>(raw)?.name, .None)?),
+        "create_label" => {
+            let a = args<LabelArgs>(raw)?
+            std.json.encode(create_named(.Label, a.name, a.color)?)
+        }
+        _ => fail not_found("There is no tool named $name."),
+    }
+}
+
+priv fn summary(i: Issue) -> IssueSummary {
+    IssueSummary {
+        identifier: i.identifier.clone(),
+        title: i.title.clone(),
+        status: i.status.clone(),
+        priority: i.priority.clone(),
+        assignee: i.assignee.clone(),
+        project: i.project.clone(),
+        parent: i.parent.clone(),
+        labels: i.labels.clone(),
+        due_date: i.due_date.clone(),
+        blocked_by: i.blocked_by,
+        updated_at: i.updated_at.clone(),
+    }
+}
+
+/// Serves MCP until the client closes stdin. Changes are credited to the client's own name.
+pub fn serve_mcp() needs { sql.Db, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
+    let config = mcp.Session.Config { instructions: .Some(INSTRUCTIONS.clone()), ..mcp.Session.Config.new("ptrack", VERSION.clone()) }
+    let session = mcp.Session.new(move config, tool_catalog()?)?
+    let runner = mcp.stdio.Runner.new()
+    let actor = "agent"
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .Initialized { client, .. } => actor = client.name.clone(),
+            .CallTool(call) => {
+                let who = match call.meta.client_info { .Some(info) => info.name.clone(), .None => actor.clone() }
+                let result = match try call_tool(who, call.name, call.arguments_raw) {
+                    .Ok(text) => mcp.Tool.Result.text(text),
+                    .Err(e) => mcp.Tool.Result.error(e.message()),
+                }
+                let _ = session.reply_tool(call.id, move result)
+            }
+            _ => (),
+        }
+    }
+}

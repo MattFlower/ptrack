@@ -1,0 +1,676 @@
+/// Every read and write of tracker data. The web API and the MCP server both go through here, so
+/// validation, history and revision counting behave the same whichever one makes a change.
+///
+/// Functions named `*_in` expect to run inside the transaction opened by their public caller.
+namespace ptrack
+
+/// What `char(31)` in `ISSUE_COLUMNS` puts between label names, which can't contain it.
+priv const LABEL_SEPARATOR: str = "\u{1f}"
+priv const MAX_TITLE: u64 = 500
+priv const MAX_NAME: u64 = 80
+priv const MAX_BODY: u64 = 200_000
+priv const COLORS: [str; 8] = ["#c8553d", "#2f7f79", "#b7892b", "#6a5a94", "#4d7c3a", "#a34a72", "#3c6e9e", "#8a7a5c"]
+
+priv const ISSUE_COLUMNS: str = r#"SELECT t.key || '-' || i.number AS identifier, t.key AS team, i.title, i.description,
+ i.status, i.priority, u.name AS assignee, p.name AS project,
+ (SELECT pt.key || '-' || pi.number FROM issues pi JOIN teams pt ON pt.id = pi.team_id WHERE pi.id = i.parent_id) AS parent,
+ (SELECT group_concat(name, char(31)) FROM (SELECT l.name AS name FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = i.id ORDER BY l.name)) AS labels,
+ i.estimate, i.due_date,
+ (SELECT count(*) FROM issues c WHERE c.parent_id = i.id) AS children,
+ (SELECT count(*) FROM issues c WHERE c.parent_id = i.id AND c.status IN ('done', 'canceled')) AS children_done,
+ (SELECT count(*) FROM relations r JOIN issues b ON b.id = r.issue_id WHERE r.other_id = i.id AND r.kind = 'blocks' AND b.status NOT IN ('done', 'canceled')) AS blocked_by,
+ i.sort_order, i.created_at, i.updated_at, i.completed_at
+ FROM issues i JOIN teams t ON t.id = i.team_id
+ LEFT JOIN users u ON u.id = i.assignee_id
+ LEFT JOIN projects p ON p.id = i.project_id "#
+
+@derive(sql.Row)
+priv struct IssueRow {
+    identifier: str
+    team: str
+    title: str
+    description: str
+    status: str
+    priority: str
+    assignee: Option<str>
+    project: Option<str>
+    parent: Option<str>
+    labels: Option<str>
+    estimate: Option<i64>
+    due_date: Option<str>
+    children: i64
+    children_done: i64
+    blocked_by: i64
+    sort_order: f64
+    created_at: str
+    updated_at: str
+    completed_at: Option<str>
+}
+
+priv fn IssueRow.to_issue(r: IssueRow) -> Issue {
+    let labels: Vec<str> = []
+    if r.labels is .Some(joined) {
+        labels = joined.split(LABEL_SEPARATOR)
+    }
+    Issue {
+        identifier: r.identifier.clone(),
+        team: r.team.clone(),
+        title: r.title.clone(),
+        description: r.description.clone(),
+        status: r.status.clone(),
+        priority: r.priority.clone(),
+        assignee: r.assignee.clone(),
+        project: r.project.clone(),
+        parent: r.parent.clone(),
+        labels,
+        estimate: r.estimate,
+        due_date: r.due_date.clone(),
+        children: r.children,
+        children_done: r.children_done,
+        blocked_by: r.blocked_by,
+        sort_order: r.sort_order,
+        created_at: r.created_at.clone(),
+        updated_at: r.updated_at.clone(),
+        completed_at: r.completed_at.clone(),
+    }
+}
+
+priv fn storage(e: sql.Error) -> Error {
+    match e {
+        .Busy | .Timeout => Error.Storage { message: "The database is busy. Try again." },
+        _ => Error.Storage { message: "Database error: ${std.text.show(e)}" },
+    }
+}
+
+priv fn invalid(move message: str) -> Error { Error.Invalid { message } }
+priv fn not_found(move message: str) -> Error { Error.NotFound { message } }
+
+// ---- Validation ----
+
+priv fn one_of(what: str, value: str, allowed: [str]) -> str fails { Error } {
+    let wanted = std.text.ascii_lower_str(value.trim())
+    for a in allowed {
+        if a == wanted { return a.clone() }
+    }
+    let list = ""
+    for i in 0..allowed.len() {
+        if i > 0 { list.push(", ") }
+        list.push(allowed[i])
+    }
+    fail invalid("Unknown $what \"$value\". Use one of: $list.")
+}
+
+priv fn clean(what: str, value: str, max: u64) -> str fails { Error } {
+    let text = value.trim()
+    if text.is_empty() { fail invalid("$what can't be empty.") }
+    if text.len() > max { fail invalid("$what is too long (the limit is $max bytes).") }
+    for i in 0..text.len() {
+        if text.byte(i) < 32 { fail invalid("$what can't contain line breaks or control characters.") }
+    }
+    text
+}
+
+priv fn clean_body(what: str, value: str) -> str fails { Error } {
+    if value.len() > MAX_BODY { fail invalid("$what is too long (the limit is $MAX_BODY bytes).") }
+    value.clone()
+}
+
+priv fn clean_date(value: str) -> str fails { Error } {
+    let text = value.trim()
+    let _ = std.time.parse_date(text) catch {
+        std.Malformed { .. } => fail invalid("\"$value\" isn't a date. Write it as YYYY-MM-DD."),
+    }
+    text
+}
+
+priv fn clean_estimate(n: i64) -> i64 fails { Error } {
+    if n < 0 || n > 1000 { fail invalid("An estimate must be between 0 and 1000.") }
+    n
+}
+
+// ---- Lookups ----
+
+priv fn issue_id_in(identifier: str) -> i64 needs { sql.Db } fails { Error } {
+    let text = identifier.trim()
+    let missing = "There is no issue $identifier."
+    let dash = text.find("-") catch { NotFound => fail invalid("\"$identifier\" isn't an issue identifier. They look like PT-12.") }
+    let number = std.num.parse_i64(text[dash + 1..]) catch {
+        std.Malformed { .. } => fail invalid("\"$identifier\" isn't an issue identifier. They look like PT-12."),
+        std.Overflow => fail not_found(missing.clone()),
+    }
+    let key = text[..dash]
+    let found = sql"SELECT i.id FROM issues i JOIN teams t ON t.id = i.team_id WHERE t.key = $key AND i.number = $number".scalar_opt<i64>() catch { e => fail storage(e) }
+    found ?? fail not_found(missing)
+}
+
+/// Finds a person, project or label by name, ignoring case.
+priv fn named_id_in(table: str, what: str, name: str) -> i64 needs { sql.Db } fails { Error } {
+    let text = name.trim()
+    let found = sql"SELECT id FROM ${sql.ident(table)} WHERE name = $text".scalar_opt<i64>() catch { e => fail storage(e) }
+    if found is .Some(id) { return id }
+    let names = sql"SELECT name FROM ${sql.ident(table)} ORDER BY name LIMIT 30".query_as<NameRow>() catch { e => fail storage(e) }
+    if names.is_empty() { fail not_found("There is no $what named \"$name\", and none exist yet.") }
+    let list = ""
+    for i in 0..names.len() {
+        if i > 0 { list.push(", ") }
+        list.push(names[i].name)
+    }
+    fail not_found("There is no $what named \"$name\". Existing: $list.")
+}
+
+@derive(sql.Row)
+priv struct NameRow { name: str }
+
+priv fn team_id_in(key: Option<str>) -> i64 needs { sql.Db } fails { Error } {
+    if key is .Some(k) {
+        let text = k.trim()
+        let found = sql"SELECT id FROM teams WHERE key = $text".scalar_opt<i64>() catch { e => fail storage(e) }
+        return found ?? fail not_found("There is no team with the key \"$k\".")
+    }
+    let first = sql"SELECT id FROM teams ORDER BY id LIMIT 1".scalar_opt<i64>() catch { e => fail storage(e) }
+    first ?? fail not_found("Create a team first.")
+}
+
+priv fn optional_id_in(table: str, what: str, name: Option<str>) -> Option<i64> needs { sql.Db } fails { Error } {
+    match name {
+        .Some(n) => .Some(named_id_in(table, what, n)?),
+        .None => .None,
+    }
+}
+
+priv fn issue_by_id_in(id: i64) -> Issue needs { sql.Db } fails { Error } {
+    let row = sql"${sql.frag(ISSUE_COLUMNS)} WHERE i.id = $id".query_one<IssueRow>() catch { e => fail storage(e) }
+    row.to_issue()
+}
+
+priv fn run_in(q: sql.Query) needs { sql.Db } fails { Error } {
+    let _ = q.exec() catch { e => fail storage(e) }
+}
+
+priv const NOW: str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+
+/// Marks the workspace as changed so open browsers know to refresh.
+priv fn bump_in() needs { sql.Db } fails { Error } {
+    run_in(sql"UPDATE meta SET revision = revision + 1")?
+}
+
+priv fn log_in(id: i64, actor: str, field: str, old: Option<str>, new: Option<str>) needs { sql.Db } fails { Error } {
+    run_in(sql"INSERT INTO activity(issue_id, actor, field, old_value, new_value, created_at) VALUES($id, $actor, $field, $old, $new, ${sql.frag(NOW)})")?
+}
+
+// ---- Reads ----
+
+pub fn revision() -> i64 needs { sql.Db } fails { Error } {
+    sql"SELECT revision FROM meta".scalar<i64>() catch { e => fail storage(e) }
+}
+
+/// Oldest first, so that every client's default team is the one `team_id_in` picks.
+pub fn list_teams() -> Vec<Team> needs { sql.Db } fails { Error } {
+    sql"SELECT id, key, name, (SELECT count(*) FROM issues i WHERE i.team_id = teams.id) AS issues FROM teams ORDER BY id".query_as<Team>() catch { e => fail storage(e) }
+}
+
+pub fn list_users() -> Vec<Named> needs { sql.Db } fails { Error } {
+    sql"SELECT id, name, color, (SELECT count(*) FROM issues i WHERE i.assignee_id = users.id) AS issues FROM users ORDER BY name".query_as<Named>() catch { e => fail storage(e) }
+}
+
+pub fn list_projects() -> Vec<Named> needs { sql.Db } fails { Error } {
+    sql"SELECT id, name, color, (SELECT count(*) FROM issues i WHERE i.project_id = projects.id) AS issues FROM projects ORDER BY name".query_as<Named>() catch { e => fail storage(e) }
+}
+
+pub fn list_labels() -> Vec<Named> needs { sql.Db } fails { Error } {
+    sql"SELECT id, name, color, (SELECT count(*) FROM issue_labels x WHERE x.label_id = labels.id) AS issues FROM labels ORDER BY name".query_as<Named>() catch { e => fail storage(e) }
+}
+
+/// Escapes `LIKE` wildcards so a search for `50%` means exactly that.
+priv fn like_pattern(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%$escaped%"
+}
+
+pub fn list_issues(filter: IssueFilter) -> Vec<Issue> needs { sql.Db } fails { Error } {
+    let parts: Vec<sql.Query> = []
+    if filter.query is .Some(text) {
+        for word in text.split(" ") {
+            if word.trim().is_empty() { continue }
+            let pattern = like_pattern(word.trim())
+            parts.push(sql"(i.title LIKE $pattern ESCAPE '\\' OR i.description LIKE $pattern ESCAPE '\\' OR t.key || '-' || i.number LIKE $pattern ESCAPE '\\')")
+        }
+    }
+    if filter.team is .Some(_) {
+        let id = team_id_in(filter.team)?
+        parts.push(sql"i.team_id = $id")
+    }
+    if !filter.status.is_empty() {
+        let wanted: Vec<str> = []
+        for s in filter.status { wanted.push(one_of("status", s, STATUSES)?) }
+        parts.push(sql"i.status IN ${sql.list(wanted)}")
+    }
+    if filter.priority is .Some(p) {
+        let value = one_of("priority", p, PRIORITIES)?
+        parts.push(sql"i.priority = $value")
+    }
+    if filter.assignee is .Some(name) {
+        let id = named_id_in("users", "person", name)?
+        parts.push(sql"i.assignee_id = $id")
+    }
+    if filter.unassigned { parts.push(sql"i.assignee_id IS NULL") }
+    if filter.project is .Some(name) {
+        let id = named_id_in("projects", "project", name)?
+        parts.push(sql"i.project_id = $id")
+    }
+    if filter.label is .Some(name) {
+        let id = named_id_in("labels", "label", name)?
+        parts.push(sql"EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id AND il.label_id = $id)")
+    }
+    if filter.parent is .Some(identifier) {
+        let id = issue_id_in(identifier)?
+        parts.push(sql"i.parent_id = $id")
+    }
+    let limit = filter.limit ?? -1
+    if filter.limit is .Some(n) && n < 1 { fail invalid("limit must be at least 1.") }
+    let rows = sql"${sql.frag(ISSUE_COLUMNS)} ${sql.where_all(parts)} ORDER BY i.sort_order, i.id LIMIT $limit".query_as<IssueRow>() catch { e => fail storage(e) }
+    let out: Vec<Issue> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(r.to_issue()) }
+    out
+}
+
+pub fn get_issue(identifier: str) -> IssueDetail needs { sql.Db } fails { Error } {
+    let id = issue_id_in(identifier)?
+    let relations = sql"SELECT r.id, CASE WHEN r.issue_id = $id THEN CASE r.kind WHEN 'duplicate' THEN 'duplicate_of' ELSE r.kind END WHEN r.kind = 'blocks' THEN 'blocked_by' WHEN r.kind = 'duplicate' THEN 'duplicated_by' ELSE r.kind END AS kind, t.key || '-' || o.number AS identifier, o.title, o.status FROM relations r JOIN issues o ON o.id = CASE WHEN r.issue_id = $id THEN r.other_id ELSE r.issue_id END JOIN teams t ON t.id = o.team_id WHERE r.issue_id = $id OR r.other_id = $id ORDER BY r.id".query_as<Relation>() catch { e => fail storage(e) }
+    let comments = sql"SELECT id, author, body, created_at, updated_at FROM comments WHERE issue_id = $id ORDER BY id".query_as<Comment>() catch { e => fail storage(e) }
+    let activity = sql"SELECT id, actor, field, old_value, new_value, created_at FROM activity WHERE issue_id = $id ORDER BY id".query_as<Activity>() catch { e => fail storage(e) }
+    let issue = issue_by_id_in(id)?
+    let children = list_issues(IssueFilter { parent: .Some(issue.identifier.clone()) })?
+    IssueDetail { issue, children, relations, comments, activity }
+}
+
+pub fn workspace(me: str) -> Workspace needs { sql.Db } fails { Error } {
+    // Read the revision first: if a write lands in between, the next poll simply refreshes again.
+    let revision = revision()?
+    Workspace {
+        revision,
+        me: me.clone(),
+        teams: list_teams()?,
+        users: list_users()?,
+        projects: list_projects()?,
+        labels: list_labels()?,
+        issues: list_issues(IssueFilter {})?,
+    }
+}
+
+// ---- Writes ----
+
+//
+// Each public write opens a transaction, does its work through `*_in` functions, bumps the
+// revision and commits. Any failure on the way rolls all of it back.
+
+priv fn begin() -> u64 needs { sql.Db } fails { Error } {
+    sql.Db.begin(sql.TxMode.Immediate) catch { e => fail storage(e) }
+}
+
+priv fn commit(tx: u64) needs { sql.Db } fails { Error } {
+    provide { sql.InTx(tx) } { bump_in()? }
+    sql.Db.commit(tx) catch { e => fail storage(e) }
+}
+
+priv fn rollback(tx: u64) needs { sql.Db } {
+    let _ = (try sql.Db.rollback(tx)).ok()
+}
+
+pub fn create_issue(actor: str, input: NewIssue) -> Issue needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    let made = provide { sql.InTx(tx) } { create_issue_in(actor, input)? }
+    commit(tx)?
+    made
+}
+
+priv fn create_issue_in(actor: str, input: NewIssue) -> Issue needs { sql.Db } fails { Error } {
+    let title = clean("A title", input.title, MAX_TITLE)?
+    let description = clean_body("The description", input.description ?? "")?
+    let status = one_of("status", input.status ?? "todo", STATUSES)?
+    let priority = one_of("priority", input.priority ?? "none", PRIORITIES)?
+    let assignee = optional_id_in("users", "person", input.assignee)?
+    let project = optional_id_in("projects", "project", input.project)?
+    let parent: Option<i64> = .None
+    if input.parent is .Some(p) { parent = .Some(issue_id_in(p)?) }
+    let estimate: Option<i64> = .None
+    if input.estimate is .Some(n) { estimate = .Some(clean_estimate(n)?) }
+    let due: Option<str> = .None
+    if input.due_date is .Some(d) { due = .Some(clean_date(d)?) }
+    // A sub-issue belongs to its parent's team unless the caller says otherwise.
+    let team: i64 = 0
+    if parent is .Some(p) && input.team is .None {
+        team = sql"SELECT team_id FROM issues WHERE id = $p".scalar<i64>() catch { e => fail storage(e) }
+    } else {
+        team = team_id_in(input.team)?
+    }
+    let number = sql"UPDATE teams SET next_number = next_number + 1 WHERE id = $team RETURNING next_number - 1 AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    let order = sql"SELECT COALESCE(MIN(sort_order), 0.0) - 1.0 FROM issues".scalar<f64>() catch { e => fail storage(e) }
+    let finished = is_finished(status)
+    let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, parent_id, estimate, due_date, sort_order, created_at, updated_at, completed_at) VALUES($team, ${number.n}, $title, $description, $status, $priority, $assignee, $project, $parent, $estimate, $due, $order, ${sql.frag(NOW)}, ${sql.frag(NOW)}, CASE WHEN $finished THEN ${sql.frag(NOW)} END) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    set_labels_in(row.n, input.labels)?
+    log_in(row.n, actor, "created", .None, .None)?
+    issue_by_id_in(row.n)?
+}
+
+@derive(sql.Row)
+priv struct NumberRow { n: i64 }
+
+priv fn is_finished(status: str) -> bool { status == "done" || status == "canceled" }
+
+priv fn set_labels_in(id: i64, names: [str]) needs { sql.Db } fails { Error } {
+    run_in(sql"DELETE FROM issue_labels WHERE issue_id = $id")?
+    for name in names {
+        let label = named_id_in("labels", "label", name)?
+        run_in(sql"INSERT OR IGNORE INTO issue_labels(issue_id, label_id) VALUES($id, $label)")?
+    }
+}
+
+priv fn join(names: [str]) -> Option<str> {
+    if names.len() == 0 { return .None }
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push(names[i])
+    }
+    .Some(out)
+}
+
+pub fn update_issue(actor: str, identifier: str, patch: IssuePatch) -> Issue needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    let out = provide { sql.InTx(tx) } { update_issue_in(actor, identifier, patch)? }
+    commit(tx)?
+    out
+}
+
+/// The name a patch asks for, or `.None` when it clears the field.
+priv fn wanted_name(patch: std.FieldPatch<str>) -> Option<str> {
+    if patch is .Set(name) && !name.trim().is_empty() { .Some(name.clone()) } else { .None }
+}
+
+priv fn update_issue_in(actor: str, identifier: str, patch: IssuePatch) -> Issue needs { sql.Db } fails { Error } {
+    let id = issue_id_in(identifier)?
+    let before = issue_by_id_in(id)?
+    match patch.title {
+        .Set(value) => {
+            let title = clean("A title", value, MAX_TITLE)?
+            run_in(sql"UPDATE issues SET title = $title WHERE id = $id")?
+        }
+        .Clear => fail invalid("A title can't be empty."),
+        .Unchanged => (),
+    }
+    match patch.description {
+        .Set(value) => {
+            let text = clean_body("The description", value)?
+            run_in(sql"UPDATE issues SET description = $text WHERE id = $id")?
+        }
+        .Clear => run_in(sql"UPDATE issues SET description = '' WHERE id = $id")?,
+        .Unchanged => (),
+    }
+    match patch.status {
+        .Set(value) => {
+            let status = one_of("status", value, STATUSES)?
+            run_in(sql"UPDATE issues SET status = $status WHERE id = $id")?
+            if is_finished(status) && !is_finished(before.status) {
+                run_in(sql"UPDATE issues SET completed_at = ${sql.frag(NOW)} WHERE id = $id")?
+            } else if !is_finished(status) {
+                run_in(sql"UPDATE issues SET completed_at = NULL WHERE id = $id")?
+            }
+        }
+        .Clear => fail invalid("An issue always has a status."),
+        .Unchanged => (),
+    }
+    if !(patch.priority is .Unchanged) {
+        let priority = one_of("priority", wanted_name(patch.priority) ?? "none", PRIORITIES)?
+        run_in(sql"UPDATE issues SET priority = $priority WHERE id = $id")?
+    }
+    if !(patch.assignee is .Unchanged) {
+        let value = optional_id_in("users", "person", wanted_name(patch.assignee))?
+        run_in(sql"UPDATE issues SET assignee_id = $value WHERE id = $id")?
+    }
+    if !(patch.project is .Unchanged) {
+        let value = optional_id_in("projects", "project", wanted_name(patch.project))?
+        run_in(sql"UPDATE issues SET project_id = $value WHERE id = $id")?
+    }
+    if !(patch.parent is .Unchanged) {
+        let value: Option<i64> = .None
+        if wanted_name(patch.parent) is .Some(name) {
+            let parent = issue_id_in(name)?
+            check_parent_in(id, parent)?
+            value = .Some(parent)
+        }
+        run_in(sql"UPDATE issues SET parent_id = $value WHERE id = $id")?
+    }
+    match patch.labels {
+        .Set(names) => set_labels_in(id, names)?,
+        .Clear => set_labels_in(id, [])?,
+        .Unchanged => (),
+    }
+    match patch.estimate {
+        .Set(n) => {
+            let value = clean_estimate(n)?
+            run_in(sql"UPDATE issues SET estimate = $value WHERE id = $id")?
+        }
+        .Clear => run_in(sql"UPDATE issues SET estimate = NULL WHERE id = $id")?,
+        .Unchanged => (),
+    }
+    if !(patch.due_date is .Unchanged) {
+        let value: Option<str> = .None
+        if wanted_name(patch.due_date) is .Some(d) { value = .Some(clean_date(d)?) }
+        run_in(sql"UPDATE issues SET due_date = $value WHERE id = $id")?
+    }
+    if patch.sort_order is .Set(order) {
+        run_in(sql"UPDATE issues SET sort_order = $order WHERE id = $id")?
+    }
+    let after = issue_by_id_in(id)?
+    if log_changes_in(id, actor, before, after)? {
+        run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
+    }
+    issue_by_id_in(id)?
+}
+
+/// Refuses a parent that is the issue itself or one of its descendants.
+priv fn check_parent_in(id: i64, parent: i64) needs { sql.Db } fails { Error } {
+    let at: Option<i64> = .Some(parent)
+    while at is .Some(current) {
+        if current == id { fail invalid("An issue can't be its own parent, directly or through its sub-issues.") }
+        at = sql"SELECT parent_id FROM issues WHERE id = $current".scalar_opt<i64>() catch { e => fail storage(e) }
+    }
+}
+
+/// Records what differs between two versions of an issue and reports whether anything did.
+priv fn log_changes_in(id: i64, actor: str, a: Issue, b: Issue) -> bool needs { sql.Db } fails { Error } {
+    let changed = false
+    let fields: Vec<(str, Option<str>, Option<str>)> = [
+        ("title", .Some(a.title.clone()), .Some(b.title.clone())),
+        ("status", .Some(a.status.clone()), .Some(b.status.clone())),
+        ("priority", .Some(a.priority.clone()), .Some(b.priority.clone())),
+        ("assignee", a.assignee.clone(), b.assignee.clone()),
+        ("project", a.project.clone(), b.project.clone()),
+        ("parent", a.parent.clone(), b.parent.clone()),
+        ("labels", join(a.labels), join(b.labels)),
+        ("estimate", number_text(a.estimate), number_text(b.estimate)),
+        ("due_date", a.due_date.clone(), b.due_date.clone()),
+    ]
+    for f in fields {
+        if f.1 != f.2 {
+            log_in(id, actor, f.0, f.1, f.2)?
+            changed = true
+        }
+    }
+    // The text itself can be long, so history only notes that it changed.
+    if a.description != b.description {
+        log_in(id, actor, "description", .None, .None)?
+        changed = true
+    }
+    changed
+}
+
+priv fn number_text(n: Option<i64>) -> Option<str> {
+    match n { .Some(v) => .Some("$v"), .None => .None }
+}
+
+/// Deletes an issue with its comments and history. Its sub-issues stay, without a parent.
+pub fn delete_issue(identifier: str) needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    provide { sql.InTx(tx) } {
+        let id = issue_id_in(identifier)?
+        run_in(sql"DELETE FROM issues WHERE id = $id")?
+    }
+    commit(tx)?
+}
+
+pub fn add_comment(actor: str, identifier: str, body: str) -> Comment needs { sql.Db } fails { Error } {
+    let text = clean_comment(body)?
+    let tx = begin()?
+    errdefer rollback(tx)
+    let made = provide { sql.InTx(tx) } {
+        let id = issue_id_in(identifier)?
+        run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
+        sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at) VALUES($id, $actor, $text, ${sql.frag(NOW)}, ${sql.frag(NOW)}) RETURNING id, author, body, created_at, updated_at".returning_one<Comment>() catch { e => fail storage(e) }
+    }
+    commit(tx)?
+    made
+}
+
+priv fn clean_comment(body: str) -> str fails { Error } {
+    if body.trim().is_empty() { fail invalid("A comment can't be empty.") }
+    clean_body("The comment", body)?
+}
+
+pub fn edit_comment(id: i64, body: str) needs { sql.Db } fails { Error } {
+    let text = clean_comment(body)?
+    write_one(sql"UPDATE comments SET body = $text, updated_at = ${sql.frag(NOW)} WHERE id = $id", "That comment no longer exists.")?
+}
+
+pub fn delete_comment(id: i64) needs { sql.Db } fails { Error } {
+    write_one(sql"DELETE FROM comments WHERE id = $id", "That comment no longer exists.")?
+}
+
+/// Runs a write that must touch exactly the row it names.
+priv fn write_one(q: sql.Query, missing: str) needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    let changed = provide { sql.InTx(tx) } {
+        q.exec() catch {
+            sql.Error.UniqueViolation => fail Error.Conflict { message: "That name is already taken." }
+            e => fail storage(e)
+        }
+    }
+    if changed == 0 { fail not_found(missing.clone()) }
+    commit(tx)?
+}
+
+pub fn add_relation(actor: str, identifier: str, kind: str, other: str) needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    provide { sql.InTx(tx) } { add_relation_in(actor, identifier, kind, other)? }
+    commit(tx)?
+}
+
+priv fn add_relation_in(actor: str, identifier: str, kind: str, other: str) needs { sql.Db } fails { Error } {
+    let wanted = one_of("relation", kind, RELATION_KINDS)?
+    let here = issue_id_in(identifier)?
+    let there = issue_id_in(other)?
+    if here == there { fail invalid("An issue can't be linked to itself.") }
+    // "A blocked_by B" is stored as "B blocks A", so each link has one row.
+    let from = if wanted == "blocked_by" { there } else { here }
+    let to = if wanted == "blocked_by" { here } else { there }
+    let stored = if wanted == "blocked_by" { "blocks" } else if wanted == "duplicate_of" { "duplicate" } else { wanted.clone() }
+    let same = sql"SELECT count(*) FROM relations WHERE kind = $stored AND ((issue_id = $from AND other_id = $to) OR (issue_id = $to AND other_id = $from))".scalar<i64>() catch { e => fail storage(e) }
+    if same > 0 { fail Error.Conflict { message: "Those issues are already linked that way." } }
+    run_in(sql"INSERT INTO relations(issue_id, kind, other_id) VALUES($from, $stored, $to)")?
+    let target = issue_by_id_in(there)?.identifier
+    log_in(here, actor, wanted, .None, .Some(target))?
+}
+
+pub fn delete_relation(id: i64) needs { sql.Db } fails { Error } {
+    write_one(sql"DELETE FROM relations WHERE id = $id", "That link no longer exists.")?
+}
+
+// ---- Teams, people, projects and labels ----
+
+pub fn create_team(key: str, name: str) -> Team needs { sql.Db } fails { Error } {
+    let code = std.text.ascii_upper_str(key.trim())
+    if code.len() == 0 || code.len() > 6 { fail invalid("A team key is 1 to 6 letters, such as PT.") }
+    for i in 0..code.len() {
+        if code.byte(i) < 'A' || code.byte(i) > 'Z' { fail invalid("A team key is 1 to 6 letters, such as PT.") }
+    }
+    let label = clean("A team name", name, MAX_NAME)?
+    let tx = begin()?
+    errdefer rollback(tx)
+    let made = provide { sql.InTx(tx) } {
+        sql"INSERT INTO teams(key, name) VALUES($code, $label) RETURNING id, key, name, 0 AS issues".returning_one<Team>() catch {
+            sql.Error.UniqueViolation => fail Error.Conflict { message: "Another team already uses the key $code." }
+            e => fail storage(e)
+        }
+    }
+    commit(tx)?
+    made
+}
+
+pub fn rename_team(id: i64, name: str) needs { sql.Db } fails { Error } {
+    let label = clean("A team name", name, MAX_NAME)?
+    write_one(sql"UPDATE teams SET name = $label WHERE id = $id", "That team no longer exists.")?
+}
+
+pub fn delete_team(id: i64) needs { sql.Db } fails { Error } {
+    let used = sql"SELECT count(*) FROM issues WHERE team_id = $id".scalar<i64>() catch { e => fail storage(e) }
+    if used > 0 { fail Error.Conflict { message: "This team still has $used issues. Delete them first." } }
+    write_one(sql"DELETE FROM teams WHERE id = $id", "That team no longer exists.")?
+}
+
+/// The three kinds of record that are just a name and a color.
+@derive(Copy, Eq)
+pub enum NamedKind { User, Project, Label }
+
+pub fn NamedKind.table(k: NamedKind) -> str {
+    match k { .User => "users", .Project => "projects", .Label => "labels" }
+}
+
+priv fn NamedKind.noun(k: NamedKind) -> str {
+    match k { .User => "person", .Project => "project", .Label => "label" }
+}
+
+pub fn create_named(kind: NamedKind, name: str, color: Option<str>) -> Named needs { sql.Db } fails { Error } {
+    let label = clean("A name", name, MAX_NAME)?
+    let table = kind.table()
+    let tx = begin()?
+    errdefer rollback(tx)
+    let made = provide { sql.InTx(tx) } {
+        let count = sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>() catch { e => fail storage(e) }
+        let shade = COLORS[count.to_u64() % COLORS.len()].clone()
+        if color is .Some(c) { shade = clean_color(c)? }
+        sql"INSERT INTO ${sql.ident(table)}(name, color) VALUES($label, $shade) RETURNING id, name, color, 0 AS issues".returning_one<Named>() catch {
+            sql.Error.UniqueViolation => fail Error.Conflict { message: "There is already a ${kind.noun()} named \"$label\"." }
+            e => fail storage(e)
+        }
+    }
+    commit(tx)?
+    made
+}
+
+/// Accepts `#rrggbb` only, because the browser puts colors into styles.
+priv fn clean_color(value: str) -> str fails { Error } {
+    let ok = value.len() == 7 && value.byte(0) == '#'
+    if ok {
+        for i in 1..7 {
+            let c = value.byte(i)
+            ok = ok && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+        }
+    }
+    if !ok { fail invalid("A color looks like #2f7f79.") }
+    value.clone()
+}
+
+pub fn rename_named(kind: NamedKind, id: i64, name: str) needs { sql.Db } fails { Error } {
+    let label = clean("A name", name, MAX_NAME)?
+    write_one(sql"UPDATE ${sql.ident(kind.table())} SET name = $label WHERE id = $id", "That ${kind.noun()} no longer exists.")?
+}
+
+pub fn delete_named(kind: NamedKind, id: i64) needs { sql.Db } fails { Error } {
+    write_one(sql"DELETE FROM ${sql.ident(kind.table())} WHERE id = $id", "That ${kind.noun()} no longer exists.")?
+}

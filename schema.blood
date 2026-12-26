@@ -1,0 +1,84 @@
+/// Database schema. Migrations are append-only: never edit one that has shipped.
+namespace ptrack
+
+priv const SCHEMA_V1: str = r#"
+CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL);
+INSERT INTO meta(id, revision) VALUES(1, 1);
+
+CREATE TABLE teams(
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name TEXT NOT NULL,
+    next_number INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, color TEXT NOT NULL);
+CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, color TEXT NOT NULL);
+CREATE TABLE labels(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, color TEXT NOT NULL);
+
+CREATE TABLE issues(
+    id INTEGER PRIMARY KEY,
+    team_id INTEGER NOT NULL REFERENCES teams(id),
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    status TEXT NOT NULL,
+    priority TEXT NOT NULL,
+    assignee_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+    parent_id INTEGER REFERENCES issues(id) ON DELETE SET NULL,
+    estimate INTEGER,
+    due_date TEXT,
+    sort_order REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(team_id, number)
+);
+CREATE INDEX issues_parent ON issues(parent_id);
+
+CREATE TABLE issue_labels(
+    issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
+    PRIMARY KEY(issue_id, label_id)
+);
+CREATE TABLE relations(
+    id INTEGER PRIMARY KEY,
+    issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    other_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    UNIQUE(issue_id, kind, other_id)
+);
+CREATE INDEX relations_other ON relations(other_id);
+CREATE TABLE comments(
+    id INTEGER PRIMARY KEY,
+    issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX comments_issue ON comments(issue_id);
+CREATE TABLE activity(
+    id INTEGER PRIMARY KEY,
+    issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    actor TEXT NOT NULL,
+    field TEXT NOT NULL,
+    old_value TEXT,
+    new_value TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX activity_issue ON activity(issue_id);
+
+INSERT INTO teams(key, name) VALUES('PT', 'Personal');
+INSERT INTO labels(name, color) VALUES('Bug', '#c8553d'), ('Feature', '#2f7f79'), ('Chore', '#8a7a5c');
+"#
+
+// Remembers which issue each Linear issue became, so an import can run again.
+priv const SCHEMA_V2: str = "CREATE TABLE imports(source TEXT PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE)"
+
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([
+        sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
+        sql.Migration { version: 2, name: "imports", up: SCHEMA_V2 },
+    ])?
+}

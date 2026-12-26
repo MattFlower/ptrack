@@ -1,0 +1,746 @@
+/// The browser interface. Blood can't embed files, so the page, its styles and its script are
+/// raw strings here and the binary needs nothing beside it.
+namespace ptrack
+
+const FAVICON: str = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1f5f5b"/><path d="M6 16h20" stroke="#8fc4bd" stroke-width="3" stroke-linecap="round"/><circle cx="19" cy="16" r="5.5" fill="#f3b562"/></svg>"###
+
+const PAGE_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>ptrack</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header id="bar"></header>
+<div id="filters"></div>
+<div id="stage"><main id="issues" tabindex="-1"></main><aside id="panel" hidden></aside></div>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<noscript>ptrack needs JavaScript.</noscript>
+<script src="/app.js"></script>
+</body>
+</html>
+"###
+
+const PAGE_CSS: str = r###"
+:root {
+  --ground: #e9eeec; --sheet: #fbfcfb; --sunk: #f0f4f2; --ink: #18302e; --soft: #58706c; --rule: #cfdad6;
+  --teal: #1f6b66; --teal-wash: #d5e7e3; --amber: #c07a16; --clay: #b8462e; --on-teal: #fff;
+  --shadow: 0 12px 40px #18302e33;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #10201f; --sheet: #182b29; --sunk: #1e3431; --ink: #e2ece9; --soft: #92aaa5; --rule: #2b4340;
+    --teal: #6fc0b6; --teal-wash: #22433f; --amber: #f3b562; --clay: #f08a6e; --on-teal: #0c1c1b; --shadow: 0 12px 40px #0009;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font: 14px/1.45 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: 0; padding: 0; text-align: left; }
+:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+#bar { display: flex; align-items: center; gap: 12px; padding: 10px 16px; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 17px; }
+.brand img { width: 22px; height: 22px; }
+#search { flex: 1; min-width: 160px; max-width: 460px; }
+input, select, textarea { background: var(--sheet); border: 1px solid var(--rule); border-radius: 6px; padding: 6px 10px; }
+textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
+.gap { flex: 1; }
+.btn { padding: 6px 12px; border-radius: 6px; border: 1px solid var(--rule); background: var(--sheet); white-space: nowrap; }
+.btn:hover { border-color: var(--teal); }
+.btn.main { background: var(--teal); border-color: var(--teal); color: var(--on-teal); font-weight: 600; }
+.btn.danger { color: var(--clay); }
+.seg { display: flex; border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
+.seg button { padding: 6px 12px; background: var(--sheet); }
+.seg button[aria-pressed=true] { background: var(--teal-wash); font-weight: 600; }
+#filters { display: flex; gap: 8px; padding: 0 16px 10px; flex-wrap: wrap; align-items: center; }
+#filters select { padding: 4px 8px; font-size: 13px; max-width: 190px; }
+#filters select.on { border-color: var(--teal); background: var(--teal-wash); }
+.count { color: var(--soft); font-size: 13px; }
+#stage { flex: 1; min-height: 0; display: flex; gap: 12px; padding: 0 16px 16px; }
+#issues { flex: 1; min-width: 0; overflow: auto; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; outline: none; }
+#issues.board { display: flex; gap: 10px; background: none; border: 0; border-radius: 0; }
+
+.group > h2 { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 10px; margin: 0; padding: 8px 14px; font-size: 13px; background: var(--sheet); border-bottom: 1px solid var(--rule); }
+.group > h2 .count { font-weight: 400; }
+.add { margin-left: auto; color: var(--soft); padding: 0 6px; font-size: 16px; line-height: 1; }
+.add:hover { color: var(--teal); }
+.row { display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 5px 14px; border-bottom: 1px solid var(--rule); cursor: default; }
+.row > button { display: flex; align-items: center; min-height: 24px; flex: none; }
+.row:hover { background: var(--sunk); }
+.row.cursor { background: var(--teal-wash); }
+.id { font: 12px var(--mono); color: var(--soft); white-space: nowrap; }
+.row .id { width: 62px; flex: none; }
+.name { flex: 1; min-width: 60px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.finished .name { color: var(--soft); }
+.meta { display: flex; gap: 6px; align-items: center; min-width: 0; font-size: 12px; color: var(--soft); white-space: nowrap; }
+.tag { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border: 1px solid var(--rule); border-radius: 4px; font-size: 12px; color: var(--ink); white-space: nowrap; }
+.tag::before { content: ""; width: 7px; height: 7px; border-radius: 2px; background: var(--c); }
+.late { color: var(--clay); font-weight: 600; }
+.blocked { color: var(--clay); }
+.who { display: inline-grid; place-items: center; width: 22px; height: 22px; flex: none; border-radius: 6px; background: var(--c, transparent); color: #fff; font-size: 10px; font-weight: 700; }
+.who.none { border: 1px dashed var(--rule); }
+
+/* Status: a bead that travels along a track. */
+.track { position: relative; display: inline-block; width: 26px; height: 12px; flex: none; }
+.track::before { content: ""; position: absolute; left: 1px; right: 1px; top: 5px; height: 2px; background: var(--rule); border-radius: 2px; }
+.track i { position: absolute; top: 5px; left: 1px; height: 2px; background: var(--hue); width: var(--at); }
+.track b { position: absolute; top: 2px; width: 8px; height: 8px; border-radius: 50%; left: calc(var(--at) - 1px); background: var(--hue); }
+.backlog::before { background: none; border-top: 2px dotted var(--soft); height: 0; }
+.backlog b { display: none; }
+.todo { --at: 1px; --hue: var(--soft); }
+.in_progress { --at: 9px; --hue: var(--amber); }
+.in_review { --at: 15px; --hue: #7a6bb0; }
+.done { --at: 19px; --hue: var(--teal); }
+.canceled { --at: 9px; --hue: var(--soft); }
+.canceled b { width: 2px; height: 12px; top: 0; left: 12px; border-radius: 1px; transform: rotate(35deg); }
+.canceled i { width: 24px; }
+
+/* Priority: a stack of notches, with urgent filled in. */
+.prio { display: inline-flex; flex-direction: column-reverse; gap: 2px; width: 12px; flex: none; }
+.prio i { height: 2px; background: var(--rule); border-radius: 1px; }
+.prio.low i:nth-child(-n+1), .prio.medium i:nth-child(-n+2), .prio.high i { background: var(--ink); }
+.prio.urgent i { background: var(--clay); height: 3px; }
+
+.lane { flex: 1 0 236px; max-width: 340px; display: flex; flex-direction: column; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; min-height: 0; }
+.lane > h2 { display: flex; align-items: center; gap: 10px; margin: 0; padding: 10px 12px; font-size: 13px; }
+.lane > div { flex: 1; overflow: auto; padding: 0 8px 8px; }
+.lane.over { border-color: var(--teal); background: var(--teal-wash); }
+.card { padding: 9px 10px; margin-bottom: 7px; background: var(--ground); border: 1px solid transparent; border-radius: 7px; cursor: grab; }
+.card:hover { border-color: var(--rule); }
+.card.cursor { border-color: var(--teal); }
+.card .top { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.card .top .who { margin-left: auto; }
+.card .name { white-space: normal; overflow-wrap: anywhere; }
+.card .meta { flex-wrap: wrap; margin-top: 6px; }
+.empty { padding: 56px 24px; text-align: center; color: var(--soft); }
+.empty p { margin: 0 0 14px; }
+
+#panel { width: min(560px, 48vw); flex: none; overflow: auto; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 20px 28px; }
+.phead { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.title { width: 100%; border: 1px solid transparent; background: none; font-size: 20px; font-weight: 650; line-height: 1.3; padding: 4px 6px; margin-left: -7px; min-height: 0; resize: none; overflow: hidden; }
+.title:hover { border-color: var(--rule); }
+.props { display: grid; grid-template-columns: 84px 1fr; gap: 2px 8px; margin: 10px 0 16px; align-items: center; }
+.props dt { color: var(--soft); font-size: 13px; }
+.props dd { margin: 0; min-width: 0; }
+.prop { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; min-height: 30px; padding: 3px 8px; border-radius: 6px; }
+.prop:hover { background: var(--teal-wash); }
+.faint { color: var(--soft); }
+.md { overflow-wrap: anywhere; }
+.md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+.md h1, .md h2, .md h3 { font-size: 16px; margin: 16px 0 6px; }
+.md pre { background: var(--ground); padding: 10px; border-radius: 6px; overflow: auto; font: 12.5px/1.5 var(--mono); }
+.md code { font: 12.5px var(--mono); background: var(--ground); padding: 1px 4px; border-radius: 3px; }
+.md pre code { background: none; padding: 0; }
+.md blockquote { margin: 8px 0; padding-left: 12px; border-left: 2px solid var(--rule); color: var(--soft); }
+.md ul, .md ol { padding-left: 22px; }
+a { color: var(--teal); }
+.desc { padding: 6px; margin: 0 -7px; border: 1px solid transparent; border-radius: 6px; min-height: 40px; cursor: text; }
+.desc:hover { border-color: var(--rule); }
+.sec { margin-top: 22px; }
+.sec > h3 .count { font-weight: 400; }
+.sec > h3 { display: flex; align-items: center; margin: 0 0 6px; font-size: 13px; }
+.link { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.link button.go { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: center; }
+.link button.go:hover .name { color: var(--teal); }
+.x { color: var(--soft); padding: 0 5px; } .x:hover { color: var(--clay); }
+.note { padding: 10px 12px; margin: 8px 0; background: var(--ground); border-radius: 8px; }
+.note header { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; font-size: 12px; color: var(--soft); }
+.note header strong { color: var(--ink); font-size: 13px; }
+.event { font-size: 12.5px; color: var(--soft); padding: 3px 0; }
+.event strong { color: var(--ink); font-weight: 600; }
+.actions { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
+
+dialog { border: 1px solid var(--rule); border-radius: 12px; background: var(--sheet); color: var(--ink); padding: 18px; width: min(600px, calc(100vw - 24px)); max-height: 84vh; box-shadow: var(--shadow); }
+dialog::backdrop { background: #0a1a1966; }
+dialog h2 { margin: 0 0 12px; font-size: 16px; }
+dialog.menu { padding: 0; width: min(440px, calc(100vw - 24px)); margin-top: 12vh; overflow: hidden; }
+dialog.menu input { width: 100%; border: 0; border-bottom: 1px solid var(--rule); border-radius: 0; padding: 13px 16px; outline: none; }
+.opts { max-height: 50vh; overflow: auto; padding: 6px; }
+.opt { display: flex; gap: 10px; align-items: center; width: 100%; padding: 7px 10px; border-radius: 6px; }
+.opt.at { background: var(--teal-wash); }
+.opt .hint { margin-left: auto; color: var(--soft); font-size: 12px; }
+.form { display: grid; gap: 10px; }
+.form .big { font-size: 17px; font-weight: 600; }
+.picks { display: flex; flex-wrap: wrap; gap: 6px; }
+.picks .btn { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; font-size: 13px; }
+kbd { font: 11px var(--mono); border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4px; padding: 1px 6px; }
+.keys { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 24px; }
+.keys div { display: flex; justify-content: space-between; }
+.manage { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.manage h3 { margin: 0 0 6px; font-size: 13px; }
+.manage form { display: flex; gap: 6px; margin-top: 6px; } .manage form input { min-width: 0; flex: 1; padding: 4px 8px; }
+.manage form input.key { flex: 0 0 62px; }
+#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: 90vw; padding: 10px 16px; border-radius: 8px; background: var(--ink); color: var(--ground); box-shadow: var(--shadow); z-index: 20; }
+@media (max-width: 860px) {
+  #panel { position: fixed; inset: 0; width: auto; border-radius: 0; z-index: 5; }
+  .row .meta { display: none; }
+  .manage, .keys { grid-template-columns: 1fr; }
+}
+"###
+
+const PAGE_JS: str = r###"
+'use strict'
+const STATUS = { backlog: 'Backlog', todo: 'To do', in_progress: 'In progress', in_review: 'In review', done: 'Done', canceled: 'Canceled' }
+const PRIORITY = { none: 'No priority', urgent: 'Urgent', high: 'High', medium: 'Medium', low: 'Low' }
+const RANK = { urgent: 0, high: 1, medium: 2, low: 3, none: 4 }
+const RELATION = { blocks: 'Blocks', blocked_by: 'Blocked by', related: 'Related to', duplicate_of: 'Duplicate of', duplicated_by: 'Duplicated by' }
+const LIST_ORDER = ['in_review', 'in_progress', 'todo', 'backlog', 'done', 'canceled']
+const FINISHED = new Set(['done', 'canceled'])
+const $ = (id) => document.getElementById(id)
+
+let ws = null, detail = null, cursor = null, dragging = null, drafts = {}
+const view = Object.assign({ board: false, sort: 'manual', team: '', project: '', assignee: '', label: '', priority: '', show: 'active' }, load('ptrack.view'))
+let query = ''
+
+function load(key) { try { return JSON.parse(localStorage.getItem(key)) || {} } catch { return {} } }
+function save() { try { localStorage.setItem('ptrack.view', JSON.stringify(view)) } catch {} }
+
+/** Builds an element. Strings become text nodes, so data can never turn into markup. */
+function h(tag, props, ...kids) {
+  const [name, ...classes] = tag.split('.')
+  const el = document.createElement(name || 'div')
+  if (classes.length) el.className = classes.join(' ')
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v)
+    else if (k === 'value') el.value = v
+    else if (k === 'color') el.style.setProperty('--c', v)
+    else el.setAttribute(k, v === true ? '' : v)
+  }
+  for (const kid of kids.flat(3)) if (kid !== null && kid !== undefined && kid !== false) el.append(kid)
+  return el
+}
+
+let toastTimer = 0
+function toast(text) {
+  $('toast').textContent = text
+  $('toast').hidden = false
+  // A modal dialog covers the page, so move the message inside the open one.
+  const open = [...document.querySelectorAll('dialog[open]')].pop()
+  ;(open || document.body).append($('toast'))
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { $('toast').hidden = true; document.body.append($('toast')) }, 4000)
+}
+
+async function api(method, path, body) {
+  let res
+  try {
+    res = await fetch('/api/' + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined })
+  } catch { throw new Error("Can't reach ptrack. Is it still running?") }
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || 'Something went wrong.')
+  return data
+}
+
+/** Runs a change, then reloads. Reports a failure instead of throwing, and says whether it worked. */
+async function act(work) {
+  try { await work(); await refresh(); return true } catch (e) { toast(e.message); await refresh().catch(() => {}); return false }
+}
+
+async function refresh() {
+  ws = await api('GET', 'workspace')
+  if (detail) {
+    try { detail = await api('GET', 'issues/' + detail.issue.identifier) } catch { closeIssue() }
+  }
+  render()
+}
+
+const patch = (id, changes) => act(() => api('PATCH', 'issues/' + id, changes))
+const issue = (id) => ws.issues.find((i) => i.identifier === id)
+const colorOf = (list, name) => (list.find((x) => x.name === name) || {}).color
+
+// ---- Small pieces ----
+
+const track = (s) => h('span.track.' + s, { title: STATUS[s], role: 'img', 'aria-label': STATUS[s] }, h('i'), h('b'))
+const prio = (p) => h('span.prio.' + p, { title: PRIORITY[p], role: 'img', 'aria-label': PRIORITY[p] }, h('i'), h('i'), h('i'))
+function who(name) {
+  if (!name) return h('span.who.none', { title: 'Unassigned' })
+  return h('span.who', { title: name, color: colorOf(ws.users, name) }, name.split(/\s+/).map((w) => [...w][0]).slice(0, 2).join('').toUpperCase())
+}
+const tag = (name) => h('span.tag', { color: colorOf(ws.labels, name) }, name)
+const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10) }
+function due(i) {
+  if (!i.due_date) return null
+  const text = new Date(i.due_date + 'T00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  return h(i.due_date < today() && !FINISHED.has(i.status) ? 'span.late' : 'span', { title: 'Due ' + i.due_date }, 'Due ' + text)
+}
+function ago(stamp) {
+  const s = (Date.now() - new Date(stamp)) / 1000
+  const text = s < 60 ? 'just now' : s < 3600 ? Math.floor(s / 60) + 'm ago' : s < 86400 ? Math.floor(s / 3600) + 'h ago' : s < 2592000 ? Math.floor(s / 86400) + 'd ago' : new Date(stamp).toLocaleDateString()
+  return h('time', { datetime: stamp, title: new Date(stamp).toLocaleString() }, text)
+}
+
+/** A small, safe Markdown subset, built from DOM nodes and never from HTML strings. */
+function markdown(text) {
+  const out = h('div.md')
+  const lines = text.replace(/\r/g, '').split('\n')
+  const special = /^(```|#{1,3} |> ?|\s*[-*] |\s*\d+[.)] )/
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    let m
+    if (!line.trim()) { i++; continue }
+    if (line.startsWith('```')) {
+      const code = []
+      for (i++; i < lines.length && !lines[i].startsWith('```'); i++) code.push(lines[i])
+      i++
+      out.append(h('pre', null, h('code', null, code.join('\n'))))
+    } else if ((m = /^(#{1,3}) (.*)/.exec(line))) {
+      out.append(h('h' + m[1].length, null, inline(m[2]))); i++
+    } else if (line.startsWith('>')) {
+      const quote = []
+      for (; i < lines.length && lines[i].startsWith('>'); i++) quote.push(lines[i].replace(/^> ?/, ''))
+      out.append(h('blockquote', null, inline(quote.join('\n'))))
+    } else if ((m = /^\s*([-*]|\d+[.)]) /.exec(line))) {
+      const ordered = /\d/.test(m[1]), item = ordered ? /^\s*\d+[.)] (.*)/ : /^\s*[-*] (.*)/
+      const list = h(ordered ? 'ol' : 'ul')
+      for (let hit; i < lines.length && (hit = item.exec(lines[i])); i++) {
+        const box = /^\[([ xX])\] (.*)/.exec(hit[1])
+        list.append(h('li', null, box ? [box[1] === ' ' ? '☐ ' : '☑ ', inline(box[2])] : inline(hit[1])))
+      }
+      out.append(list)
+    } else {
+      const para = [line]
+      for (i++; i < lines.length && lines[i].trim() && !special.test(lines[i]); i++) para.push(lines[i])
+      out.append(h('p', null, inline(para.join('\n'))))
+    }
+  }
+  return out
+}
+function inline(text) {
+  const out = []
+  const re = /`([^`]+)`|\*\*(.+?)\*\*|\*([^*\s][^*]*)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>)]+)|\b([A-Z][A-Z0-9]*-\d+)\b|(\n)/g
+  let last = 0
+  for (let m; (m = re.exec(text)); last = re.lastIndex) {
+    out.push(text.slice(last, m.index))
+    if (m[1]) out.push(h('code', null, m[1]))
+    else if (m[2]) out.push(h('strong', null, inline(m[2])))
+    else if (m[3]) out.push(h('em', null, inline(m[3])))
+    else if (m[4] || m[6]) out.push(h('a', { href: m[5] || m[6], target: '_blank', rel: 'noopener noreferrer' }, m[4] || m[6]))
+    else if (m[7]) out.push(issue(m[7]) ? h('a', { href: '/issue/' + m[7], onclick: (e) => { e.preventDefault(); e.stopPropagation(); openIssue(m[7]) } }, m[7]) : m[7])
+    else out.push(h('br'))
+  }
+  out.push(text.slice(last))
+  return out
+}
+
+// ---- List and board ----
+
+function visible() {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  const found = ws.issues.filter((i) =>
+    (view.show === 'all' || view.board || words.length || !FINISHED.has(i.status)) &&
+    (!view.team || i.team === view.team) && (!view.project || (view.project === '-' ? !i.project : i.project === view.project)) &&
+    (!view.assignee || (view.assignee === '-' ? !i.assignee : i.assignee === view.assignee)) &&
+    (!view.label || i.labels.includes(view.label)) && (!view.priority || i.priority === view.priority) &&
+    words.every((w) => (i.identifier + ' ' + i.title + ' ' + i.description).toLowerCase().includes(w)))
+  const by = {
+    priority: (a, b) => RANK[a.priority] - RANK[b.priority],
+    updated: (a, b) => b.updated_at.localeCompare(a.updated_at),
+    due: (a, b) => (a.due_date || '9999').localeCompare(b.due_date || '9999'),
+  }[view.sort]
+  return by ? found.sort((a, b) => by(a, b) || a.sort_order - b.sort_order) : found
+}
+const groups = () => {
+  const all = visible()
+  const order = view.board ? Object.keys(STATUS) : LIST_ORDER
+  return order.map((s) => [s, all.filter((i) => i.status === s)])
+}
+const shown = () => groups().flatMap(([, list]) => list)
+
+function facts(i) {
+  return [
+    i.blocked_by > 0 && !FINISHED.has(i.status) && h('span.blocked', { title: 'Waiting on ' + i.blocked_by + ' unfinished issue(s)' }, 'Blocked'),
+    i.children > 0 && h('span', { title: 'Sub-issues finished' }, i.children_done + '/' + i.children),
+    i.labels.map(tag),
+    i.project && h('span', null, i.project),
+    i.estimate !== null && h('span', { title: 'Estimate' }, i.estimate + ' pt'),
+    due(i),
+  ]
+}
+
+function drag(i) {
+  return {
+    draggable: 'true',
+    ondragstart: (e) => { dragging = i.identifier; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', i.identifier) },
+    ondragend: () => { dragging = null; document.querySelectorAll('.over').forEach((x) => x.classList.remove('over')) },
+  }
+}
+/** Drops into a status group, just above the item under the pointer, or at the end. */
+function dropZone(el, status, list) {
+  el.addEventListener('dragover', (e) => { if (dragging) { e.preventDefault(); el.classList.add('over') } })
+  el.addEventListener('dragleave', (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove('over') })
+  el.addEventListener('drop', (e) => {
+    e.preventDefault()
+    if (!dragging) return
+    const id = dragging, rest = list.filter((i) => i.identifier !== id)
+    const over = e.target.closest('[data-id]')
+    let at = over ? rest.findIndex((i) => i.identifier === over.dataset.id) : -1
+    if (at < 0) at = rest.length
+    const changes = { status }
+    if (view.sort === 'manual') {
+      const a = rest[at - 1], b = rest[at]
+      changes.sort_order = a && b ? (a.sort_order + b.sort_order) / 2 : a ? a.sort_order + 1 : b ? b.sort_order - 1 : 0
+    }
+    patch(id, changes)
+  })
+}
+
+function render() {
+  if (!ws) return
+  renderBar(); renderFilters()
+  const all = groups(), box = $('issues'), flat = all.flatMap(([, l]) => l)
+  const top = box.scrollTop, lanes = [...box.querySelectorAll('.lane > div')].map((l) => l.scrollTop), left = box.scrollLeft
+  if (cursor && !flat.some((i) => i.identifier === cursor)) cursor = null
+  box.className = view.board ? 'board' : ''
+  if (view.board) box.replaceChildren(...all.map(([s, list]) => {
+    const lane = h('section.lane', { 'aria-label': STATUS[s] }, heading(s, list), h('div', null, list.map(card)))
+    dropZone(lane, s, list)
+    return lane
+  }))
+  else if (!flat.length) box.replaceChildren(emptyState())
+  else box.replaceChildren(...all.filter(([, list]) => list.length).map(([s, list]) => {
+    const group = h('section.group', { 'aria-label': STATUS[s] }, heading(s, list), list.map(row))
+    dropZone(group, s, list)
+    return group
+  }))
+  box.scrollTop = top; box.scrollLeft = left
+  box.querySelectorAll('.lane > div').forEach((l, n) => { l.scrollTop = lanes[n] || 0 })
+  renderPanel()
+}
+const heading = (s, list) => h('h2', null, track(s), STATUS[s], h('span.count', null, String(list.length)), h('button.add', { title: 'New issue in ' + STATUS[s], 'aria-label': 'New issue in ' + STATUS[s], onclick: () => compose({ status: s }) }, '+'))
+const pick = (i) => () => openIssue(i.identifier)
+const mark = (i) => (i.identifier === cursor ? '.cursor' : '') + (FINISHED.has(i.status) ? '.finished' : '')
+const small = (i, fn, kid, label) => h('button', { 'aria-label': label, onclick: (e) => { e.stopPropagation(); fn(i) } }, kid)
+const row = (i) => h('div.row' + mark(i), { 'data-id': i.identifier, onclick: pick(i), ...drag(i) },
+  small(i, choosePriority, prio(i.priority), 'Priority: ' + PRIORITY[i.priority]), h('span.id', null, i.identifier), small(i, chooseStatus, track(i.status), 'Status: ' + STATUS[i.status]),
+  h('span.name', { title: i.title }, i.title), h('span.meta', null, facts(i)), small(i, chooseAssignee, who(i.assignee), 'Assignee: ' + (i.assignee || 'nobody')))
+const card = (i) => h('div.card' + mark(i), { 'data-id': i.identifier, onclick: pick(i), ...drag(i) },
+  h('div.top', null, prio(i.priority), h('span.id', null, i.identifier), who(i.assignee)), h('div.name', null, i.title), h('div.meta', null, facts(i)))
+function emptyState() {
+  if (!ws.issues.length) return h('div.empty', null, h('p', null, 'Nothing tracked yet. Write down the first thing you need to do.'), h('button.btn.main', { onclick: () => compose() }, 'New issue'))
+  return h('div.empty', null, h('p', null, 'No issues match. Finished issues are hidden unless you show them.'), h('button.btn', { onclick: clearFilters }, 'Show everything'))
+}
+function clearFilters() {
+  Object.assign(view, { team: '', project: '', assignee: '', label: '', priority: '', show: 'all' }); query = ''
+  if ($('search')) $('search').value = ''
+  save(); render()
+}
+
+function renderBar() {
+  const bar = $('bar')
+  if (!bar.firstChild) bar.append(
+    h('div.brand', null, h('img', { src: '/favicon.svg', alt: '' }), 'ptrack'),
+    h('input', { id: 'search', type: 'search', placeholder: 'Search issues  ( / )', 'aria-label': 'Search issues', oninput: (e) => { query = e.target.value; render() } }),
+    h('div.gap'),
+    h('div.seg', { id: 'seg' }),
+    h('button.btn', { onclick: commands, title: 'Commands (Ctrl+K or Cmd+K)' }, 'Commands'),
+    h('button.btn', { onclick: manage }, 'Set up'),
+    h('button.btn.main', { onclick: () => compose(), title: 'New issue (C)' }, 'New issue'))
+  $('seg').replaceChildren(...[['List', false], ['Board', true]].map(([name, on]) => h('button', { 'aria-pressed': String(view.board === on), onclick: () => setBoard(on) }, name)))
+}
+function setBoard(on) { view.board = on; save(); render() }
+
+function renderFilters() {
+  if ($('filters').contains(document.activeElement) && document.activeElement.tagName === 'SELECT' && !renderFilters.force) return
+  renderFilters.force = false
+  const menu = (key, label, options) => {
+    if (view[key] && !options.some(([v]) => v === view[key])) view[key] = ''
+    const el = h('select' + (view[key] ? '.on' : ''), { 'aria-label': label, onchange: (e) => { view[key] = e.target.value; save(); renderFilters.force = true; render() } }, h('option', { value: '' }, label), options.map(([v, t]) => h('option', { value: v }, t)))
+    el.value = view[key]
+    return el
+  }
+  const names = (list) => list.map((x) => [x.name, x.name])
+  const plain = (key, label, options) => h('select', { 'aria-label': label, onchange: (e) => { view[key] = e.target.value; save(); renderFilters.force = true; render() } }, options.map(([v, t]) => h('option', { value: v, selected: view[key] === v }, t)))
+  const n = visible().length
+  $('filters').replaceChildren(
+    ws.teams.length > 1 ? menu('team', 'Any team', ws.teams.map((t) => [t.key, t.name])) : '',
+    menu('project', 'Any project', [['-', 'No project'], ...names(ws.projects)]),
+    menu('assignee', 'Anyone', [['-', 'Unassigned'], ...names(ws.users)]),
+    menu('label', 'Any label', names(ws.labels)),
+    menu('priority', 'Any priority', Object.entries(PRIORITY)),
+    view.board ? '' : plain('show', 'Which issues', [['active', 'Unfinished only'], ['all', 'Include finished']]),
+    plain('sort', 'Order', [['manual', 'My order'], ['priority', 'By priority'], ['updated', 'Recently changed'], ['due', 'By due date']]),
+    h('span.count', null, n === 1 ? '1 issue' : n + ' issues'))
+}
+
+// ---- Issue panel ----
+
+async function openIssue(id, push = true) {
+  try { detail = await api('GET', 'issues/' + id) } catch (e) { toast(e.message); return }
+  cursor = detail.issue.identifier
+  if (push && location.pathname !== '/issue/' + cursor) history.pushState(null, '', '/issue/' + cursor)
+  render(); $('panel').scrollTop = 0
+}
+function closeIssue(push = true) {
+  detail = null
+  if (push && location.pathname !== '/') history.pushState(null, '', '/')
+  document.title = 'ptrack'
+  render()
+}
+addEventListener('popstate', route)
+function route() {
+  const m = /^\/issue\/(.+)$/.exec(location.pathname)
+  if (m) openIssue(decodeURIComponent(m[1]), false); else closeIssue(false)
+}
+
+/** Rebuilding the panel would drop text being typed, so drafts are kept and focus is restored. */
+function renderPanel() {
+  const panel = $('panel')
+  panel.hidden = !detail
+  if (!detail) { panel.replaceChildren(); panel.dataset.id = ''; return }
+  const i = detail.issue, same = panel.dataset.id === i.identifier
+  if (!same) drafts = {}
+  const active = document.activeElement, field = same && panel.contains(active) ? active.dataset.field : null
+  const range = field && [active.selectionStart, active.selectionEnd], top = panel.scrollTop
+  panel.dataset.id = i.identifier
+  document.title = i.identifier + ' ' + i.title
+  const prop = (name, value, fn) => [h('dt', null, name), h('dd', null, h('button.prop', { 'aria-label': 'Change ' + name.toLowerCase(), onclick: () => fn(i) }, value))]
+  const none = (text) => h('span.faint', null, text)
+  panel.replaceChildren(
+    h('div.phead', null, h('span.id', null, i.identifier), i.parent && h('button.count', { onclick: () => openIssue(i.parent) }, 'part of ' + i.parent), h('div.gap'),
+      h('button.btn', { onclick: () => copy(i.identifier) }, 'Copy ID'), h('button.btn.danger', { onclick: () => remove(i) }, 'Delete'), h('button.btn', { onclick: () => closeIssue(), 'aria-label': 'Close issue' }, 'Close')),
+    titleBox(i),
+    h('dl.props', null,
+      prop('Status', [track(i.status), STATUS[i.status]], chooseStatus), prop('Priority', [prio(i.priority), PRIORITY[i.priority]], choosePriority),
+      prop('Assignee', i.assignee ? [who(i.assignee), i.assignee] : none('Nobody'), chooseAssignee), prop('Labels', i.labels.length ? i.labels.map(tag) : none('None'), chooseLabels),
+      prop('Project', i.project || none('None'), chooseProject), prop('Parent', i.parent || none('None'), chooseParent),
+      prop('Estimate', i.estimate === null ? none('None') : i.estimate + ' points', chooseEstimate), prop('Due', i.due_date ? due(i) : none('No date'), chooseDue)),
+    description(i),
+    h('section.sec', null, h('h3', null, 'Sub-issues', i.children > 0 && h('span.count', null, '\u00a0' + i.children_done + ' of ' + i.children + ' finished'), h('button.add', { 'aria-label': 'Add sub-issue', title: 'Add sub-issue', onclick: () => compose({ parent: i.identifier, project: i.project, team: i.team }) }, '+')),
+      detail.children.map((c) => link(c))),
+    h('section.sec', null, h('h3', null, 'Links', h('button.add', { 'aria-label': 'Link an issue', title: 'Link an issue', onclick: () => chooseLink(i) }, '+')),
+      detail.relations.map((r) => link(r, RELATION[r.kind], () => act(() => api('DELETE', 'relations/' + r.id))))),
+    h('section.sec', null, h('h3', null, 'Comments and history'), timeline(), commentBox(i)))
+  if (field) {
+    const el = panel.querySelector('[data-field="' + field + '"]')
+    if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(...range) } catch {} }
+  }
+  panel.scrollTop = same ? top : 0
+  panel.querySelectorAll('textarea.title').forEach(grow)
+}
+function grow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 2 + 'px' }
+function titleBox(i) {
+  const commit = async (el) => {
+    const text = el.value.trim()
+    delete drafts.title
+    if (text && text !== i.title) await patch(i.identifier, { title: text }); else el.value = i.title
+  }
+  return h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: drafts.title ?? i.title,
+    oninput: (e) => { drafts.title = e.target.value; grow(e.target) }, onblur: (e) => { if (e.target.isConnected && drafts.title !== undefined) commit(e.target) },
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur() } if (e.key === 'Escape') { e.stopPropagation(); delete drafts.title; e.target.value = i.title; e.target.blur() } } })
+}
+function editor(key, start, label, onsave, oncancel) {
+  const box = h('textarea', { 'data-field': key, 'aria-label': label, rows: 6, value: drafts[key] ?? start, oninput: (e) => { drafts[key] = e.target.value },
+    onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
+  const submit = async () => { const text = box.value; if (await onsave(text)) { delete drafts[key]; render() } }
+  const cancel = () => { delete drafts[key]; oncancel ? oncancel() : render() }
+  return h('div', null, box, h('div.actions', null, h('button.btn.main', { onclick: submit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel'), h('span.count', null, 'Markdown works here')))
+}
+function description(i) {
+  if (drafts.description !== undefined) return editor('description', i.description, 'Description', (text) => patch(i.identifier, { description: text }))
+  const edit = () => { drafts.description = i.description; render(); $('panel').querySelector('[data-field=description]').focus() }
+  return h('div.desc', { tabindex: 0, role: 'button', 'aria-label': 'Edit description', onclick: (e) => { if (!e.target.closest('a') && !String(getSelection())) edit() }, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) { e.preventDefault(); edit() } } },
+    i.description ? markdown(i.description) : h('span.faint', null, 'Add a description'))
+}
+const link = (i, label, ondelete) => h('div.link', null, label && h('span.count', null, label), h('button.go', { onclick: () => openIssue(i.identifier) }, track(i.status), h('span.id', null, i.identifier), h('span.name', null, i.title)), ondelete && h('button.x', { 'aria-label': 'Remove link to ' + i.identifier, onclick: ondelete }, '×'))
+function timeline() {
+  const items = [...detail.comments.map((c) => [c.created_at, note(c)]), ...detail.activity.map((a) => [a.created_at, h('div.event', null, h('strong', null, a.actor), ' ', sentence(a), ' · ', ago(a.created_at))])]
+  return items.sort((a, b) => a[0].localeCompare(b[0])).map((x) => x[1])
+}
+function note(c) {
+  const key = 'comment' + c.id
+  if (drafts[key] !== undefined) return editor(key, c.body, 'Edit comment', (text) => act(() => api('PATCH', 'comments/' + c.id, { body: text })))
+  return h('article.note', null, h('header', null, h('strong', null, c.author), ago(c.created_at), c.updated_at !== c.created_at && 'edited', h('div.gap'),
+    h('button.x', { onclick: () => { drafts[key] = c.body; render(); $('panel').querySelector('[data-field=' + key + ']').focus() } }, 'Edit'),
+    h('button.x', { onclick: () => { if (confirm('Delete this comment?')) act(() => api('DELETE', 'comments/' + c.id)) } }, 'Delete')), markdown(c.body))
+}
+function sentence(a) {
+  const say = (v) => STATUS[v] || PRIORITY[v] || v
+  if (a.field === 'created') return 'created this issue'
+  if (a.field === 'description') return 'edited the description'
+  if (a.field === 'title') return 'renamed this from “' + a.old_value + '”'
+  if (RELATION[a.field]) return 'added a link: ' + RELATION[a.field].toLowerCase() + ' ' + a.new_value
+  const name = a.field.replace('_', ' ')
+  if (a.new_value === null) return 'cleared the ' + name + ' (was ' + say(a.old_value) + ')'
+  return a.old_value === null ? 'set the ' + name + ' to ' + say(a.new_value) : 'changed the ' + name + ' from ' + say(a.old_value) + ' to ' + say(a.new_value)
+}
+function commentBox(i) {
+  const box = h('textarea', { 'data-field': 'new', placeholder: 'Write a comment', 'aria-label': 'Write a comment', value: drafts.new ?? '', oninput: (e) => { drafts.new = e.target.value },
+    onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send() } } })
+  const send = async () => {
+    const text = box.value
+    if (!text.trim()) return
+    if (await act(async () => { await api('POST', 'issues/' + i.identifier + '/comments', { body: text }); delete drafts.new; box.value = '' })) $('panel').scrollTop = $('panel').scrollHeight
+  }
+  return h('div', null, box, h('div.actions', null, h('button.btn', { onclick: send }, 'Comment')))
+}
+async function copy(text) { try { await navigator.clipboard.writeText(text); toast('Copied ' + text) } catch { toast("The browser didn't allow copying.") } }
+function remove(i) {
+  if (!confirm('Delete ' + i.identifier + ' for good, with its comments and history?')) return
+  act(async () => { await api('DELETE', 'issues/' + i.identifier); if (detail && detail.issue.identifier === i.identifier) closeIssue() })
+}
+
+// ---- Dialogs ----
+
+function dialog(kind, ...kids) {
+  const back = document.activeElement
+  const el = h('dialog' + kind, { onclose: () => { if ($('toast').parentNode === el) document.body.append($('toast')); el.remove(); if (back && back.isConnected) back.focus({ preventScroll: true }) }, onmousedown: (e) => { if (e.target === el) { const r = el.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) el.close() } } }, ...kids)
+  document.body.append(el); el.showModal()
+  return el
+}
+/**
+ * A searchable menu. Options are { text, icon, hint, on, run }. With `multi` it stays open and
+ * toggles. `free(text)` can offer one more option built from what was typed.
+ */
+function menu(placeholder, options, { multi = false, free = null, done = null } = {}) {
+  let at = Math.max(0, options.findIndex((o) => o.on)), list = options
+  const box = h('div.opts', { role: 'listbox' })
+  const input = h('input', { placeholder, 'aria-label': placeholder, oninput: () => { at = 0; draw() } })
+  const el = dialog('.menu', input, box)
+  if (multi) el.addEventListener('close', () => done(options.filter((o) => o.on)))
+  const choose = async (o) => {
+    if (!o) return
+    if (!multi) { el.close(); o.run(); return }
+    if (o.make) { const made = await o.make(); if (!made) return; options.push(made); input.value = '' } else o.on = !o.on
+    draw()
+  }
+  function draw() {
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean)
+    list = options.filter((o) => words.every((w) => o.text.toLowerCase().includes(w))).slice(0, 60)
+    const extra = free && input.value.trim() && free(input.value.trim())
+    if (extra) list = [...list, extra]
+    at = Math.min(at, Math.max(0, list.length - 1))
+    box.replaceChildren(...(list.length ? list.map((o, n) => h('button.opt' + (n === at ? '.at' : ''), { role: 'option', tabindex: -1, 'aria-selected': String(n === at), onclick: () => choose(o), onmousemove: () => { if (at !== n) { at = n; [...box.children].forEach((c, k) => c.classList.toggle('at', k === at)) } } }, o.icon, h('span', null, o.text), h('span.hint', null, o.on ? '✓' : o.hint || ''))) : [h('div.opt.faint', null, 'Nothing matches')]))
+    if (box.children[at]) box.children[at].scrollIntoView({ block: 'nearest' })
+  }
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); at = (at + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % (list.length || 1); draw() }
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); choose(list[at]) }
+  })
+  draw(); input.focus()
+}
+
+/** Each chooser takes an issue, or a draft with its own `set` function while composing. */
+const setter = (i) => i.set || ((changes) => patch(i.identifier, changes))
+const chooseStatus = (i) => menu('Set status', Object.entries(STATUS).map(([v, text]) => ({ text, icon: track(v), on: i.status === v, run: () => setter(i)({ status: v }) })))
+const choosePriority = (i) => menu('Set priority', Object.entries(PRIORITY).map(([v, text]) => ({ text, icon: prio(v), on: i.priority === v, run: () => setter(i)({ priority: v }) })))
+function chooseNamed(i, key, path, list, blank, icon) {
+  const make = (name) => list.some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : { text: 'Create “' + name + '”', run: async () => { if (await act(() => api('POST', path, { name }))) setter(i)({ [key]: name }) } }
+  menu('Find or create', [{ text: blank, icon: icon && icon(null), on: !i[key], run: () => setter(i)({ [key]: null }) }, ...list.map((x) => ({ text: x.name, icon: icon && icon(x.name), on: i[key] === x.name, run: () => setter(i)({ [key]: x.name }) }))], { free: make })
+}
+const chooseAssignee = (i) => chooseNamed(i, 'assignee', 'users', ws.users, 'Nobody', who)
+const chooseProject = (i) => chooseNamed(i, 'project', 'projects', ws.projects, 'No project')
+function chooseLabels(i) {
+  const option = (x, on) => ({ text: x.name, icon: h('span.tag', { color: x.color }), on })
+  menu('Find or create labels, then press Escape', ws.labels.map((x) => option(x, i.labels.includes(x.name))), {
+    multi: true,
+    free: (name) => ws.labels.some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : { text: 'Create “' + name + '”', make: async () => { let made; await act(async () => { made = await api('POST', 'labels', { name }) }); return made && option(made, true) } },
+    done: (picked) => { const names = picked.map((o) => o.text); if (names.slice().sort().join('\n') !== i.labels.slice().sort().join('\n')) setter(i)({ labels: names }) },
+  })
+}
+const issueOptions = (i, run) => ws.issues.filter((o) => o.identifier !== i.identifier).map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), on: false, run: () => run(o.identifier) }))
+const chooseParent = (i) => menu('Choose a parent issue', [{ text: 'No parent', on: !i.parent, run: () => setter(i)({ parent: null }) }, ...issueOptions(i, (id) => setter(i)({ parent: id }))])
+const chooseLink = (i) => menu('How are they linked?', ['blocks', 'blocked_by', 'related', 'duplicate_of'].map((kind) => ({ text: RELATION[kind], run: () => menu(i.identifier + ' ' + RELATION[kind].toLowerCase() + '…', issueOptions(i, (id) => act(() => api('POST', 'issues/' + i.identifier + '/relations', { kind, issue: id })))) })))
+const chooseEstimate = (i) => menu('Points, or type a number', [{ text: 'No estimate', on: i.estimate === null, run: () => setter(i)({ estimate: null }) }, ...[1, 2, 3, 5, 8, 13].map((n) => ({ text: String(n), on: i.estimate === n, run: () => setter(i)({ estimate: n }) }))], { free: (t) => /^\d{1,4}$/.test(t) && ![1, 2, 3, 5, 8, 13].includes(+t) ? { text: t + ' points', run: () => setter(i)({ estimate: +t }) } : null })
+function chooseDue(i) {
+  const input = h('input', { type: 'date', 'aria-label': 'Due date', value: i.due_date || '' })
+  const el = dialog('', h('h2', null, 'Due date'), h('form.form', { onsubmit: (e) => { e.preventDefault(); el.close(); setter(i)({ due_date: input.value || null }) } }, input, h('div.actions', null, h('button.btn.main', null, 'Save'), h('button.btn', { type: 'button', onclick: () => { el.close(); setter(i)({ due_date: null }) } }, 'No date'))))
+  input.focus()
+}
+
+function compose(start = {}) {
+  if (!ws.teams.length) { toast('Create a team first.'); manage(); return }
+  const own = (key) => (view[key] && view[key] !== '-' ? view[key] : null)
+  const d = Object.assign({ team: view.team || ws.teams[0].key, status: 'todo', priority: view.priority || 'none', assignee: own('assignee'), project: own('project'), labels: view.label ? [view.label] : [], parent: null, estimate: null, due_date: null }, start)
+  d.set = (changes) => { Object.assign(d, changes); draw() }
+  const title = h('input.big', { placeholder: 'What needs doing?', 'aria-label': 'Title', maxlength: 500, required: true })
+  const text = h('textarea', { placeholder: 'Details, in Markdown', 'aria-label': 'Description', rows: 5, onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); form.requestSubmit() } } })
+  const picks = h('div.picks')
+  const btn = (kids, fn) => h('button.btn', { type: 'button', onclick: () => fn(d) }, kids)
+  function draw() {
+    picks.replaceChildren(
+      ws.teams.length > 1 ? btn(d.team, () => menu('Choose a team', ws.teams.map((t) => ({ text: t.name, hint: t.key, on: t.key === d.team, run: () => d.set({ team: t.key }) })))) : '',
+      btn([track(d.status), STATUS[d.status]], chooseStatus), btn([prio(d.priority), PRIORITY[d.priority]], choosePriority), btn([who(d.assignee), d.assignee || 'Assignee'], chooseAssignee),
+      btn(d.labels.length ? d.labels.map(tag) : 'Labels', chooseLabels), btn(d.project || 'Project', chooseProject), btn(d.parent ? 'Part of ' + d.parent : 'Parent', chooseParent),
+      btn(d.estimate === null ? 'Estimate' : d.estimate + ' points', chooseEstimate), btn(d.due_date || 'Due date', chooseDue))
+  }
+  let busy = false
+  const form = h('form.form', { onsubmit: async (e) => {
+    e.preventDefault()
+    if (busy) return
+    busy = true
+    const { set, ...fields } = d
+    let made
+    const ok = await act(async () => { made = await api('POST', 'issues', { ...fields, title: title.value, description: text.value }) })
+    busy = false
+    if (ok) { el.close(); cursor = made.identifier; render(); toast('Created ' + made.identifier) }
+  } }, title, text, picks, h('div.actions', null, h('button.btn.main', null, 'Create issue'), h('button.btn', { type: 'button', onclick: () => el.close() }, 'Cancel')))
+  draw()
+  const el = dialog('', h('h2', null, d.parent ? 'New sub-issue of ' + d.parent : 'New issue'), form)
+  title.focus()
+}
+
+function manage() {
+  const box = h('div.manage')
+  const el = dialog('', h('h2', null, 'Set up'), box, h('div.actions', null, h('button.btn', { onclick: () => el.close() }, 'Done')))
+  const change = async (work) => { await act(work); draw() }
+  const section = (name, path, list, keyed) => {
+    const input = h('input', { placeholder: 'Add a ' + name.toLowerCase(), 'aria-label': name + ' name', required: true, maxlength: 80 })
+    const key = keyed && h('input.key', { placeholder: 'KEY', 'aria-label': 'Team key', required: true, maxlength: 6, pattern: '[A-Za-z]{1,6}', title: '1 to 6 letters' })
+    return h('section', null, h('h3', null, { Team: 'Teams', Person: 'People', Project: 'Projects', Label: 'Labels' }[name]),
+      list.map((x) => h('div.link', null, x.color ? h('span.tag', { color: x.color }, x.name) : h('span', null, x.key + ' ' + x.name), h('span.count', null, String(x.issues)), h('div.gap'),
+        h('button.x', { onclick: () => { const to = prompt('Rename ' + x.name + ' to:', x.name); if (to && to !== x.name) change(() => api('PATCH', path + '/' + x.id, { name: to })) } }, 'Rename'),
+        h('button.x', { onclick: () => { if (confirm('Delete ' + x.name + '?' + (x.issues && x.color ? ' It will be removed from ' + x.issues + ' issue(s).' : ''))) change(() => api('DELETE', path + '/' + x.id)) } }, 'Delete'))),
+      h('form', { onsubmit: (e) => { e.preventDefault(); change(() => api('POST', path, keyed ? { key: key.value, name: input.value } : { name: input.value })) } }, key, input, h('button.btn', null, 'Add')))
+  }
+  function draw() { box.replaceChildren(section('Team', 'teams', ws.teams, true), section('Person', 'users', ws.users), section('Project', 'projects', ws.projects), section('Label', 'labels', ws.labels)) }
+  draw()
+}
+
+const KEYS = [['C', 'New issue'], ['/', 'Search'], ['J / K', 'Move down / up'], ['Enter', 'Open issue'], ['S', 'Status'], ['P', 'Priority'], ['A', 'Assignee'], ['L', 'Labels'], ['B', 'Switch list and board'], ['Esc', 'Close'], ['⌘K / Ctrl K', 'Commands'], ['?', 'This help']]
+const help = () => dialog('', h('h2', null, 'Keyboard shortcuts'), h('div.keys', null, KEYS.map(([k, t]) => h('div', null, t, h('kbd', null, k)))))
+function commands() {
+  const i = cursor && issue(cursor)
+  const on = i ? [['Set status of ', chooseStatus, 'S'], ['Set priority of ', choosePriority, 'P'], ['Assign ', chooseAssignee, 'A'], ['Label ', chooseLabels, 'L'], ['Set project of ', chooseProject], ['Set due date of ', chooseDue], ['Link ', chooseLink]].map(([t, fn, hint]) => ({ text: t + i.identifier, hint, run: () => fn(i) })) : []
+  menu('Type a command or find an issue', [...on, { text: 'New issue', hint: 'C', run: () => compose() }, { text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }, { text: 'Clear filters and show everything', run: clearFilters }, { text: 'Set up teams, people, projects and labels', run: manage }, { text: 'Keyboard shortcuts', hint: '?', run: help },
+    ...ws.issues.map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), run: () => openIssue(o.identifier) }))])
+}
+
+addEventListener('keydown', (e) => {
+  if (!ws || e.isComposing) return
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); if (!document.querySelector('dialog[open]')) commands(); return }
+  if (document.querySelector('dialog[open]') || e.metaKey || e.ctrlKey || e.altKey) return
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)
+  if (e.key === 'Escape') { if (typing) e.target.blur(); else if (detail) closeIssue(); return }
+  if (typing) return
+  const list = shown(), at = list.findIndex((i) => i.identifier === cursor), i = cursor && issue(cursor)
+  const move = (n) => {
+    if (!list.length) return
+    cursor = list[Math.max(0, Math.min(list.length - 1, at < 0 ? 0 : at + n))].identifier
+    if (detail) openIssue(cursor); else render()
+    const el = document.querySelector('#issues .cursor'); if (el) el.scrollIntoView({ block: 'nearest' })
+  }
+  const keys = { c: () => compose(), '/': () => $('search').focus(), j: () => move(1), ArrowDown: () => move(1), k: () => move(-1), ArrowUp: () => move(-1), b: () => setBoard(!view.board), '?': help,
+    s: () => i && chooseStatus(i), p: () => i && choosePriority(i), a: () => i && chooseAssignee(i), l: () => i && chooseLabels(i) }
+  if (e.key === 'Enter' && i && !e.target.closest('button, a, [role=button]')) { e.preventDefault(); openIssue(cursor); return }
+  const run = keys[e.key]
+  if (run) { e.preventDefault(); run() }
+})
+
+/** Picks up changes made elsewhere, such as by an agent over MCP. */
+async function poll() {
+  if (document.hidden || dragging || !ws) return
+  try { if ((await api('GET', 'revision')).revision !== ws.revision) await refresh() } catch {}
+}
+setInterval(poll, 2000)
+document.addEventListener('visibilitychange', poll)
+refresh().then(route).catch((e) => toast(e.message))
+"###

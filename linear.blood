@@ -1,0 +1,386 @@
+/// Imports a Linear workspace through Linear's GraphQL API.
+///
+/// Everything is read first and then written in one transaction, so an import either happens
+/// completely or not at all. Linear ids are remembered: a later run adds what is new and leaves
+/// issues that were already imported as they are in ptrack.
+namespace ptrack
+
+/// Sends one GraphQL request body to Linear and returns the response body.
+pub service LinearApi {
+    fn send(body: str) -> str fails { Error }
+}
+
+/// Talks to Linear through `curl`, because Blood's own TLS is not audited yet. The key goes in on
+/// stdin, so it never shows up in the process list.
+pub layer LinearApi.Curl(key: str): LinearApi needs { std.sys.Process } {
+    fn send(body: str) -> str fails { Error } {
+        let cmd = std.sys.command("curl")
+        for a in ["-q", "--silent", "--show-error", "--proto", "=https", "--max-time", "120", "--retry", "4", "--config", "-", "https://api.linear.app/graphql"] {
+            std.sys.arg(mut cmd, a)
+        }
+        let config = "header = \"Content-Type: application/json\"\nheader = \"Authorization: $key\"\ndata-raw = \"${curl_quote(body)}\"\n"
+        let out = try {
+            let child = std.sys.spawn_stdin(cmd)?
+            // If curl exits early this write fails, and its stderr explains why.
+            let _ = (try child.write_all(config)).ok()
+            std.sys.PipeChild.close(move child)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Error.Storage { message: "Couldn't run curl, which the import needs: ${std.text.show(kind)}" }
+        }
+        if out.stdout.is_empty() { fail Error.Storage { message: "Couldn't reach Linear. ${out.stderr.trim()}" } }
+        out.stdout.clone()
+    }
+}
+
+priv fn curl_quote(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+}
+
+pub fn check_linear_key(raw: str) -> str fails { Error } {
+    let key = raw.trim()
+    let ok = !key.is_empty()
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        ok = ok && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
+    }
+    if !ok { fail invalid("Set LINEAR_API_KEY to a Linear personal API key. It starts with lin_api_.") }
+    key.clone()
+}
+
+@derive(std.Json)
+priv struct LinearRef { id: str }
+@derive(std.Json)
+priv struct LinearTeam { id: str, key: str, name: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LinearUser { id: str, name: str, display_name: str }
+@derive(std.Json)
+priv struct LinearProject { id: str, name: str, color: str }
+@derive(std.Json)
+priv struct LinearName { name: Option<str> = .None }
+@derive(std.Json)
+priv struct LinearLabel { id: str, name: str, color: str, parent: Option<LinearName> = .None }
+@derive(std.Json)
+priv struct LinearState { name: str, kind: str }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LinearIssue {
+    id: str
+    number: f64
+    title: str
+    description: Option<str> = .None
+    priority: f64
+    estimate: Option<f64> = .None
+    due_date: Option<str> = .None
+    sort_order: f64
+    created_at: str
+    updated_at: str
+    completed_at: Option<str> = .None
+    canceled_at: Option<str> = .None
+    trashed: Option<bool> = .None
+    label_ids: Vec<str>
+    team: LinearRef
+    state: LinearState
+    assignee: Option<LinearRef> = .None
+    creator: Option<LinearRef> = .None
+    project: Option<LinearRef> = .None
+    parent: Option<LinearRef> = .None
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LinearComment {
+    body: str
+    created_at: str
+    edited_at: Option<str> = .None
+    issue: Option<LinearRef> = .None
+    user: Option<LinearRef> = .None
+    external_user: Option<LinearName> = .None
+    bot_actor: Option<LinearName> = .None
+}
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LinearRelation { kind: str, issue: LinearRef, related_issue: LinearRef }
+@derive(std.Json)
+priv struct LinearAttachment { title: str, url: str, issue: LinearRef }
+
+/// Everything an import needs, already read from Linear.
+pub struct LinearData {
+    priv teams: Vec<LinearTeam>
+    priv users: Vec<LinearUser>
+    priv projects: Vec<LinearProject>
+    priv labels: Vec<LinearLabel>
+    priv issues: Vec<LinearIssue>
+    priv comments: Vec<LinearComment>
+    priv relations: Vec<LinearRelation>
+    priv attachments: Vec<LinearAttachment>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LinearPageInfo { has_next_page: bool, end_cursor: Option<str> = .None }
+@derive(std.Json)
+priv struct LinearVariables { after: Option<str> }
+@derive(std.Json)
+priv struct LinearRequest { query: str, variables: LinearVariables }
+
+/// The queries, in the order they run. Each names its connection `page`.
+pub const LINEAR_QUERIES: [(str, str); 8] = [
+    ("teams", "query($$after: String) { page: teams(first: 100, after: $$after, includeArchived: true) { nodes { id key name } pageInfo { hasNextPage endCursor } } }"),
+    ("people", "query($$after: String) { page: users(first: 100, after: $$after, includeArchived: true, includeDisabled: true) { nodes { id name displayName } pageInfo { hasNextPage endCursor } } }"),
+    ("projects", "query($$after: String) { page: projects(first: 100, after: $$after, includeArchived: true) { nodes { id name color } pageInfo { hasNextPage endCursor } } }"),
+    ("labels", "query($$after: String) { page: issueLabels(first: 100, after: $$after, includeArchived: true) { nodes { id name color parent { name } } pageInfo { hasNextPage endCursor } } }"),
+    ("issues", "query($$after: String) { page: issues(first: 100, after: $$after, includeArchived: true) { nodes { id number title description priority estimate dueDate sortOrder createdAt updatedAt completedAt canceledAt trashed labelIds team { id } state { name kind: type } assignee { id } creator { id } project { id } parent { id } } pageInfo { hasNextPage endCursor } } }"),
+    ("comments", "query($$after: String) { page: comments(first: 100, after: $$after, includeArchived: true) { nodes { body createdAt editedAt issue { id } user { id } externalUser { name } botActor { name } } pageInfo { hasNextPage endCursor } } }"),
+    ("links", "query($$after: String) { page: issueRelations(first: 100, after: $$after, includeArchived: true) { nodes { kind: type issue { id } relatedIssue { id } } pageInfo { hasNextPage endCursor } } }"),
+    ("attachments", "query($$after: String) { page: attachments(first: 100, after: $$after, includeArchived: true) { nodes { title url issue { id } } pageInfo { hasNextPage endCursor } } }"),
+]
+
+priv fn read_page<T: std.Json>(raw: str, mut into: Vec<T>) -> LinearPageInfo fails { std.json.Bad } {
+    let page = std.json.Cursor.new(raw).field("data")?.field("page")?
+    for node in move page.field("nodes")?.decode<Vec<T>>()? { into.push(move node) }
+    page.field("pageInfo")?.decode<LinearPageInfo>()?
+}
+
+@derive(std.Json)
+priv struct LinearFault { message: str }
+@derive(std.Json)
+priv struct LinearFaults { errors: Vec<LinearFault> = [] }
+
+/// Reads every page of query number `which`.
+priv fn read_all<T: std.Json>(which: u64) -> Vec<T> needs { LinearApi, std.sys.Stdio } fails { Error } {
+    let (what, query) = LINEAR_QUERIES[which]
+    let out: Vec<T> = []
+    let after: Option<str> = .None
+    while true {
+        let raw = LinearApi.send(std.json.encode(LinearRequest { query: query.clone(), variables: LinearVariables { after: after.clone() } }))?
+        let faults = std.json.decode<LinearFaults>(raw) ?? LinearFaults {}
+        if !faults.errors.is_empty() { fail Error.Storage { message: "Linear refused to list $what: ${faults.errors[0].message}" } }
+        let info = read_page<T>(raw, mut out) catch {
+            std.json.Bad { .. } => fail Error.Storage { message: "Linear sent something unexpected while listing $what." }
+        }
+        std.sys.Stdio.eprintln("  read ${out.len()} $what")
+        if !info.has_next_page || info.end_cursor is .None { break }
+        after = info.end_cursor.clone()
+    }
+    out
+}
+
+pub fn read_linear() -> LinearData needs { LinearApi, std.sys.Stdio } fails { Error } {
+    LinearData {
+        teams: read_all<LinearTeam>(0)?,
+        users: read_all<LinearUser>(1)?,
+        projects: read_all<LinearProject>(2)?,
+        labels: read_all<LinearLabel>(3)?,
+        issues: read_all<LinearIssue>(4)?,
+        comments: read_all<LinearComment>(5)?,
+        relations: read_all<LinearRelation>(6)?,
+        attachments: read_all<LinearAttachment>(7)?,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ImportSummary {
+    pub issues: u64 = 0
+    pub already: u64 = 0
+    pub deleted: u64 = 0
+    pub comments: u64 = 0
+    pub links: u64 = 0
+    /// Issues and comments that point at files stored by Linear.
+    pub files: u64 = 0
+    /// How each Linear status was translated, such as `QA -> in_progress`.
+    pub statuses: Vec<str> = []
+}
+
+priv fn linear_status(state: LinearState) -> str {
+    match state.kind {
+        "triage" | "backlog" => "backlog",
+        "started" => if std.text.ascii_lower_str(state.name).contains("review") { "in_review" } else { "in_progress" },
+        "completed" => "done",
+        "canceled" | "duplicate" => "canceled",
+        _ => "todo",
+    }
+}
+
+/// Makes a Linear name acceptable to ptrack, which allows one line of limited length.
+priv fn tidy(raw: str, max: u64, fallback: str) -> str {
+    let text = raw.replace("\n", " ").replace("\r", " ").replace("\t", " ").trim()
+    if text.is_empty() { return fallback.clone() }
+    if text.len() <= max { text.clone() } else { text[..text.floor_char_boundary(max)].trim() }
+}
+
+priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 needs { sql.Db } fails { Error } {
+    let table = kind.table()
+    let label = tidy(name, MAX_NAME, "Unnamed")
+    let found = sql"SELECT id FROM ${sql.ident(table)} WHERE name = $label".scalar_opt<i64>() catch { e => fail storage(e) }
+    if found is .Some(id) { return id }
+    let count = sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>() catch { e => fail storage(e) }
+    let shade = COLORS[count.to_u64() % COLORS.len()].clone()
+    if color is .Some(c) { shade = clean_color(c) ?? shade }
+    let made = sql"INSERT INTO ${sql.ident(table)}(name, color) VALUES($label, $shade) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    made.n
+}
+
+/// Imports `data`, limited to the teams with these keys unless `only` is empty. A dry run does all
+/// the work and then undoes it, so it reports exactly what a real run would do.
+pub fn import_linear(data: LinearData, only: [str], dry_run: bool) -> ImportSummary needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    let out = provide { sql.InTx(tx) } { import_linear_in(data, only)? }
+    if dry_run { rollback(tx) } else { commit(tx)? }
+    out
+}
+
+priv fn import_linear_in(data: LinearData, only: [str]) -> ImportSummary needs { sql.Db } fails { Error } {
+    let out = ImportSummary {}
+    let teams: Map<str, LinearTeam> = Map.new()
+    for t in data.teams {
+        let wanted = only.len() == 0
+        for key in only { if std.text.ascii_upper_str(key) == t.key { wanted = true } }
+        if wanted { teams.insert(t.id.clone(), t.clone()) }
+    }
+    for key in only {
+        if !data.teams.any({ t => t.key == std.text.ascii_upper_str(key) }) { fail not_found("Linear has no team with the key \"$key\" that this API key can see.") }
+    }
+    // Two people can share a name in Linear but not in ptrack.
+    let people: Map<str, str> = Map.new()
+    let taken: Set<str> = Set.new()
+    for u in data.users {
+        let name = tidy(u.name, MAX_NAME, u.display_name)
+        if !taken.insert(std.text.ascii_lower_str(name)) { name = tidy("${u.name} (${u.display_name})", MAX_NAME, u.display_name) }
+        people.insert(u.id.clone(), name)
+    }
+    let projects: Map<str, LinearProject> = Map.new()
+    for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
+    let labels: Map<str, LinearLabel> = Map.new()
+    for l in data.labels { labels.insert(l.id.clone(), l.clone()) }
+    let attached: Map<str, str> = Map.new()
+    for a in data.attachments {
+        let list = attached.get_cloned(a.issue.id) ?? ""
+        list.push("- [${tidy(a.title, 200, a.url).replace("[", "(").replace("]", ")")}](${a.url})\n")
+        attached.insert(a.issue.id.clone(), list)
+    }
+
+    // Linear id to ptrack id, for issues made now and by earlier runs.
+    let known: Map<str, i64> = Map.new()
+    let earlier = sql"SELECT source, issue_id FROM imports".query_as<ImportRow>() catch { e => fail storage(e) }
+    for r in earlier { known.insert(r.source.clone(), r.issue_id) }
+    let fresh: Set<str> = Set.new()
+    let clashes: Vec<str> = []
+
+    for i in data.issues {
+        let .Some(team) = teams.get_cloned(i.team.id) else { continue }
+        if i.trashed == .Some(true) { out.deleted += 1; continue }
+        if known.contains(i.id) { out.already += 1; continue }
+        let team_id = ensure_team_in(team)?
+        let number = i.number.to_i64()
+        let used = sql"SELECT count(*) FROM issues WHERE team_id = $team_id AND number = $number".scalar<i64>() catch { e => fail storage(e) }
+        if used > 0 { clashes.push("${team.key}-$number"); continue }
+
+        let status = linear_status(i.state)
+        let note = "${i.state.name} -> $status"
+        if !out.statuses.contains(note) { out.statuses.push(note) }
+        let text = (i.description ?? "").clone()
+        if attached.get_cloned(i.id) is .Some(list) { text = "${text.trim()}\n\n**Links from Linear**\n\n$list".trim() }
+        if text.contains("uploads.linear.app") { out.files += 1 }
+        let id = insert_linear_issue_in(i, team_id, number, status, text, people, projects)?
+        for label_id in i.label_ids {
+            if labels.get_cloned(label_id) is .Some(l) {
+                let name = l.name.clone()
+                if l.parent is .Some(group) && group.name is .Some(g) { name = "$g/${l.name}" }
+                let label = ensure_named_in(.Label, name, .Some(l.color))?
+                run_in(sql"INSERT OR IGNORE INTO issue_labels(issue_id, label_id) VALUES($id, $label)")?
+            }
+        }
+        let source = i.id.clone()
+        run_in(sql"INSERT INTO imports(source, issue_id) VALUES($source, $id)")?
+        known.insert(i.id.clone(), id)
+        fresh.insert(i.id.clone())
+        out.issues += 1
+    }
+    if !clashes.is_empty() {
+        fail Error.Conflict { message: "These identifiers from Linear are already used by other ptrack issues: ${join(clashes) ?? ""}. Nothing was imported. Import into a new database, or delete those issues first." }
+    }
+
+    for i in data.issues {
+        if !fresh.contains(i.id) { continue }
+        if i.parent is .Some(p) && known.get_cloned(p.id) is .Some(parent) {
+            let id = known.get_cloned(i.id) ?? 0
+            run_in(sql"UPDATE issues SET parent_id = $parent WHERE id = $id")?
+        }
+    }
+    for r in data.relations {
+        if !fresh.contains(r.issue.id) && !fresh.contains(r.related_issue.id) { continue }
+        if r.kind != "blocks" && r.kind != "duplicate" && r.kind != "related" { continue }
+        if known.get_cloned(r.issue.id) is .Some(from) && known.get_cloned(r.related_issue.id) is .Some(to) {
+            let kind = r.kind.clone()
+            run_in(sql"INSERT OR IGNORE INTO relations(issue_id, kind, other_id) VALUES($from, $kind, $to)")?
+            out.links += 1
+        }
+    }
+    let comments = data.comments.clone()
+    comments.sort_by({ a, b => a.created_at.cmp(b.created_at) })
+    for c in comments {
+        let .Some(issue) = c.issue else { continue }
+        if !fresh.contains(issue.id) { continue }
+        let id = known.get_cloned(issue.id) ?? 0
+        let author = "Linear"
+        if c.user is .Some(u) { author = people.get_cloned(u.id) ?? author }
+        else if c.external_user is .Some(u) { author = u.name ?? author }
+        else if c.bot_actor is .Some(b) { author = b.name ?? author }
+        let body = c.body.clone()
+        let created = c.created_at.clone()
+        let edited = c.edited_at ?? created.clone()
+        run_in(sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at) VALUES($id, $author, $body, $created, $edited)")?
+        if body.contains("uploads.linear.app") { out.files += 1 }
+        out.comments += 1
+    }
+    run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?
+    out
+}
+
+@derive(sql.Row)
+priv struct ImportRow { source: str, issue_id: i64 }
+
+priv fn ensure_team_in(team: LinearTeam) -> i64 needs { sql.Db } fails { Error } {
+    let key = team.key.clone()
+    let found = sql"SELECT id FROM teams WHERE key = $key".scalar_opt<i64>() catch { e => fail storage(e) }
+    if found is .Some(id) { return id }
+    let name = tidy(team.name, MAX_NAME, key)
+    let made = sql"INSERT INTO teams(key, name) VALUES($key, $name) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    made.n
+}
+
+priv fn insert_linear_issue_in(i: LinearIssue, team: i64, number: i64, status: str, text: str, people: Map<str, str>, projects: Map<str, LinearProject>) -> i64 needs { sql.Db } fails { Error } {
+    let title = tidy(i.title, MAX_TITLE, "Untitled")
+    let rank = i.priority.to_u64()
+    let priority = if rank < PRIORITIES.len() { PRIORITIES[rank].clone() } else { "none" }
+    let assignee: Option<i64> = .None
+    if i.assignee is .Some(u) && people.get_cloned(u.id) is .Some(name) { assignee = .Some(ensure_named_in(.User, name, .None)?) }
+    let project: Option<i64> = .None
+    if i.project is .Some(p) && projects.get_cloned(p.id) is .Some(found) { project = .Some(ensure_named_in(.Project, found.name, .Some(found.color))?) }
+    let estimate: Option<i64> = .None
+    if i.estimate is .Some(n) { estimate = .Some((n + 0.5).to_i64()) }
+    let due = i.due_date.clone()
+    let order = i.sort_order
+    let created = i.created_at.clone()
+    let updated = i.updated_at.clone()
+    let finished: Option<str> = .None
+    if is_finished(status) { finished = .Some((i.completed_at ?? i.canceled_at ?? i.updated_at).clone()) }
+    let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, estimate, due_date, sort_order, created_at, updated_at, completed_at) VALUES($team, $number, $title, $text, $status, $priority, $assignee, $project, $estimate, $due, $order, $created, $updated, $finished) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    let creator = "Linear"
+    if i.creator is .Some(u) { creator = people.get_cloned(u.id) ?? creator }
+    let id = row.n
+    run_in(sql"INSERT INTO activity(issue_id, actor, field, created_at) VALUES($id, $creator, 'created', $created)")?
+    id
+}
+
+pub fn ImportSummary.report(s: ImportSummary, dry_run: bool) -> str {
+    let out = if dry_run { "Dry run, nothing was saved. An import would add:\n" } else { "Imported from Linear:\n" }
+    out.push("  ${s.issues} issues, ${s.comments} comments and ${s.links} links\n")
+    if s.already > 0 { out.push("  ${s.already} issues were imported before and were left as they are\n") }
+    if s.deleted > 0 { out.push("  ${s.deleted} deleted issues were skipped\n") }
+    if !s.statuses.is_empty() { out.push("Statuses:\n") }
+    for line in s.statuses { out.push("  $line\n") }
+    if s.files > 0 { out.push("${s.files} issues or comments point at files stored in Linear. ptrack doesn't copy files, so save those before you close your Linear account.\n") }
+    out
+}
