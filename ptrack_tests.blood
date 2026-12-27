@@ -137,6 +137,9 @@ test "bad values are refused with a reason" {
         migrate()?
         let _ = quick("A")?
         assert (try quick("   ")) is .Err(Error.Invalid { .. })
+        assert (try quick("Two\nlines")) is .Err(Error.Invalid { .. })
+        assert (try quick("Release\u{7f}Notes")) is .Err(Error.Invalid { .. })
+        assert quick("Release~Notés")?.title == "Release~Notés"
         assert (try update_issue("a", "PT-1", IssuePatch { due_date: .Set("2026-02-30") })) is .Err(Error.Invalid { .. })
         assert (try update_issue("a", "PT-1", IssuePatch { estimate: .Set(-1) })) is .Err(Error.Invalid { .. })
         assert (try get_issue("PT-99")) is .Err(Error.NotFound { .. })
@@ -760,6 +763,7 @@ test "views keep a team's filters and follow what they filter by" {
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"Next","filters":{"unassigned":true,"no_project":true}}"#).status == 201
             assert send(me, .Post, "/api/views", r#"{"team":"NOPE","name":"x","filters":{}}"#).status == 404
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":" ","filters":{}}"#).status == 422
+            assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"Ne\u007fxt","filters":{}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"x","filters":{"project":"Launch","no_project":true}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"x","filters":{"assignee":"Grace","unassigned":true}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"x","filters":{"status":["nope"]}}"#).status == 422
