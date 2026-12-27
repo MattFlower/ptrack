@@ -101,7 +101,12 @@ pub struct IssueDetail {
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct Team { pub id: i64, pub key: str, pub name: str, pub issues: i64 }
 
-/// A person, project or label.
+/// A project and the keys of its teams: those it was added to and those with issues in it. The
+/// page uses `uid` in addresses, because `id` may go to another project after this one is deleted.
+@derive(std.Json, Eq, Show)
+pub struct Project { pub id: i64, pub uid: str, pub name: str, pub color: str, pub issues: i64, pub teams: Vec<str> }
+
+/// A person or label, or what every kind of named record has in common.
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct Named { pub id: i64, pub name: str, pub color: str, pub issues: i64 }
 
@@ -111,9 +116,10 @@ pub struct Workspace {
     pub me: str
     pub teams: Vec<Team>
     pub users: Vec<Named>
-    pub projects: Vec<Named>
+    pub projects: Vec<Project>
     pub labels: Vec<Named>
     pub statuses: Vec<Status>
+    pub views: Vec<SavedView>
     pub issues: Vec<Issue>
 }
 

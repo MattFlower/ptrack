@@ -167,6 +167,33 @@ priv fn schema_v6() -> str {
     out
 }
 
+// The teams a project was added to, and saved filters for a team's issues. The number of a view is
+// in its address, so a deleted view's must never go to a new one.
+priv const SCHEMA_V7: str = r#"
+CREATE TABLE project_teams(
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    PRIMARY KEY(project_id, team_id)
+);
+CREATE TABLE views(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    name TEXT NOT NULL COLLATE NOCASE,
+    priority TEXT,
+    project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+    no_project INTEGER NOT NULL DEFAULT 0,
+    assignee_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    unassigned INTEGER NOT NULL DEFAULT 0,
+    label_id INTEGER REFERENCES labels(id) ON DELETE CASCADE,
+    UNIQUE(team_id, name)
+);
+CREATE TABLE view_statuses(
+    view_id INTEGER NOT NULL REFERENCES views(id) ON DELETE CASCADE,
+    status_id INTEGER NOT NULL REFERENCES statuses(id) ON DELETE CASCADE,
+    PRIMARY KEY(view_id, status_id)
+);
+"#
+
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate([
         sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
@@ -175,5 +202,6 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
         sql.Migration { version: 4, name: "statuses", up: SCHEMA_V4 },
         sql.Migration { version: 5, name: "images", up: SCHEMA_V5 },
         sql.Migration { version: 6, name: "api", up: schema_v6() },
+        sql.Migration { version: 7, name: "team areas", up: SCHEMA_V7 },
     ])?
 }

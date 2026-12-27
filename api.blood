@@ -16,6 +16,12 @@ priv struct TeamBody { key: str, name: str }
 @derive(std.Json)
 priv struct NamedBody { name: str, color: Option<str> = .None }
 @derive(std.Json)
+priv struct ProjectBody { name: str, color: Option<str> = .None, teams: Vec<str> = [] }
+/// `teams` is only here to be refused: it works for a new project, so leaving it out would drop it
+/// without a word.
+@derive(std.Json)
+priv struct ProjectPatch { name: Option<str> = .None, teams: Option<Vec<str>> = .None, add_teams: Vec<str> = [], remove_teams: Vec<str> = [] }
+@derive(std.Json)
 priv struct StatusBody { name: str, kind: str }
 @derive(std.Json)
 priv struct SignInBody { name: str, password: str }
@@ -27,7 +33,7 @@ priv struct SessionInfo { me: Option<str>, logins: bool }
 
 priv const COOKIE: str = "ptrack_session"
 
-priv const ROUTES: [(http.Method, str); 38] = [
+priv const ROUTES: [(http.Method, str); 49] = [
     (.Get, "/"),
     (.Get, "/app.css"),
     (.Get, "/app.js"),
@@ -66,6 +72,17 @@ priv const ROUTES: [(http.Method, str); 38] = [
     (.Post, "/graphql"),
     (.Delete, "/api/attachments/{id}"),
     (.Post, "/api/issues/batch"),
+    (.Get, "/projects"),
+    (.Get, "/team/{key}"),
+    (.Get, "/team/{key}/{page}"),
+    (.Get, "/team/{key}/{page}/{part}"),
+    (.Post, "/api/projects"),
+    (.Patch, "/api/projects/{id}"),
+    (.Post, "/api/views"),
+    (.Patch, "/api/views/{id}"),
+    (.Delete, "/api/views/{id}"),
+    (.Delete, "/api/projects/{id}"),
+    (.Get, "/project/{id}"),
 ]
 
 /// The most a request may carry, for the routes that take images. MCP sends them as base64.
@@ -196,7 +213,6 @@ priv fn query_param(req: http.Request, name: str) -> Option<str> fails { Error }
 priv fn kind_param(req: http.Request) -> NamedKind fails { Error } {
     match text_param(req, 0) {
         "users" => .User,
-        "projects" => .Project,
         "labels" => .Label,
         _ => fail not_found("There is nothing at this address."),
     }
@@ -211,7 +227,7 @@ priv fn done() -> http.Response { http.Response.json(200, Done { ok: true }) }
 priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.Db, std.sys.Random } fails { Error } {
     // What anyone may see: the page itself, which holds no data, and the way in.
     match req.route_id() {
-        0 | 20 => return page(PAGE_HTML.clone(), "text/html; charset=utf-8"),
+        0 | 20 | 38 | 39 | 40 | 41 | 48 => return page(PAGE_HTML.clone(), "text/html; charset=utf-8"),
         1 => return page(PAGE_CSS.clone(), "text/css; charset=utf-8"),
         2 => return page(PAGE_JS.clone(), "text/javascript; charset=utf-8"),
         21 => return page(FAVICON.clone(), "image/svg+xml"),
@@ -301,6 +317,19 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
         }
         36 => { remove_attachment(me, id_param(req, 0)?)?; done() }
         37 => { batch_issues(me, body<IssueBatch>(req)?)?; done() }
+        42 => {
+            let input = body<ProjectBody>(req)?
+            http.Response.json(201, create_project(input.name, input.color, input.teams)?)
+        }
+        43 => {
+            let input = body<ProjectPatch>(req)?
+            if input.teams is .Some(_) { fail Error.Invalid { message: "Change the teams of a project with add_teams and remove_teams." } }
+            http.Response.json(200, change_project(id_param(req, 0)?, input.name, input.add_teams, input.remove_teams)?)
+        }
+        44 => http.Response.json(201, create_view(body<NewView>(req)?)?),
+        45 => http.Response.json(200, change_view(id_param(req, 0)?, body<ViewPatch>(req)?)?),
+        46 => { delete_view(id_param(req, 0)?)?; done() }
+        47 => { delete_named(.Project, id_param(req, 0)?)?; done() }
         _ => fail not_found("There is nothing at this address."),
     }
 }

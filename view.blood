@@ -1,0 +1,129 @@
+/// Saved views: filters for one team's issues that somebody gave a name.
+///
+/// A view points at what it filters by, so it follows a rename. When one of those things is
+/// deleted the view goes too, because without that filter it would show other issues than its
+/// name says. `drop_status_from_views_in` tells how statuses differ.
+namespace ptrack
+
+/// Which issues a view shows. Unset filters match everything.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ViewFilters {
+    /// Keys of statuses. An issue needs one of them.
+    pub status: Vec<str> = []
+    pub priority: Option<str> = .None
+    pub project: Option<str> = .None
+    pub no_project: bool = false
+    pub assignee: Option<str> = .None
+    pub unassigned: bool = false
+    pub label: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SavedView { pub id: i64, pub team: str, pub name: str, pub filters: ViewFilters }
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct NewView { pub team: str, pub name: str, pub filters: ViewFilters }
+
+/// Changes to a view. New filters replace all the old ones.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ViewPatch { pub name: Option<str> = .None, pub filters: Option<ViewFilters> = .None }
+
+@derive(sql.Row)
+priv struct ViewRow { id: i64, team: str, name: str, priority: Option<str>, project: Option<str>, no_project: bool, assignee: Option<str>, unassigned: bool, label: Option<str> }
+@derive(sql.Row)
+priv struct ViewStatusRow { view: i64, key: str }
+
+/// Every team's views, by name.
+pub fn list_views() -> Vec<SavedView> needs { sql.Db } fails { Error } {
+    let rows = sql"SELECT v.id, t.key AS team, v.name, v.priority, p.name AS project, v.no_project, u.name AS assignee, v.unassigned, l.name AS label FROM views v JOIN teams t ON t.id = v.team_id LEFT JOIN projects p ON p.id = v.project_id LEFT JOIN users u ON u.id = v.assignee_id LEFT JOIN labels l ON l.id = v.label_id ORDER BY v.name, v.id".query_as<ViewRow>() catch { e => fail storage(e) }
+    let statuses = sql"SELECT x.view_id AS view, s.key FROM view_statuses x JOIN statuses s ON s.id = x.status_id ORDER BY s.id".query_as<ViewStatusRow>() catch { e => fail storage(e) }
+    let out: Vec<SavedView> = []
+    for r in rows {
+        let filters = ViewFilters {
+            status: [s.key.clone() for s in statuses if s.view == r.id],
+            priority: r.priority.clone(),
+            project: r.project.clone(),
+            no_project: r.no_project,
+            assignee: r.assignee.clone(),
+            unassigned: r.unassigned,
+            label: r.label.clone(),
+        }
+        out.push(SavedView { id: r.id, team: r.team.clone(), name: r.name.clone(), filters })
+    }
+    out
+}
+
+priv fn view_by_id_in(id: i64) -> SavedView needs { sql.Db } fails { Error } {
+    for v in list_views()? { if v.id == id { return v.clone() } }
+    fail not_found("That view no longer exists.")
+}
+
+pub fn create_view(input: NewView) -> SavedView needs { sql.Db } fails { Error } {
+    let label = clean("A view name", input.name, MAX_NAME)?
+    let tx = begin()?
+    errdefer rollback(tx)
+    let made = provide { sql.InTx(tx) } {
+        let team = team_id_in(.Some(input.team.clone()))?
+        let row = sql"INSERT INTO views(team_id, name) VALUES($team, $label) RETURNING id AS n".returning_one<NumberRow>() catch {
+            sql.Error.UniqueViolation => fail view_taken(label)
+            e => fail storage(e)
+        }
+        set_view_filters_in(row.n, input.filters)?
+        view_by_id_in(row.n)?
+    }
+    commit(tx)?
+    made
+}
+
+pub fn change_view(id: i64, patch: ViewPatch) -> SavedView needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    let out = provide { sql.InTx(tx) } {
+        let _ = view_by_id_in(id)?
+        if patch.name is .Some(raw) {
+            let label = clean("A view name", raw, MAX_NAME)?
+            let _ = sql"UPDATE views SET name = $label WHERE id = $id".exec() catch {
+                sql.Error.UniqueViolation => fail view_taken(label)
+                e => fail storage(e)
+            }
+        }
+        if patch.filters is .Some(f) { set_view_filters_in(id, f)? }
+        view_by_id_in(id)?
+    }
+    commit(tx)?
+    out
+}
+
+pub fn delete_view(id: i64) needs { sql.Db } fails { Error } {
+    write_one(sql"DELETE FROM views WHERE id = $id", "That view no longer exists.")?
+}
+
+priv fn view_taken(name: str) -> Error { Error.Conflict { message: "This team already has a view named \"$name\"." } }
+
+priv fn set_view_filters_in(id: i64, f: ViewFilters) needs { sql.Db } fails { Error } {
+    if f.no_project && f.project is .Some(_) { fail invalid("Use either project or no_project, not both.") }
+    if f.unassigned && f.assignee is .Some(_) { fail invalid("Use either assignee or unassigned, not both.") }
+    let priority: Option<str> = .None
+    if f.priority is .Some(p) { priority = .Some(one_of("priority", p, PRIORITIES)?) }
+    let project = optional_id_in("projects", "project", f.project)?
+    let assignee = optional_id_in("users", "person", f.assignee)?
+    let label = optional_id_in("labels", "label", f.label)?
+    run_in(sql"UPDATE views SET priority = $priority, project_id = $project, no_project = ${f.no_project}, assignee_id = $assignee, unassigned = ${f.unassigned}, label_id = $label WHERE id = $id")?
+    run_in(sql"DELETE FROM view_statuses WHERE view_id = $id")?
+    for s in f.status {
+        let key = status_in(s)?
+        run_in(sql"INSERT OR IGNORE INTO view_statuses(view_id, status_id) SELECT $id, id FROM statuses WHERE key = $key")?
+    }
+}
+
+/// Prepares the views for a status that is about to be deleted. They follow its issues to the
+/// status those move to. Without one, a view of only this status goes with it.
+priv fn drop_status_from_views_in(status: i64, target: Option<str>) needs { sql.Db } fails { Error } {
+    if target is .Some(key) {
+        run_in(sql"INSERT OR IGNORE INTO view_statuses(view_id, status_id) SELECT x.view_id, s.id FROM view_statuses x JOIN statuses s ON s.key = $key WHERE x.status_id = $status")?
+    }
+    run_in(sql"DELETE FROM views WHERE id IN (SELECT view_id FROM view_statuses WHERE status_id = $status) AND id NOT IN (SELECT view_id FROM view_statuses WHERE status_id <> $status)")?
+}

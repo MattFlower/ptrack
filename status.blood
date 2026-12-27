@@ -166,14 +166,17 @@ pub fn delete_status(actor: str, id: i64, move_to: Option<str>) needs { sql.Db }
     provide { sql.InTx(tx) } {
         let old = status_by_id_in(id)?
         check_not_last_in(old)?
+        let target: Option<str> = .None
         if old.issues > 0 {
             let .Some(wanted) = move_to else { fail Error.Conflict { message: "${old.issues} issues still have the status \"${old.name}\". Choose where to move them." } }
-            let target = status_in(wanted)?
-            if target == old.key { fail invalid("Choose a different status to move the issues to.") }
+            let key = status_in(wanted)?
+            if key == old.key { fail invalid("Choose a different status to move the issues to.") }
             for i in list_issues(IssueFilter { status: [old.key.clone()] })? {
-                let _ = update_issue_in(actor, i.identifier, IssuePatch { status: .Set(target.clone()) })?
+                let _ = update_issue_in(actor, i.identifier, IssuePatch { status: .Set(key.clone()) })?
             }
+            target = .Some(key)
         }
+        drop_status_from_views_in(id, target)?
         run_in(sql"DELETE FROM statuses WHERE id = $id")?
     }
     commit(tx)?

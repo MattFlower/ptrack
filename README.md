@@ -88,6 +88,15 @@ Open <http://localhost:7878> and sign in. Press `?` for keyboard shortcuts and `
 
 Issues have a status, priority, assignee, project, labels, estimate, due date, parent and sub-issues, links (blocks, blocked by, related, duplicate), Markdown comments and a history. You can see them as a list or a board.
 
+**Teams.** The sidebar has an area for each team, which shows only what belongs to that team:
+
+- *Home*: how many issues it has, what is under way and what changed last.
+- *Issues*: all of them, or only the active ones or the backlog. Filters you set here don't affect other teams.
+- *Projects*: the team's projects and how far along they are. A project can belong to several teams. It joins a team when you add it there, or when one of the team's issues is put in it.
+- *Views*: filters you saved under a name. Set some under Issues and choose Save view. Everyone sees the same views. Deleting a label, project or person also deletes the views that filter by it. When you delete a status, its views show the status you move its issues to instead; if it had no issues, views of only that status are deleted.
+
+All issues and All projects, above the teams, show every team together. Add teams under Set up.
+
 **Statuses.** Add, rename, reorder and delete them under Set up. Each one has a kind: backlog, not started, started, completed or canceled. The kind decides whether an issue counts as finished, so you can call them whatever you like. New issues get the first "not started" status.
 
 **Images.** Paste or drop a picture into a description or comment, or use Add image. PNG, JPEG, GIF and WebP work, up to 20 MB each. They are stored in the database with your issues, so backups include them, and only people who are signed in can see them. ptrack deletes a picture that no issue or comment has used for a week the next time it starts.
@@ -157,6 +166,7 @@ If you change the database, change it for both the web server and the MCP comman
 | `schema.blood` | database migrations |
 | `store.blood` | all reads, writes and validation |
 | `status.blood` | statuses and what they mean |
+| `view.blood` | saved views |
 | `image.blood` | stored images |
 | `auth.blood` | logins, sessions and API keys |
 | `api.blood` | web server and the API behind the page |

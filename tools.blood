@@ -38,6 +38,9 @@ priv struct LabelArgs { name: str, color: Option<str> = .None }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct TeamArgs { key: str, name: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProjectArgs { name: str, teams: Vec<str> = [] }
 
 /// A compact row for issue lists, which leave out descriptions to save the agent's context.
 @derive(std.Json)
@@ -57,7 +60,7 @@ priv struct IssueSummary {
 @derive(std.Json)
 priv struct IssueList { issues: Vec<IssueSummary>, more: bool }
 @derive(std.Json)
-priv struct Overview { teams: Vec<Team>, people: Vec<Named>, projects: Vec<Named>, labels: Vec<Named>, statuses: Vec<Status>, priorities: Vec<str> }
+priv struct Overview { teams: Vec<Team>, people: Vec<Named>, projects: Vec<Project>, labels: Vec<Named>, statuses: Vec<Status>, priorities: Vec<str> }
 
 priv fn tool(name: str, about: str, schema: str, read_only: bool, destructive: bool) -> mcp.Tool fails { mcp.Error } {
     mcp.Tool.new(name.clone(), about.clone(), mcp.Schema.parse(schema)?).with_annotations(mcp.Tool.Annotations {
@@ -71,7 +74,7 @@ pub fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
     let named = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#
     let issue = r#"{"type":"object","properties":{"issue":{"type":"string","description":"Identifier, such as PT-12."}},"required":["issue"],"additionalProperties":false}"#
     mcp.Catalog.new(tools: [
-        tool("get_workspace", "List the teams, people, projects, labels and statuses that exist, with issue counts, and the allowed priorities.", r#"{"type":"object","properties":{},"additionalProperties":false}"#, true, false)?,
+        tool("get_workspace", "List the teams, people, projects with their teams, labels and statuses that exist, with issue counts, and the allowed priorities.", r#"{"type":"object","properties":{},"additionalProperties":false}"#, true, false)?,
         tool("list_issues", "Find issues. Every filter is optional and they combine with AND. Results leave out descriptions; use get_issue for those.", r#"{"type":"object","properties":{"query":{"type":"string","description":"Words that must all appear in the title, description or identifier."},"team":{"type":"string","description":"Team key, such as PT."},"status":{"type":"array","items":{"type":"string"},"description":"Keys of statuses from get_workspace."},"priority":{"type":"string","enum":["none","urgent","high","medium","low"]},"assignee":{"type":"string"},"unassigned":{"type":"boolean"},"project":{"type":"string"},"label":{"type":"string"},"parent":{"type":"string","description":"List the sub-issues of this issue."},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"additionalProperties":false}"#, true, false)?,
         tool("get_issue", "Read one issue with its description, sub-issues, links, comments and history.", issue, true, false)?,
         tool("create_issue", "Create an issue. Only the title is required. The status starts as the first unstarted one, and the team defaults to the parent's team or the first one.", "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"team\":{\"type\":\"string\",\"description\":\"Team key, such as PT.\"},$ISSUE_FIELDS},\"required\":[\"title\"],\"additionalProperties\":false}", false, false)?,
@@ -81,7 +84,7 @@ pub fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
         tool("link_issues", "Link two issues, read as: issue, relation, other. For example PT-1 blocks PT-2.", r#"{"type":"object","properties":{"issue":{"type":"string"},"relation":{"type":"string","enum":["blocks","blocked_by","related","duplicate_of"]},"other":{"type":"string"}},"required":["issue","relation","other"],"additionalProperties":false}"#, false, false)?,
         tool("unlink_issues", "Remove a link between issues, using its id from get_issue.", r#"{"type":"object","properties":{"relation_id":{"type":"integer"}},"required":["relation_id"],"additionalProperties":false}"#, false, true)?,
         tool("create_team", "Create a team. Its key prefixes the identifiers of its issues.", r#"{"type":"object","properties":{"key":{"type":"string","description":"1 to 6 letters."},"name":{"type":"string"}},"required":["key","name"],"additionalProperties":false}"#, false, false)?,
-        tool("create_project", "Create a project to group issues.", named, false, false)?,
+        tool("create_project", "Create a project to group issues.", r#"{"type":"object","properties":{"name":{"type":"string"},"teams":{"type":"array","items":{"type":"string"},"description":"Keys of the teams it belongs to, such as PT. A team with issues in a project always belongs to it."}},"required":["name"],"additionalProperties":false}"#, false, false)?,
         tool("create_person", "Add a person issues can be assigned to.", named, false, false)?,
         tool("create_status", "Create a status for issues.", r#"{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["backlog","unstarted","started","completed","canceled"],"description":"What the status means. Issues in a completed or canceled status count as finished."}},"required":["name","kind"],"additionalProperties":false}"#, false, false)?,
         tool("view_image", "Look at an image that an issue or comment shows.", r#"{"type":"object","properties":{"image":{"type":"string","description":"Its address, such as /images/0123abcd."}},"required":["image"],"additionalProperties":false}"#, true, false)?,
@@ -149,7 +152,10 @@ pub fn call_tool(actor: str, name: str, raw: str) -> str needs { sql.Db, std.sys
             let a = args<TeamArgs>(raw)?
             std.json.encode(create_team(a.key, a.name)?)
         }
-        "create_project" => std.json.encode(create_named(.Project, args<NameArgs>(raw)?.name, .None)?),
+        "create_project" => {
+            let a = args<ProjectArgs>(raw)?
+            std.json.encode(create_project(a.name, .None, a.teams)?)
+        }
         "create_person" => std.json.encode(create_named(.User, args<NameArgs>(raw)?.name, .None)?),
         "create_status" => {
             let a = args<StatusBody>(raw)?
