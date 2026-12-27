@@ -6,7 +6,7 @@ ptrack is a local issue tracker with a web interface and an MCP server. It is wr
 
 ### Build it
 
-You need macOS 15+ on Apple silicon or Linux, and [Blood 0.0.23](https://github.com/anomalyco/blood#get-started).
+You need macOS 15+ on Apple silicon or Linux, and [Blood](https://github.com/anomalyco/blood#get-started), in the version that `package.blood` names as its toolchain.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

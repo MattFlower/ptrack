@@ -1,12 +1,14 @@
 # Builds ptrack with the pinned Blood compiler, then copies the binary into a small image.
 FROM debian:trixie-slim AS source
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git lld
-ARG BLOOD_VERSION=0.0.23
-RUN curl -fsSL --proto '=https' -o /tmp/install.sh "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \
- && sh /tmp/install.sh --version "$BLOOD_VERSION"
-ENV PATH="/root/.blood/bin:${PATH}"
 WORKDIR /src
 COPY package.blood package.lock ./
+# The version is the toolchain in package.blood, so an upgrade only has to change that.
+RUN BLOOD_VERSION="$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' package.blood)" \
+ && test -n "$BLOOD_VERSION" \
+ && curl -fsSL --proto '=https' -o /tmp/install.sh "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \
+ && sh /tmp/install.sh --version "$BLOOD_VERSION"
+ENV PATH="/root/.blood/bin:${PATH}"
 COPY *.blood ./
 # Runs on any 64-bit CPU of the architecture, not only ones like the build machine's.
 ENV BLOOD_CPU=generic
