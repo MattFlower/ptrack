@@ -213,9 +213,16 @@ pub fn list_users() -> Vec<Named> needs { sql.Db } fails { Error } {
     sql"SELECT id, name, color, (SELECT count(*) FROM issues i WHERE i.assignee_id = users.id) AS issues FROM users ORDER BY name".query_as<Named>() catch { e => fail storage(e) }
 }
 
-pub fn list_projects() -> Vec<Named> needs { sql.Db } fails { Error } {
-    sql"SELECT id, name, color, (SELECT count(*) FROM issues i WHERE i.project_id = projects.id) AS issues FROM projects ORDER BY name".query_as<Named>() catch { e => fail storage(e) }
+pub fn list_projects() -> Vec<Project> needs { sql.Db } fails { Error } {
+    let rows = sql"SELECT id, uid, name, color, (SELECT count(*) FROM issues i WHERE i.project_id = projects.id) AS issues FROM projects ORDER BY name".query_as<ProjectRow>() catch { e => fail storage(e) }
+    let pairs = sql"SELECT x.project, t.key AS team FROM (SELECT project_id AS project, team_id AS team FROM project_teams UNION SELECT project_id, team_id FROM issues WHERE project_id IS NOT NULL) x JOIN teams t ON t.id = x.team ORDER BY t.id".query_as<ProjectTeamRow>() catch { e => fail storage(e) }
+    [Project { id: r.id, uid: r.uid.clone(), name: r.name.clone(), color: r.color.clone(), issues: r.issues, teams: [p.team.clone() for p in pairs if p.project == r.id] } for r in rows]
 }
+
+@derive(sql.Row)
+priv struct ProjectRow { id: i64, uid: str, name: str, color: str, issues: i64 }
+@derive(sql.Row)
+priv struct ProjectTeamRow { project: i64, team: str }
 
 pub fn list_labels() -> Vec<Named> needs { sql.Db } fails { Error } {
     sql"SELECT id, name, color, (SELECT count(*) FROM issue_labels x WHERE x.label_id = labels.id) AS issues FROM labels ORDER BY name".query_as<Named>() catch { e => fail storage(e) }
@@ -296,6 +303,7 @@ pub fn workspace(me: str) -> Workspace needs { sql.Db } fails { Error } {
         projects: list_projects()?,
         labels: list_labels()?,
         statuses: list_statuses()?,
+        views: list_views()?,
         issues: list_issues(IssueFilter {})?,
     }
 }
@@ -776,6 +784,66 @@ priv fn create_named_in(kind: NamedKind, name: str, color: Option<str>) -> Named
     sql"INSERT INTO ${sql.ident(table)}(name, color, uid) VALUES($label, $shade, ${sql.frag(NEW_UID)}) RETURNING id, name, color, 0 AS issues".returning_one<Named>() catch {
         sql.Error.UniqueViolation => fail Error.Conflict { message: "There is already a ${kind.noun()} named \"$label\"." }
         e => fail storage(e)
+    }
+}
+
+/// Creates a project that belongs to the teams with these keys.
+pub fn create_project(name: str, color: Option<str>, teams: [str]) -> Project needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    let made = provide { sql.InTx(tx) } {
+        let id = create_named_in(.Project, name, color)?.id
+        add_project_teams_in(id, teams)?
+        project_by_id_in(id)?
+    }
+    commit(tx)?
+    made
+}
+
+/// Renames a project, adds it to teams and takes it out of others. The rest of its teams stay as
+/// they are, so that people who change them at the same time don't undo each other's work.
+pub fn change_project(id: i64, name: Option<str>, add_teams: [str], remove_teams: [str]) -> Project needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    let out = provide { sql.InTx(tx) } {
+        let _ = project_by_id_in(id)?
+        if name is .Some(raw) {
+            let label = clean("A name", raw, MAX_NAME)?
+            let _ = sql"UPDATE projects SET name = $label WHERE id = $id".exec() catch {
+                sql.Error.UniqueViolation => fail Error.Conflict { message: "There is already a project named \"$label\"." }
+                e => fail storage(e)
+            }
+        }
+        add_project_teams_in(id, add_teams)?
+        remove_project_teams_in(id, remove_teams)?
+        project_by_id_in(id)?
+    }
+    commit(tx)?
+    out
+}
+
+priv fn project_by_id_in(id: i64) -> Project needs { sql.Db } fails { Error } {
+    for p in list_projects()? { if p.id == id { return p.clone() } }
+    fail not_found("That project no longer exists.")
+}
+
+priv fn add_project_teams_in(id: i64, keys: [str]) needs { sql.Db } fails { Error } {
+    for k in keys {
+        let team = team_id_in(.Some(k.clone()))?
+        run_in(sql"INSERT OR IGNORE INTO project_teams(project_id, team_id) VALUES($id, $team)")?
+    }
+}
+
+/// A team can't leave while it has issues in the project, because its area would go on showing it.
+priv fn remove_project_teams_in(id: i64, keys: [str]) needs { sql.Db } fails { Error } {
+    for k in keys {
+        let team = team_id_in(.Some(k.clone()))?
+        let used = sql"SELECT count(*) FROM issues WHERE project_id = $id AND team_id = $team".scalar<i64>() catch { e => fail storage(e) }
+        if used > 0 {
+            let name = sql"SELECT name FROM teams WHERE id = $team".scalar<str>() catch { e => fail storage(e) }
+            fail Error.Conflict { message: "$name still has issues in this project. Take them out of the project first." }
+        }
+        run_in(sql"DELETE FROM project_teams WHERE project_id = $id AND team_id = $team")?
     }
 }
 

@@ -85,7 +85,7 @@ A key can do everything its owner can do with issues, or only what you choose wh
 | Create and update issues | `issueCreate`, `issueUpdate`, adding and removing labels, attachments and links between issues, uploading images |
 | Create comments | `commentCreate`, uploading images |
 
-You can also limit a key to some teams. It then can't see or change issues in other teams, or tell that those teams exist. People, projects, labels and status names belong to all teams, so it does see those.
+You can also limit a key to some teams. It then can't see or change issues in other teams, or tell that those teams exist. It does see all people, projects, labels and status names, but not which teams a project belongs to.
 
 A key without Read gets back only what it needs to refer to what it made: ids, the identifier, the address, and what it sent itself.
 

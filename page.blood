@@ -16,8 +16,11 @@ const PAGE_HTML: str = r###"<!doctype html>
 </head>
 <body>
 <header id="bar"></header>
-<div id="filters"></div>
-<div id="stage"><main id="issues" tabindex="-1"></main><aside id="panel" hidden></aside></div>
+<div id="stage">
+<nav id="side" aria-label="Pages" hidden></nav>
+<div id="mid"><div id="head"></div><div id="filters"></div><main id="issues" tabindex="-1"></main></div>
+<aside id="panel" hidden></aside>
+</div>
 <main id="gate" hidden></main>
 <div id="selbar" role="region" aria-label="Selected issues" hidden></div>
 <div id="toast" role="status" aria-live="polite" hidden></div>
@@ -61,12 +64,49 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .seg { display: flex; border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
 .seg button { padding: 6px 12px; background: var(--sheet); }
 .seg button[aria-pressed=true] { background: var(--teal-wash); font-weight: 600; }
-#filters { display: flex; gap: 8px; padding: 0 16px 10px; flex-wrap: wrap; align-items: center; }
-#filters select { padding: 4px 8px; font-size: 13px; max-width: 190px; }
-#filters select.on { border-color: var(--teal); background: var(--teal-wash); }
+#filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+#filters select, #filters .btn { padding: 4px 8px; font-size: 13px; max-width: 190px; }
+#filters .btn { overflow: hidden; text-overflow: ellipsis; }
+#filters .btn::after { content: "▾"; margin-left: 7px; color: var(--soft); font-size: 12px; }
+#filters .on { border-color: var(--teal); background: var(--teal-wash); }
 .count { color: var(--soft); font-size: 13px; }
 #stage { flex: 1; min-height: 0; display: flex; gap: 12px; padding: 0 16px 16px; }
-#issues { flex: 1; min-width: 0; overflow: auto; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; outline: none; }
+#mid { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+#side { width: 204px; flex: none; overflow: auto; padding-bottom: 12px; }
+#side h2 { display: flex; align-items: center; margin: 16px 0 4px; padding: 0 8px; font-size: 12.5px; font-weight: 600; color: var(--soft); }
+.nav { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 30px; padding: 4px 8px; border-radius: 6px; color: var(--ink); text-decoration: none; }
+.nav:hover { background: var(--sheet); }
+.nav[aria-current] { background: var(--teal-wash); font-weight: 600; }
+.nav svg { width: 15px; height: 15px; flex: none; color: var(--soft); }
+.nav span:not(.who) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav .arr { flex: none; color: var(--soft); font-size: 12px; }
+.sub .nav { padding-left: 24px; }
+.who.team-mark { width: 20px; height: 20px; font-size: 9px; }
+#head { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; min-height: 31px; }
+.crumbs { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 15px; }
+.crumbs h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.crumbs a { display: flex; align-items: center; gap: 7px; color: var(--soft); text-decoration: none; }
+.crumbs a:hover { color: var(--teal); }
+#head .seg a { padding: 4px 12px; font-size: 13px; background: var(--sheet); color: inherit; text-decoration: none; }
+#head .seg a[aria-current] { background: var(--teal-wash); font-weight: 600; }
+#head .btn { padding: 4px 10px; font-size: 13px; }
+.page { padding: 18px 22px 28px; }
+.page > h2 { display: flex; align-items: baseline; gap: 8px; margin: 22px 0 6px; font-size: 13px; }
+.page > :first-child { margin-top: 0; }
+.tiles { display: flex; gap: 10px; flex-wrap: wrap; }
+.tiles a { flex: 1 0 110px; max-width: 200px; padding: 10px 14px; border: 1px solid var(--rule); border-radius: 8px; color: var(--soft); text-decoration: none; font-size: 13px; }
+.tiles a:hover { border-color: var(--teal); }
+.tiles strong { display: block; color: var(--ink); font-size: 22px; line-height: 1.25; }
+.item { display: flex; align-items: center; gap: 12px; min-height: 42px; padding: 5px 0; border-bottom: 1px solid var(--rule); }
+.item .go { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; color: inherit; text-decoration: none; }
+.item .go:hover .name { color: var(--teal); }
+.item .name { flex: 0 1 auto; }
+.item .go .count { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .go svg { width: 15px; height: 15px; flex: none; color: var(--soft); }
+.item progress { width: 90px; height: 6px; flex: none; accent-color: var(--teal); }
+.item .done { width: 112px; flex: none; }
+.dot { width: 9px; height: 9px; flex: none; border-radius: 3px; background: var(--c); }
+#issues { flex: 1; min-height: 0; overflow: auto; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; outline: none; }
 #issues.board { display: flex; gap: 10px; background: none; border: 0; border-radius: 0; }
 
 .group > h2 { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 10px; margin: 0; padding: 8px 14px; font-size: 13px; background: var(--sheet); border-bottom: 1px solid var(--rule); }
@@ -253,7 +293,8 @@ body.has-sel #toast { bottom: 72px; }
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: 90vw; padding: 10px 16px; border-radius: 8px; background: var(--ink); color: var(--ground); box-shadow: var(--shadow); z-index: 40; }
 @media (max-width: 860px) {
   #panel { position: fixed; inset: 0; width: auto; border-radius: 0; z-index: 5; }
-  .row .meta { display: none; }
+  .row .meta, .item progress { display: none; }
+  #side { position: fixed; inset: 0 auto 0 0; z-index: 12; width: 250px; padding: 14px 10px; background: var(--ground); border-right: 1px solid var(--rule); box-shadow: var(--shadow); }
   .manage, .keys { grid-template-columns: minmax(0, 1fr); }
   .manage .wide .link { flex-wrap: wrap; }
 }
@@ -270,7 +311,15 @@ const $ = (id) => document.getElementById(id)
 
 let ws = null, detail = null, cursor = null, anchor = null, rangeBase = null, dragging = null, drafts = {}, ctx = null
 const selected = new Set()
-const view = Object.assign({ board: false, sort: 'manual', team: '', project: '', assignee: '', label: '', priority: '', show: 'active' }, load('ptrack.view'))
+/** Filters for issues without a project or a person. A name never starts with a space. */
+const NONE = ' '
+const BLANK = { team: '', status: [], project: '', assignee: '', label: '', priority: '' }
+/** How issues are shown, and the filters of the current page. `scopes` keeps those of the other pages. */
+const view = Object.assign({ board: false, sort: 'manual', show: 'active', side: true, open: {}, scope: '', scopes: {} }, BLANK, load('ptrack.view'))
+// Settings from before there were team areas have no `scopes`, and say "none" with a hyphen.
+if (!load('ptrack.view').scopes) for (const key of ['project', 'assignee']) if (view[key] === '-') view[key] = NONE
+/** The page that is open: { page, team, tab, id }. Without a team it is about all of them. */
+let place = { page: 'issues' }
 let query = ''
 
 function load(key) { try { return JSON.parse(localStorage.getItem(key)) || {} } catch { return {} } }
@@ -322,7 +371,12 @@ async function act(work) {
 }
 
 async function refresh() {
-  ws = await api('GET', 'workspace')
+  const next = await api('GET', 'workspace')
+  // Filters somebody is still changing are left alone.
+  const follow = place.page === 'view' && !viewChanged()
+  ws = next
+  if (!exists(place)) go(place, detail ? null : 'replaceState')
+  else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
   if (detail) {
     try { detail = await api('GET', 'issues/' + detail.issue.identifier) } catch { closeIssue() }
   }
@@ -353,6 +407,10 @@ const IC = {
   labels: ['M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1 1 0 0 1 0 1.4l-4.3 4.3a1 1 0 0 1-1.4 0Z', 'M5.8 5.8h.01'],
   project: ['M8 2 13.5 5v6L8 14 2.5 11V5Z', 'M2.5 5 8 8l5.5-3', 'M8 8v6'],
   estimate: ['M8 2.8 13.5 13h-11Z'],
+  home: ['M2.5 7.3 8 2.6l5.5 4.7v6.2h-11Z', 'M6.4 13.5v-4h3.2v4'],
+  issues: ['M2.5 2.5h7.5V10H2.5Z', 'M6 12.8v.7h7.5V6h-.7'],
+  views: ['M8 2.8 14 6 8 9.2 2 6Z', 'M2 9.8 8 13l6-3.2'],
+  side: ['M2.5 3.5h11v9h-11Z', 'M6.3 3.5v9'],
   parent: ['M8 3.5v9', 'M4.5 7 8 3.5 11.5 7'],
   copy: ['M5.5 5.5h8v8h-8Z', 'M10.5 5.5v-3h-8v8h3'],
   del: ['M3 4.5h10', 'M6 4.5V3h4v1.5', 'M4.5 4.5l.7 9h5.6l.7-9'],
@@ -507,15 +565,239 @@ function takeImages(box) {
 // A file dropped beside a text box would otherwise open in place of ptrack.
 for (const kind of ['dragover', 'drop']) addEventListener(kind, (e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() })
 
+// ---- Places: all issues, all projects, and an area for each team ----
+
+const TEAM_PAGES = { home: 'Home', issues: 'Issues', projects: 'Projects', views: 'Views' }
+/** The parts of a team's issues, and the kinds of status each one shows. */
+const TABS = { active: ['Active', ['unstarted', 'started']], backlog: ['Backlog', ['backlog']], all: ['All issues', null] }
+const teamOf = (key) => ws.teams.find((t) => t.key === key)
+const viewOf = (id) => ws.views.find((v) => v.id === id)
+const projectOf = (uid) => ws.projects.find((p) => p.uid === uid)
+function exists(p) {
+  if (p.team && !teamOf(p.team)) return false
+  if (p.page === 'view') return (viewOf(p.id) || {}).team === p.team
+  if (p.page === 'project') { const project = projectOf(p.id); return !!project && (!p.team || project.teams.includes(p.team)) }
+  return true
+}
+/** Whether the page is a list of issues that can be filtered, rather than something about a team. */
+const listing = () => ['issues', 'view', 'project'].includes(place.page)
+const issuesOf = (team) => team ? { page: 'issues', team, tab: 'all' } : { page: 'issues' }
+
+function pathOf(p) {
+  if (!p.team) return { projects: '/projects', project: '/project/' + p.id }[p.page] || '/'
+  const rest = { home: '', issues: '/issues' + (p.tab === 'all' ? '' : '/' + p.tab), view: '/view/' + p.id, project: '/project/' + p.id }[p.page]
+  return '/team/' + p.team + (rest ?? '/' + p.page)
+}
+function placeAt(path) {
+  const [first, key, page, part] = path.split('/').slice(1)
+  if (first === 'projects') return { page: 'projects' }
+  if (first === 'project') return { page: 'project', id: key }
+  if (first !== 'team' || !key) return { page: 'issues' }
+  const team = key.toUpperCase()
+  if (page === 'issues') return { page, team, tab: Object.hasOwn(TABS, part) ? part : 'all' }
+  if (page === 'view') return { page, team, id: Number(part) }
+  if (page === 'project') return { page, team, id: part }
+  return { page: Object.hasOwn(TEAM_PAGES, page) ? page : 'home', team }
+}
+
+/**
+ * Opens a page. `how` says in which way the address changes; without it, it stays and so does an
+ * issue that is open, with what is being typed there. Every team keeps filters of
+ * its own, so that those of one never hide issues in another. A view starts with the ones it saved,
+ * and a project with none.
+ */
+function go(next, how = 'pushState') {
+  closeCtx()
+  if (next.team && !teamOf(next.team)) { toast('There is no team ' + next.team + '.'); next = { page: 'issues' } }
+  else if (!exists(next)) { toast(next.team ? teamOf(next.team).name + ' has no such ' + next.page + '.' : 'That project no longer exists.'); next = { page: next.page + 's', team: next.team } }
+  if (view.scope !== 'own') view.scopes[view.scope] = Object.fromEntries(Object.keys(BLANK).map((k) => [k, view[k]]))
+  view.scope = next.page === 'view' || next.page === 'project' ? 'own' : next.team || ''
+  Object.assign(view, BLANK, next.page === 'view' ? fromSaved(viewOf(next.id).filters) : view.scopes[view.scope])
+  if (next.team) view.open[next.team] = true
+  place = next; drawer = false; query = ''
+  if (how) detail = null
+  if ($('search')) $('search').value = ''
+  selected.clear(); rangeBase = cursor = anchor = null
+  if (how && location.pathname !== pathOf(place)) history[how](null, '', pathOf(place))
+  save()
+  renderFilters.force = true
+  render()
+  $('issues').scrollTop = 0
+}
+/** Props for a link that opens a page here, or in a new tab when it is clicked that way. */
+const to = (p) => ({ href: pathOf(p), onclick: (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; e.preventDefault(); go(p) } })
+
+const TEAM_COLORS = ['#c8553d', '#2f7f79', '#b7892b', '#6a5a94', '#4d7c3a', '#a34a72', '#3c6e9e', '#8a7a5c']
+const teamMark = (t) => h('span.who.team-mark', { color: TEAM_COLORS[t.id % TEAM_COLORS.length], 'aria-hidden': 'true' }, t.key.slice(0, 2))
+
+/** On a narrow screen the sidebar lies over the page, and closes again once it has been used. */
+const narrow = matchMedia('(max-width: 860px)')
+let drawer = false
+narrow.addEventListener('change', () => { drawer = false; render() })
+function toggleSide() {
+  if (narrow.matches) drawer = !drawer
+  else { view.side = !view.side; save() }
+  render()
+}
+// Drawing the page again also stops the click from reaching what is under the sidebar's shadow.
+addEventListener('pointerdown', (e) => { if (drawer && !$('side').contains(e.target) && !$('side-toggle').contains(e.target)) toggleSide() })
+function renderSide() {
+  const side = $('side'), top = side.scrollTop, focused = side.contains(document.activeElement) ? document.activeElement.dataset.nav : null
+  side.hidden = narrow.matches ? !drawer : !view.side
+  $('side-toggle').setAttribute('aria-expanded', String(!side.hidden))
+  const item = (text, icon, p) => {
+    const here = place.team === p.team && ({ view: 'views', project: 'projects' }[place.page] || place.page) === p.page
+    return h('a.nav', { ...to(p), 'data-nav': pathOf(p), 'aria-current': here && 'page' }, svg(IC[icon]), h('span', null, text))
+  }
+  side.replaceChildren(item('All issues', 'issues', { page: 'issues' }), item('All projects', 'project', { page: 'projects' }),
+    h('h2', null, 'Teams', h('button.add', { title: 'Add or change teams', 'aria-label': 'Add or change teams', onclick: manage }, '+')),
+    ...ws.teams.map((t) => {
+      const open = !!view.open[t.key]
+      return h('div', null,
+        h('button.nav', { 'data-nav': 'team ' + t.key, 'aria-expanded': String(open), title: t.name, onclick: () => { view.open[t.key] = !open; save(); render() } }, teamMark(t), h('span', null, t.name), h('span.arr', { 'aria-hidden': 'true' }, open ? '▾' : '▸')),
+        open && h('div.sub', { role: 'group', 'aria-label': t.name }, item('Home', 'home', { page: 'home', team: t.key }), item('Issues', 'issues', issuesOf(t.key)), item('Projects', 'project', { page: 'projects', team: t.key }), item('Views', 'views', { page: 'views', team: t.key })))
+    }))
+  side.scrollTop = top
+  const back = focused && side.querySelector('[data-nav="' + focused + '"]')
+  if (back) back.focus({ preventScroll: true })
+}
+
+function pageName() {
+  if (place.page === 'view') return viewOf(place.id).name
+  if (place.page === 'project') return projectOf(place.id).name
+  return place.team ? TEAM_PAGES[place.page] : place.page === 'projects' ? 'All projects' : 'All issues'
+}
+const pageTitle = () => place.team ? teamOf(place.team).name + ' › ' + pageName() : place.page === 'issues' ? 'ptrack' : pageName()
+function renderHead() {
+  const t = place.team && teamOf(place.team), v = place.page === 'view' && viewOf(place.id)
+  const btn = (text, onclick, cls = '') => h('button.btn' + cls, { onclick }, text)
+  const crumb = (kids, p) => [h('a', to(p), kids), h('span.faint', { 'aria-hidden': 'true' }, '›')]
+  $('head').replaceChildren(...[
+    h('div.crumbs', null, t && crumb([teamMark(t), t.name], { page: 'home', team: t.key }), v && crumb('Views', { page: 'views', team: t.key }), place.page === 'project' && crumb(t ? 'Projects' : 'All projects', { page: 'projects', team: place.team }), h('h1', null, pageName())),
+    t && place.page === 'issues' && h('div.seg', null, Object.entries(TABS).map(([tab, [name]]) => h('a', { ...to({ ...place, tab }), 'aria-current': place.tab === tab && 'page' }, name))),
+    h('div.gap'),
+    t && place.page === 'issues' && (place.tab !== 'all' || filtered()) && btn('Save view', saveView),
+    v && viewChanged() && btn('Save changes', () => act(() => api('PATCH', 'views/' + v.id, { filters: toSaved() })), '.main'),
+    v && btn('Rename', () => renameView(v)), v && btn('Delete', () => deleteView(v), '.danger'),
+    place.page === 'projects' && btn(t ? 'Add project' : 'New project', () => addProject(t)),
+    place.page === 'views' && btn('New view', () => newView(t)),
+  ].filter(Boolean))
+  if (!detail) document.title = pageTitle()
+}
+
+/** A team's front page: how much there is to do, what is under way and what changed last. */
+function homePage(t) {
+  const mine = ws.issues.filter((i) => i.team === t.key), going = mine.filter((i) => statusOf(i.status).kind === 'started')
+  const recent = [...mine].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 8), projects = ws.projects.filter((p) => p.teams.includes(t.key))
+  const line = (i) => h('div.item', null, h('button.go', { onclick: () => openIssue(i.identifier) }, track(i.status), h('span.id', null, i.identifier), h('span.name', null, i.title)), h('span.count', null, ago(i.updated_at)), who(i.assignee))
+  const tile = (tab) => { const [name, kinds] = TABS[tab]; return h('a', to({ page: 'issues', team: t.key, tab }), h('strong', null, String(mine.filter((i) => !kinds || kinds.includes(statusOf(i.status).kind)).length)), name) }
+  return h('div.page', null, h('div.tiles', null, Object.keys(TABS).map(tile)),
+    going.length > 0 && [h('h2', null, 'Under way'), going.map(line)],
+    projects.length > 0 && [h('h2', null, 'Projects'), projects.map((p) => projectLine(p, t))],
+    h('h2', null, 'Recently changed'), recent.length ? recent.map(line) : h('p.faint', null, 'This team has no issues yet.'))
+}
+
+function projectsPage(t) {
+  const list = ws.projects.filter((p) => !t || p.teams.includes(t.key))
+  if (list.length) return h('div.page', null, list.map((p) => projectLine(p, t)))
+  return h('div.empty', null, h('p', null, t ? t.name + ' has no projects yet. A project joins a team when you add it here, or when one of the team’s issues is put in it.' : 'There are no projects yet. Use one to group issues, in one team or across several.'),
+    h('button.btn.main', { onclick: () => addProject(t) }, t ? 'Add project' : 'New project'))
+}
+/** A project, how far along it is, and its teams. The link opens its issues, in one team or in all. */
+function projectLine(p, t) {
+  const all = ws.issues.filter((i) => i.project === p.name), done = all.filter(finished).length
+  return h('div.item', null, h('a.go', to({ page: 'project', team: t && t.key, id: p.uid }), h('span.dot', { color: p.color }), h('span.name', null, p.name)),
+    h('button.btn', { title: 'Choose the teams of ' + p.name, onclick: () => chooseTeams(p) }, p.teams.map((k) => teamOf(k).name).join(', ') || h('span.faint', null, 'No team')),
+    h('progress', { max: all.length || 1, value: done, 'aria-label': 'Finished issues in ' + p.name }), h('span.count.done', null, all.length ? done + ' of ' + all.length + ' finished' : 'No issues'))
+}
+function chooseTeams(p) {
+  const used = new Set(ws.issues.filter((i) => i.project === p.name).map((i) => i.team))
+  menu('Teams of ' + p.name + ', then press Escape', ws.teams.map((t) => ({ text: t.name, key: t.key, icon: teamMark(t), on: p.teams.includes(t.key), hint: used.has(t.key) ? 'has issues in it' : '' })), {
+    multi: true,
+    done: (all) => {
+      const changed = (on) => all.filter((o) => o.on === on && p.teams.includes(o.key) !== on).map((o) => o.key)
+      const add_teams = changed(true), remove_teams = changed(false)
+      if (add_teams.length || remove_teams.length) act(() => api('PATCH', 'projects/' + p.id, { add_teams, remove_teams }))
+    },
+  })
+}
+function addProject(t) {
+  // The database ignores the case of A to Z only.
+  const fold = (name) => name.replace(/[A-Z]/g, (c) => c.toLowerCase())
+  const others = t ? ws.projects.filter((p) => !p.teams.includes(t.key)) : []
+  menu(t ? 'Find a project, or name a new one' : 'Name the new project', others.map((p) => ({ text: p.name, icon: h('span.dot', { color: p.color }), hint: p.teams.map((k) => teamOf(k).name).join(', '), run: () => act(() => api('PATCH', 'projects/' + p.id, { add_teams: [t.key] })) })), {
+    free: (name) => ws.projects.some((p) => fold(p.name) === fold(name)) ? null : { text: 'Create “' + name + '”', run: () => act(() => api('POST', 'projects', { name, teams: t ? [t.key] : [] })) },
+  })
+}
+
+// ---- Views: filters a team has saved ----
+
+const fromSaved = (f) => ({ status: f.status, priority: f.priority || '', project: f.no_project ? NONE : f.project || '', assignee: f.unassigned ? NONE : f.assignee || '', label: f.label || '' })
+function toSaved() {
+  const own = (key) => view[key] && view[key] !== NONE ? view[key] : null
+  return { status: view.status, priority: own('priority'), project: own('project'), no_project: view.project === NONE, assignee: own('assignee'), unassigned: view.assignee === NONE, label: own('label') }
+}
+const filtered = () => Object.keys(BLANK).some((k) => view[k].length)
+function viewChanged() {
+  const now = toSaved(), old = viewOf(place.id).filters
+  return Object.keys(now).some((k) => k === 'status' ? [...now.status].sort().join() !== [...old.status].sort().join() : now[k] !== old[k])
+}
+function saveView() {
+  // A view has no tabs, so it gets the statuses that this one shows. None would mean all of them.
+  const only = shownStatuses().map((s) => s.key)
+  if (!only.length) { toast('This tab has none of the statuses you chose, so the view would be empty.'); return }
+  const name = prompt('Name this view of ' + teamOf(place.team).name + ':')
+  if (name) makeView(name, { ...toSaved(), status: place.tab === 'all' ? view.status : only })
+}
+function newView(t) {
+  const name = prompt('Name the new view of ' + t.name + ':')
+  if (name) makeView(name, { status: [] })
+}
+async function makeView(name, filters) {
+  const team = place.team, listed = listing()
+  let made
+  if (!await act(async () => { made = await api('POST', 'views', { team, name, filters }) })) return
+  // The view has these filters now, so the page they came from starts afresh.
+  if (listed) Object.assign(view, BLANK)
+  go({ page: 'view', team, id: made.id })
+}
+function renameView(v) { const name = prompt('Rename ' + v.name + ' to:', v.name); if (name && name !== v.name) act(() => api('PATCH', 'views/' + v.id, { name })) }
+function deleteView(v) {
+  if (!confirm('Delete the view ' + v.name + '? Its issues stay.')) return
+  act(async () => { await api('DELETE', 'views/' + v.id); if (place.id === v.id) go({ page: 'views', team: v.team }) })
+}
+/** Says in words what a view shows. */
+function describe(f) {
+  const parts = [f.status.length && f.status.map(nameOf).join(' or '), f.priority && PRIORITY[f.priority], f.no_project ? 'No project' : f.project, f.unassigned ? 'Unassigned' : f.assignee, f.label]
+  return parts.filter(Boolean).join(', ') || 'All issues'
+}
+function viewsPage(t) {
+  const list = ws.views.filter((v) => v.team === t.key)
+  if (!list.length) return h('div.empty', null, h('p', null, 'A view keeps a set of filters for ' + t.name + ' under a name. Everyone who uses ptrack can open it.'), h('button.btn.main', { onclick: () => newView(t) }, 'New view'))
+  return h('div.page', null, list.map((v) => h('div.item', null,
+    h('a.go', to({ page: 'view', team: t.key, id: v.id }), svg(IC.views), h('span.name', null, v.name), h('span.count', null, describe(v.filters))),
+    h('span.count', null, String(ws.issues.filter((i) => i.team === t.key && fits(i, fromSaved(v.filters))).length)),
+    h('button.x', { onclick: () => renameView(v) }, 'Rename'), h('button.x', { onclick: () => deleteView(v) }, 'Delete'))))
+}
+
 // ---- List and board ----
 
+const fits = (i, f) => (!f.status.length || f.status.includes(i.status)) &&
+  (!f.project || (f.project === NONE ? !i.project : i.project === f.project)) &&
+  (!f.assignee || (f.assignee === NONE ? !i.assignee : i.assignee === f.assignee)) &&
+  (!f.label || i.labels.includes(f.label)) && (!f.priority || i.priority === f.priority)
+/** The statuses that the tab and the filters leave. */
+function shownStatuses() {
+  const kinds = place.page === 'issues' && place.team ? TABS[place.tab][1] : null
+  return ws.statuses.filter((s) => (!kinds || kinds.includes(s.kind)) && (!view.status.length || view.status.includes(s.key)))
+}
 function visible() {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  if (!listing()) return []
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean), team = place.team || view.team, keys = new Set(shownStatuses().map((s) => s.key))
+  const project = place.page === 'project' && projectOf(place.id).name
+  const all = place.team || project || view.show === 'all' || view.board || words.length || view.status.length
   const found = ws.issues.filter((i) =>
-    (view.show === 'all' || view.board || words.length || !finished(i)) &&
-    (!view.team || i.team === view.team) && (!view.project || (view.project === '-' ? !i.project : i.project === view.project)) &&
-    (!view.assignee || (view.assignee === '-' ? !i.assignee : i.assignee === view.assignee)) &&
-    (!view.label || i.labels.includes(view.label)) && (!view.priority || i.priority === view.priority) &&
+    (all || !finished(i)) && keys.has(i.status) && (!team || i.team === team) && (!project || i.project === project) && fits(i, view) &&
     words.every((w) => (i.identifier + ' ' + i.title + ' ' + i.description).toLowerCase().includes(w)))
   const by = {
     priority: (a, b) => RANK[a.priority] - RANK[b.priority],
@@ -527,7 +809,7 @@ function visible() {
 const groups = () => {
   const all = visible()
   // The list starts with the work that is furthest along; the board runs left to right.
-  const order = view.board ? ws.statuses : [...ws.statuses.filter((s) => !ends(s)).reverse(), ...ws.statuses.filter(ends)]
+  const some = shownStatuses(), order = view.board ? some : [...some.filter((s) => !ends(s)).reverse(), ...some.filter(ends)]
   return order.map((s) => [s.key, all.filter((i) => i.status === s.key)])
 }
 const shown = () => groups().flatMap(([, list]) => list)
@@ -667,7 +949,8 @@ function checkBox(state, label, key, onclick) {
 
 function render() {
   if (!ws) return
-  renderBar(); renderFilters()
+  if (view.status.some((k) => !ws.statuses.some((s) => s.key === k))) view.status = view.status.filter((k) => ws.statuses.some((s) => s.key === k))
+  renderBar(); renderSide(); renderFilters(); renderHead()
   const all = groups(), box = $('issues'), flat = all.flatMap(([, l]) => l)
   const top = box.scrollTop, lanes = [...box.querySelectorAll('.lane > div')].map((l) => l.scrollTop), left = box.scrollLeft
   const focusedChk = document.activeElement && box.contains(document.activeElement) ? document.activeElement.dataset.chk : null
@@ -676,8 +959,9 @@ function render() {
   if (rangeBase) for (const id of [...rangeBase]) if (!visibleIds.has(id)) rangeBase.delete(id)
   if (cursor && !visibleIds.has(cursor)) cursor = null
   if (anchor && !visibleIds.has(anchor)) anchor = null
-  box.className = view.board ? 'board' : ''
-  if (view.board) box.replaceChildren(...all.map(([s, list]) => {
+  box.className = view.board && listing() ? 'board' : ''
+  if (!listing()) box.replaceChildren({ home: homePage, projects: projectsPage, views: viewsPage }[place.page](place.team && teamOf(place.team)))
+  else if (view.board) box.replaceChildren(...all.map(([s, list]) => {
     const lane = h('section.lane', { 'aria-label': nameOf(s) }, heading(s, list), h('div', null, list.map(card)))
     dropZone(lane, s, list)
     return lane
@@ -742,11 +1026,16 @@ function renderSelBar() {
     btn('Delete', 'Delete selected (⌘⌫)', remove, '.danger'))
 }
 function emptyState() {
-  if (!ws.issues.length) return h('div.empty', null, h('p', null, 'Nothing tracked yet. Write down the first thing you need to do.'), h('button.btn.main', { onclick: () => compose() }, 'New issue'))
+  const t = place.team && teamOf(place.team), start = h('button.btn.main', { onclick: () => compose() }, 'New issue')
+  if (!ws.issues.length) return h('div.empty', null, h('p', null, 'Nothing tracked yet. Write down the first thing you need to do.'), start)
+  const p = place.page === 'project' && projectOf(place.id)
+  if ((t || p) && !ws.issues.some((i) => (!t || i.team === t.key) && (!p || i.project === p.name))) return h('div.empty', null, h('p', null, p && t ? t.name + ' has no issues in ' + p.name + ' yet.' : (p || t).name + ' has no issues yet.'), start)
+  if (t || p) return h('div.empty', null, h('p', null, 'No issues here match.'), h('button.btn', { onclick: clearFilters }, 'Show all issues of ' + (p || t).name))
   return h('div.empty', null, h('p', null, 'No issues match. Finished issues are hidden unless you show them.'), h('button.btn', { onclick: clearFilters }, 'Show everything'))
 }
 function clearFilters() {
-  Object.assign(view, { team: '', project: '', assignee: '', label: '', priority: '', show: 'all' }); query = ''
+  if (place.page !== 'project') { const all = issuesOf(place.team); if (pathOf(all) !== pathOf(place)) go(all) }
+  Object.assign(view, BLANK, place.team ? {} : { show: 'all' }); query = ''
   if ($('search')) $('search').value = ''
   save(); render()
 }
@@ -754,19 +1043,32 @@ function clearFilters() {
 function renderBar() {
   const bar = $('bar')
   if (!bar.firstChild) bar.append(
+    h('button.x', { id: 'side-toggle', title: 'Show or hide the sidebar', 'aria-label': 'Sidebar', 'aria-controls': 'side', onclick: toggleSide }, h('span.ctx-ic', null, svg(IC.side))),
     h('div.brand', null, h('img', { src: '/favicon.svg', alt: '' }), 'ptrack'),
-    h('input', { id: 'search', type: 'search', placeholder: 'Search issues  ( / )', 'aria-label': 'Search issues', oninput: (e) => { query = e.target.value; render() } }),
+    h('input', { id: 'search', type: 'search', placeholder: 'Search issues  ( / )', 'aria-label': 'Search issues', oninput: (e) => {
+      const text = e.target.value
+      if (!listing()) { go(issuesOf(place.team)); e.target.value = text }
+      query = text; render()
+    } }),
     h('div.gap'),
     h('div.seg', { id: 'seg' }),
     h('button.btn', { onclick: commands, title: 'Commands (Ctrl+K or Cmd+K)' }, 'Commands'),
     h('button.btn', { onclick: manage }, 'Set up'),
     h('button.btn', { onclick: account, title: 'Your account and API keys' }, ws.me),
     h('button.btn.main', { onclick: () => compose(), title: 'New issue (C)' }, 'New issue'))
+  $('seg').hidden = !listing()
   $('seg').replaceChildren(...[['List', false], ['Board', true]].map(([name, on]) => h('button', { 'aria-pressed': String(view.board === on), onclick: () => setBoard(on) }, name)))
 }
 function setBoard(on) { view.board = on; save(); render() }
 
+function chooseStatuses() {
+  menu('Show which statuses? Then press Escape', ws.statuses.map((s) => ({ text: s.name, key: s.key, icon: track(s.key), on: view.status.includes(s.key) })), {
+    multi: true, done: (all) => { view.status = all.filter((o) => o.on).map((o) => o.key); save(); renderFilters.force = true; render() },
+  })
+}
 function renderFilters() {
+  $('filters').hidden = !listing()
+  if (!listing()) return
   if ($('filters').contains(document.activeElement) && document.activeElement.tagName === 'SELECT' && !renderFilters.force) return
   renderFilters.force = false
   const menu = (key, label, options) => {
@@ -779,12 +1081,13 @@ function renderFilters() {
   const plain = (key, label, options) => h('select', { 'aria-label': label, onchange: (e) => { view[key] = e.target.value; save(); renderFilters.force = true; render() } }, options.map(([v, t]) => h('option', { value: v, selected: view[key] === v }, t)))
   const n = visible().length
   $('filters').replaceChildren(
-    ws.teams.length > 1 ? menu('team', 'Any team', ws.teams.map((t) => [t.key, t.name])) : '',
-    menu('project', 'Any project', [['-', 'No project'], ...names(ws.projects)]),
-    menu('assignee', 'Anyone', [['-', 'Unassigned'], ...names(ws.users)]),
+    !place.team && ws.teams.length > 1 ? menu('team', 'Any team', ws.teams.map((t) => [t.key, t.name])) : '',
+    h('button.btn' + (view.status.length ? '.on' : ''), { onclick: chooseStatuses }, view.status.length > 1 ? view.status.length + ' statuses' : view.status.length ? nameOf(view.status[0]) : 'Any status'),
+    place.page === 'project' ? '' : menu('project', 'Any project', [[NONE, 'No project'], ...names(ws.projects)]),
+    menu('assignee', 'Anyone', [[NONE, 'Unassigned'], ...names(ws.users)]),
     menu('label', 'Any label', names(ws.labels)),
     menu('priority', 'Any priority', Object.entries(PRIORITY)),
-    view.board ? '' : plain('show', 'Which issues', [['active', 'Unfinished only'], ['all', 'Include finished']]),
+    view.board || place.team || place.page === 'project' || view.status.length ? '' : plain('show', 'Which issues', [['active', 'Unfinished only'], ['all', 'Include finished']]),
     plain('sort', 'Order', [['manual', 'My order'], ['priority', 'By priority'], ['updated', 'Recently changed'], ['due', 'By due date']]),
     h('span.count', null, n === 1 ? '1 issue' : n + ' issues'))
 }
@@ -794,21 +1097,29 @@ function renderFilters() {
 async function openIssue(id, push = true) {
   if (selected.size) selected.clear()
   rangeBase = null
-  try { detail = await api('GET', 'issues/' + id) } catch (e) { toast(e.message); return }
+  try { detail = await api('GET', 'issues/' + id) } catch (e) { toast(e.message); if (!push) render(); return }
   if (!selected.size) { cursor = detail.issue.identifier; anchor = cursor }
-  if (push && location.pathname !== '/issue/' + detail.issue.identifier) history.pushState(null, '', '/issue/' + detail.issue.identifier)
+  if (push && location.pathname !== '/issue/' + detail.issue.identifier) history.pushState({ at: pathOf(place) }, '', '/issue/' + detail.issue.identifier)
   render(); $('panel').scrollTop = 0
 }
 function closeIssue(push = true) {
   detail = null
-  if (push && location.pathname !== '/') history.pushState(null, '', '/')
-  document.title = 'ptrack'
+  if (push && location.pathname !== pathOf(place)) history.pushState(null, '', pathOf(place))
   render()
 }
-addEventListener('popstate', route)
-function route() {
+addEventListener('popstate', () => { if (ws) route(false) })
+/** Opens what the address says. An issue remembers which page it was opened from. */
+function route(first) {
   const m = /^\/issue\/(.+)$/.exec(location.pathname)
-  if (m) openIssue(decodeURIComponent(m[1]), false); else closeIssue(false)
+  const next = placeAt(m ? (history.state && history.state.at) || '/' : location.pathname)
+  let id = m && m[1]
+  try { id = id && decodeURIComponent(id) } catch { /* Malformed, so the server won't find it either. */ }
+  // Only the issue that the address names may stay open. The server ignores zeros in front of the
+  // number and the case of A to Z only.
+  if (m && detail && id.replace(/[a-z]/g, (c) => c.toUpperCase()).replace(/-0+(?=\d)/, '-') !== detail.issue.identifier) detail = null
+  if (first || pathOf(next) !== pathOf(place)) go(next, m ? null : 'replaceState')
+  else if (!m) closeIssue(false)
+  if (m) openIssue(id, false)
 }
 
 /** Rebuilding the panel would drop text being typed, so drafts are kept and focus is restored. */
@@ -989,7 +1300,8 @@ const asList = (t) => Array.isArray(t) ? t : [t]
 const targets = () => {
   const picked = shown().filter((i) => selected.has(i.identifier))
   if (picked.length) return picked
-  const one = cursor && issue(cursor)
+  // The panel can have newer data than the lists, and a team's Home has no list for the cursor.
+  const open = detail && detail.issue, one = open && (!cursor || cursor === open.identifier) ? open : cursor && issue(cursor)
   return one ? [one] : []
 }
 function shared(t, fn) {
@@ -1395,8 +1707,11 @@ function openCtx(e, clicked) {
 
 function compose(start = {}) {
   if (!ws.teams.length) { toast('Create a team first.'); manage(); return }
-  const own = (key) => (view[key] && view[key] !== '-' ? view[key] : null)
-  const d = Object.assign({ team: view.team || ws.teams[0].key, status: ws.statuses.find((s) => s.kind === 'unstarted').key, priority: view.priority || 'none', assignee: own('assignee'), project: own('project'), labels: view.label ? [view.label] : [], parent: null, estimate: null, due_date: null }, start)
+  // A new issue fits the list it is made from, or it would be hidden there.
+  const f = listing() ? view : BLANK, own = (key) => (f[key] && f[key] !== NONE ? f[key] : null)
+  const inside = place.page === 'project' && projectOf(place.id)
+  const usual = ws.statuses.find((s) => s.kind === 'unstarted'), some = listing() ? shownStatuses() : []
+  const d = Object.assign({ team: place.team || f.team || (inside && inside.teams[0]) || ws.teams[0].key, status: (some.includes(usual) || !some.length ? usual : some[0]).key, priority: f.priority || 'none', assignee: own('assignee'), project: inside ? inside.name : own('project'), labels: f.label ? [f.label] : [], parent: null, estimate: null, due_date: null }, start)
   d.set = (changes) => { Object.assign(d, changes); draw() }
   const title = h('input.big', { placeholder: 'What needs doing?', 'aria-label': 'Title', maxlength: 500, required: true })
   const text = h('textarea', { placeholder: 'Details, in Markdown', 'aria-label': 'Description', rows: 5, onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); form.requestSubmit() } } })
@@ -1428,13 +1743,16 @@ function compose(start = {}) {
 function manage() {
   const box = h('div.manage')
   const change = async (work) => { await act(work); draw() }
+  const losing = (n) => n ? ' ' + n + ' saved view(s) that filter by it will be deleted too.' : ''
   const section = (name, path, list, keyed) => {
+    const field = { Person: 'assignee', Project: 'project', Label: 'label' }[name]
+    const views = (x) => ws.views.filter((v) => keyed ? v.team === x.key : v.filters[field] === x.name).length
     const input = h('input', { placeholder: 'Add a ' + name.toLowerCase(), 'aria-label': name + ' name', required: true, maxlength: 80 })
     const key = keyed && h('input.key', { placeholder: 'KEY', 'aria-label': 'Team key', required: true, maxlength: 6, pattern: '[A-Za-z]{1,6}', title: '1 to 6 letters' })
     return h('section', null, h('h3', null, { Team: 'Teams', Person: 'People', Project: 'Projects', Label: 'Labels' }[name]),
       list.map((x) => h('div.link', null, x.color ? h('span.tag', { color: x.color }, x.name) : h('span', null, x.key + ' ' + x.name), h('span.count', null, String(x.issues)), h('div.gap'),
         h('button.x', { onclick: () => { const to = prompt('Rename ' + x.name + ' to:', x.name); if (to && to !== x.name) change(() => api('PATCH', path + '/' + x.id, { name: to })) } }, 'Rename'),
-        h('button.x', { onclick: () => { if (confirm('Delete ' + x.name + '?' + (x.issues && x.color ? ' It will be removed from ' + x.issues + ' issue(s).' : ''))) change(() => api('DELETE', path + '/' + x.id)) } }, 'Delete'))),
+        h('button.x', { onclick: () => { if (confirm('Delete ' + x.name + '?' + (x.issues && x.color ? ' It will be removed from ' + x.issues + ' issue(s).' : '') + (keyed ? (views(x) ? ' Its ' + views(x) + ' saved view(s) will be deleted too.' : '') : losing(views(x))))) change(() => api('DELETE', path + '/' + x.id)) } }, 'Delete'))),
       h('form', { onsubmit: (e) => { e.preventDefault(); change(() => api('POST', path, keyed ? { key: key.value, name: input.value } : { name: input.value })) } }, key, input, h('button.btn', null, 'Add')))
   }
   function statuses() {
@@ -1452,7 +1770,7 @@ function manage() {
         h('button.x', { onclick: () => { const to = prompt('Rename ' + s.name + ' to:', s.name); if (to && to !== s.name) set(s, { name: to }) } }, 'Rename'),
         h('button.x', { onclick: () => {
           if (s.issues) menu('Move its ' + s.issues + ' issue(s) to…', ws.statuses.filter((x) => x.key !== s.key).map((x) => ({ text: x.name, icon: track(x.key), run: () => drop(s, x.key) })))
-          else if (confirm('Delete ' + s.name + '?')) drop(s)
+          else if (confirm('Delete ' + s.name + '?' + losing(ws.views.filter((v) => v.filters.status.join() === s.key).length))) drop(s)
         } }, 'Delete'))
     }
     return h('section.wide', null, h('h3', null, 'Statuses'), h('p.faint', null, 'Issues in a completed or canceled status count as finished.'), ws.statuses.map(line),
@@ -1467,7 +1785,7 @@ function manage() {
 // ---- Signing in and your account ----
 
 function gate(logins) {
-  for (const id of ['bar', 'filters', 'stage']) $(id).hidden = true
+  for (const id of ['bar', 'stage']) $(id).hidden = true
   $('gate').hidden = false
   const brand = h('div.brand', null, h('img', { src: '/favicon.svg', alt: '' }), 'ptrack')
   if (!logins) {
@@ -1566,7 +1884,9 @@ function commands() {
     ['Delete ', remove, '⌘⌫'],
   ].map(([t, fn, hint]) => ({ text: t + whoText, hint, run: () => fn(list) })) : []
   const selCmds = selected.size ? [{ text: 'Clear selection', hint: 'Esc', run: clearSelection }] : []
-  menu('Type a command or find an issue', [...on, ...selCmds, { text: 'New issue', hint: 'C', run: () => compose() }, { text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }, { text: 'Clear filters and show everything', run: clearFilters }, { text: 'Set up teams, statuses, people, projects and labels', run: manage }, { text: 'Your account and API keys', run: account }, { text: 'Sign out', run: signOut }, { text: 'Keyboard shortcuts', hint: '?', run: help },
+  menu('Type a command or find an issue', [...on, ...selCmds, { text: 'New issue', hint: 'C', run: () => compose() }, { text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }, { text: 'Clear filters and show everything', run: clearFilters },
+    { text: 'Go to all issues', run: () => go({ page: 'issues' }) }, { text: 'Go to all projects', run: () => go({ page: 'projects' }) }, ...ws.teams.map((t) => ({ text: 'Go to ' + t.name, hint: t.key, icon: teamMark(t), run: () => go(issuesOf(t.key)) })),
+    { text: 'Set up teams, statuses, people, projects and labels', run: manage }, { text: 'Your account and API keys', run: account }, { text: 'Sign out', run: signOut }, { text: 'Keyboard shortcuts', hint: '?', run: help },
     ...ws.issues.map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), run: () => openIssue(o.identifier) }))])
 }
 
@@ -1583,6 +1903,7 @@ addEventListener('keydown', (e) => {
   if (e.altKey) return
   if (e.key === 'Escape') {
     if (typing) e.target.blur()
+    else if (drawer) toggleSide()
     else if (selected.size) clearSelection()
     else if (detail) closeIssue()
     return
@@ -1634,8 +1955,8 @@ document.addEventListener('visibilitychange', poll)
 async function start() {
   const session = await api('GET', 'session')
   if (!session.me) { gate(session.logins); return }
-  await refresh()
-  route()
+  ws = await api('GET', 'workspace')
+  route(true)
 }
 start().catch((e) => toast(e.message))
 "###
