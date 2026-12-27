@@ -1135,7 +1135,7 @@ function renderPanel() {
   document.title = i.identifier + ' ' + i.title
   const prop = (name, value, fn) => [h('dt', null, name), h('dd', null, h('button.prop', { 'aria-label': 'Change ' + name.toLowerCase(), onclick: () => fn(i) }, value))]
   const none = (text) => h('span.faint', null, text)
-  panel.replaceChildren(
+  panel.replaceChildren(...[
     h('div.phead', null, h('span.id', null, i.identifier), i.parent && h('button.count', { onclick: () => openIssue(i.parent) }, 'part of ' + i.parent), h('div.gap'),
       h('button.btn', { onclick: () => copy(i.identifier) }, 'Copy ID'), h('button.btn.danger', { onclick: () => remove(i) }, 'Delete'), h('button.btn', { onclick: () => closeIssue(), 'aria-label': 'Close issue' }, 'Close')),
     titleBox(i),
@@ -1150,7 +1150,8 @@ function renderPanel() {
     h('section.sec', null, h('h3', null, 'Links', h('button.add', { 'aria-label': 'Link an issue', title: 'Link an issue', onclick: () => chooseLink(i) }, '+')),
       detail.relations.map((r) => link(r, RELATION[r.kind], () => act(() => api('DELETE', 'relations/' + r.id))))),
     detail.attachments.length > 0 && h('section.sec', null, h('h3', null, 'Attachments'), detail.attachments.map(attachment)),
-    h('section.sec', null, h('h3', null, 'Comments and history'), timeline(), commentBox(i)))
+    h('section.sec', null, h('h3', null, 'Comments and history'), timeline(), commentBox(i)),
+  ].filter(Boolean))
   if (field) {
     const el = panel.querySelector('[data-field="' + field + '"]')
     if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(...range) } catch {} }
