@@ -1049,18 +1049,24 @@ function chooseLabels(t) {
     },
   })
 }
-const issueOptions = (t, run) => {
+const issueOptions = (t, run, current = null) => {
   const skip = new Set(asList(t).map((x) => x.identifier).filter(Boolean))
-  return ws.issues.filter((o) => !skip.has(o.identifier)).map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), on: false, run: () => run(o.identifier) }))
+  return ws.issues.filter((o) => !skip.has(o.identifier)).map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), on: current === o.identifier, mark: current === o.identifier ? '✓' : '', run: () => run(o.identifier) }))
 }
 const chooseParent = (t) => {
   const cur = shared(t, (i) => i.parent || null)
-  menu('Choose a parent issue' + suffix(t), [{ text: 'No parent', on: cur === null, run: () => apply(t, { parent: null }) }, ...issueOptions(t, (id) => apply(t, { parent: id }))])
+  menu('Choose a parent issue' + suffix(t), [{ text: 'No parent', on: cur === null, run: () => apply(t, { parent: null }) }, ...issueOptions(t, (id) => apply(t, { parent: id }), cur)])
 }
 const chooseLink = (i) => menu('How are they linked?', ['blocks', 'blocked_by', 'related', 'duplicate_of'].map((kind) => ({ text: RELATION[kind], run: () => menu(i.identifier + ' ' + RELATION[kind].toLowerCase() + '…', issueOptions(i, (id) => act(() => api('POST', 'issues/' + i.identifier + '/relations', { kind, issue: id })))) })))
+function estimateFree(s, onPick) {
+  if (!/^\d{1,4}$/.test(s)) return null
+  const n = +s
+  if (n > 1000 || ([1, 2, 3, 5, 8, 13].includes(n) && String(n) === s)) return null
+  return { text: n + ' points', run: () => onPick(n) }
+}
 const chooseEstimate = (t) => {
   const cur = shared(t, (i) => i.estimate)
-  menu('Points, or type a number' + suffix(t), [{ text: 'No estimate', on: cur === null, run: () => apply(t, { estimate: null }) }, ...[1, 2, 3, 5, 8, 13].map((n) => ({ text: String(n), on: cur === n, run: () => apply(t, { estimate: n }) }))], { free: (s) => /^\d{1,4}$/.test(s) && ![1, 2, 3, 5, 8, 13].includes(+s) ? { text: s + ' points', run: () => apply(t, { estimate: +s }) } : null })
+  menu('Points, or type a number' + suffix(t), [{ text: 'No estimate', on: cur === null, run: () => apply(t, { estimate: null }) }, ...[1, 2, 3, 5, 8, 13].map((n) => ({ text: String(n), on: cur === n, run: () => apply(t, { estimate: n }) }))], { free: (s) => estimateFree(s, (n) => apply(t, { estimate: n })) })
 }
 function chooseDue(t) {
   const cur = shared(t, (i) => i.due_date || null)
@@ -1188,7 +1194,7 @@ function openCtx(e, clicked) {
           ...[1, 2, 3, 5, 8, 13].map((n) => ({ text: String(n), mark: cur === n ? '✓' : '', run: () => apply(list, { estimate: n }) })),
         ]
       },
-      free: (s) => /^\d{1,4}$/.test(s) && ![1, 2, 3, 5, 8, 13].includes(+s) ? { text: s + ' points', run: () => apply(getTargets(), { estimate: +s }) } : null,
+      free: (s) => estimateFree(s, (n) => apply(getTargets(), { estimate: n })),
     }) },
     { label: 'Parent', icon: IC.parent, sub: () => ({
       placeholder: 'Choose a parent issue…',
@@ -1196,7 +1202,7 @@ function openCtx(e, clicked) {
         const list = getTargets(), cur = shared(list, (i) => i.parent || null)
         return [
           { text: 'No parent', mark: cur === null ? '✓' : '', run: () => apply(list, { parent: null }) },
-          ...issueOptions(list, (id) => apply(list, { parent: id })),
+          ...issueOptions(list, (id) => apply(list, { parent: id }), cur),
         ]
       },
     }) },
