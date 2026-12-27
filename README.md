@@ -38,6 +38,13 @@ The script copies itself to `~/.ptrack/ptrack-mini`. Use that copy from then on.
 
 Settings are in `~/.ptrack/mini.conf`. Issues live in a container volume named `ptrack-data`, not in `~/.ptrack`, so use `backup` to copy them.
 
+**Deploy from another Mac.** With this repository checked out, [`just`](https://just.systems), `gh` and `jq` installed, and SSH access to the mini without a password prompt, `just deploy` puts the newest version of `main` on GitHub on the mini. It waits for GitHub to test and build that version, runs `update` there, and checks that the image built from that commit is the one running. If the build fails, the mini stays as it is. `just status` shows which version is live and what isn't yet. First say where the mini is, in `~/.ptrack/deploy.conf`:
+
+```sh
+MINI=mini.local                      # its name for ssh
+URL=https://ptrack.example.com       # where ptrack opens, to check that it answers (optional)
+```
+
 **Opening it from another computer.** By default only the mini itself can open ptrack. Pick one:
 
 - Your whole network: `~/.ptrack/ptrack-mini install --lan`, then open `http://<mini-name>.local:7878` and sign in. This is plain HTTP, so someone who can listen in on your network could read passwords and issues. Use it only on a network you trust.
@@ -179,6 +186,7 @@ If you change the database, change it for both the web server and the MCP comman
 | `main.blood` | command line |
 | `Dockerfile` | container image, which also runs the tests |
 | `deploy/ptrack-mini` | setup script for a Mac with Apple Container |
+| `deploy/to-mini`, `Justfile` | `just deploy` and `just status` |
 
 ```sh
 blood check && blood test

@@ -1,0 +1,169 @@
+#!/bin/bash
+# Puts the newest version of main on GitHub on the Mac that runs ptrack, and checks that it is
+# live. See "Deploy from another Mac" in the README.
+set -euo pipefail
+
+REPO="MattFlower/ptrack"
+PACKAGE="mattflower/ptrack"
+CONFIG="$HOME/.ptrack/deploy.conf"
+
+# deploy.conf sets these. They aren't in here because the repository is public.
+MINI=""
+URL=""
+# shellcheck source=/dev/null
+if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'deploy: %s\n' "$*" >&2; exit 1; }
+
+on_mini() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$MINI" "$@"; }
+
+need_setup() {
+  local tool
+  for tool in gh jq curl ssh; do
+    command -v "$tool" >/dev/null || die "$tool isn't installed. Run: brew install $tool"
+  done
+  [ -n "$MINI" ] || die "Say where ptrack runs first. Put these two lines, with your own names, in $CONFIG:
+MINI=mini.local
+URL=https://ptrack.example.com"
+}
+
+# GitHub's image registry. Reading a public image takes a token, but no login.
+registry() {
+  local path="$1" token
+  shift
+  token="$(curl -fsS "https://ghcr.io/token?scope=repository:$PACKAGE:pull" | jq -er .token)" || return 1
+  curl -fsSL -H "Authorization: Bearer $token" \
+    -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json" \
+    "$@" "https://ghcr.io/v2/$PACKAGE/$path"
+}
+
+digest_of() {
+  registry "manifests/$1" --head | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }'
+}
+
+# The commit an image was built from.
+commit_of() {
+  local part
+  part="$(registry "manifests/$1" | jq -er '.manifests[] | select(.platform.architecture == "arm64") | .digest')" || return 1
+  part="$(registry "manifests/$part" | jq -er .config.digest)" || return 1
+  registry "blobs/$part" | jq -er '.config.Labels["org.opencontainers.image.revision"]'
+}
+
+newest_commit() { gh api "repos/$REPO/commits/main" --jq .sha; }
+
+describe() { gh api "repos/$REPO/commits/$1" --jq '"\(.sha[0:8]) \(.commit.message | split("\n")[0])"'; }
+
+changes_between() {
+  gh api "repos/$REPO/compare/$1...$2" --jq '.commits[] | "  \(.sha[0:8]) \(.commit.message | split("\n")[0])"'
+}
+
+live_digest() {
+  # shellcheck disable=SC2016 # The mini has to fill in its own PATH, which is short over SSH.
+  on_mini 'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" container inspect ptrack' \
+    | jq -er '.[0] | select(.status.state == "running") | .configuration.image.descriptor.digest' \
+    || die "Couldn't find ptrack running on $MINI."
+}
+
+# GitHub's main is what gets deployed, so commits that are only here would be left out.
+need_pushed() {
+  local missing
+  missing="$(jj log --ignore-working-copy --no-graph -r 'main@origin..main' \
+    -T '"  " ++ commit_id.short(8) ++ " " ++ description.first_line() ++ "\n"' 2>/dev/null || true)"
+  [ -z "$missing" ] || die "main has commits that aren't on GitHub yet:
+$missing
+Push them first with: jj git push --bookmark main"
+}
+
+build_of() {
+  gh run list --repo "$REPO" --workflow build.yml --branch main --commit "$1" --limit 1 \
+    --json databaseId,status,conclusion --jq '.[] | "\(.databaseId) \(.status) \(.conclusion)"'
+}
+
+wait_for_build() {
+  local id="" status="" conclusion="" waited=0
+  while true; do
+    read -r id status conclusion <<< "$(build_of "$1")"
+    if [ "$status" = completed ]; then break; fi
+    if [ "$waited" = 0 ]; then say "Waiting for GitHub to test and build it. That usually takes about 3 minutes."; fi
+    # After a push it takes GitHub a moment to start.
+    if [ -z "$id" ] && [ "$waited" -ge 60 ]; then die "GitHub hasn't started building it. See https://github.com/$REPO/actions"; fi
+    if [ "$waited" -ge 2400 ]; then die "GitHub is still building it after 40 minutes. See https://github.com/$REPO/actions"; fi
+    sleep 10
+    waited=$((waited + 10))
+  done
+  [ "$conclusion" = success ] || die "GitHub couldn't build it, so nothing was deployed. See https://github.com/$REPO/actions/runs/$id"
+}
+
+# ptrack-mini on the mini is a copy, which has to keep up with the repository.
+update_script() {
+  local new old
+  new="$(gh api "repos/$REPO/contents/deploy/ptrack-mini?ref=$1" -H "Accept: application/vnd.github.raw")"
+  old="$(on_mini 'cat ~/.ptrack/ptrack-mini')"
+  if [ "$new" = "$old" ]; then return 0; fi
+  bash -n <<< "$new" || die "The new ptrack-mini is damaged, so nothing was deployed."
+  say "Updating ptrack-mini"
+  on_mini 'cd ~/.ptrack && cat > ptrack-mini.new && chmod 755 ptrack-mini.new && mv ptrack-mini.new ptrack-mini' <<< "$new"
+}
+
+check_url() {
+  if [ -z "$URL" ]; then return 0; fi
+  # A proxy can take a moment to notice that ptrack is back.
+  for _ in $(seq 1 15); do
+    if curl -fs -o /dev/null --max-time 5 "$URL/"; then say "$URL answers."; return 0; fi
+    sleep 2
+  done
+  die "The new version runs on $MINI, but $URL doesn't answer."
+}
+
+deploy() {
+  local commit want live from
+  need_pushed
+  commit="$(newest_commit)"
+  say "Newest on GitHub: $(describe "$commit")"
+  wait_for_build "$commit"
+  want="$(digest_of "sha-${commit:0:7}")"
+  [ -n "$want" ] || die "GitHub has no image for ${commit:0:8}."
+  # The mini takes the image tagged latest, so that has to be this one.
+  [ "$(digest_of latest)" = "$want" ] || die "The latest image isn't from ${commit:0:8}. If something was just pushed, run this again."
+
+  live="$(live_digest)"
+  if [ "$live" = "$want" ]; then
+    say "That is live on $MINI already."
+    check_url
+    return 0
+  fi
+  if from="$(commit_of "$live")"; then
+    say "Going live:"
+    changes_between "$from" "$commit"
+  fi
+
+  update_script "$commit"
+  # shellcheck disable=SC2088 # The mini fills in its own home folder.
+  on_mini '~/.ptrack/ptrack-mini update' || die "The update failed. To see why: ssh $MINI '~/.ptrack/ptrack-mini logs'"
+  live="$(live_digest)"
+  [ "$live" = "$want" ] || die "$MINI runs another image than the one built from ${commit:0:8}: $live"
+  check_url
+  say "Deployed ${commit:0:8} to $MINI."
+}
+
+status() {
+  local image live commit
+  image="$(live_digest)"
+  live="$(commit_of "$image")" || die "Can't tell which version $MINI runs: $image"
+  commit="$(newest_commit)"
+  say "Live on $MINI: $(describe "$live")"
+  if [ "$live" = "$commit" ]; then
+    say "That is the newest version."
+  else
+    say "Not live yet:"
+    changes_between "$live" "$commit"
+  fi
+}
+
+cd "$(dirname "$0")"
+case "${1:-}" in
+  "") need_setup; deploy ;;
+  --status) need_setup; status ;;
+  *) say "usage: to-mini [--status]" >&2; exit 2 ;;
+esac
