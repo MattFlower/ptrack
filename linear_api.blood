@@ -422,7 +422,7 @@ priv fn Api.scalar(mut a: Api, node: Node, name: str) -> std.json.Value needs { 
             "id" => text_value(it.uid),
             "name" => text_value(it.name),
             "color" => text_value(it.color),
-            "url" => text_value("${a.base}/"),
+            "url" => text_value("${a.base}/project/${it.uid}"),
             _ => .Null,
         },
         .Issue { it } => a.issue_scalar(it, name),
