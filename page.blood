@@ -651,6 +651,7 @@ function shiftMove(delta) {
     rangeBase = new Set(selected)
   } else if (!anchor || !list.some((x) => x.identifier === anchor)) {
     anchor = list[at].identifier
+    rangeBase = new Set(selected)
   }
   applyRange(anchor, list[nextAt].identifier)
   cursor = list[nextAt].identifier
@@ -941,16 +942,20 @@ function dialog(kind, ...kids) {
  * stays open and toggles. `free(text)` can offer one more option built from what was typed.
  */
 function menu(placeholder, options, { multi = false, nums = false, free = null, done = null } = {}) {
-  let at = Math.max(0, options.findIndex((o) => o.on)), list = options
+  let at = Math.max(0, options.findIndex((o) => o.on)), list = options, pending = Promise.resolve()
   const box = h('div.opts', { role: 'listbox' })
   const input = h('input', { placeholder, 'aria-label': placeholder, oninput: () => { at = 0; draw() } })
   const el = dialog('.menu', input, box)
-  if (multi) el.addEventListener('close', () => done(options))
+  if (multi) el.addEventListener('close', () => pending.then(() => done(options)))
   const choose = async (o) => {
     if (!o) return
     if (!multi) { el.close(); o.run(); return }
-    if (o.make) { const made = await o.make(); if (!made) return; options.push(made); input.value = '' }
-    else if (o.toggle) o.toggle(o)
+    if (o.make) {
+      const work = o.make().then((made) => { if (!made) return; options.push(made); if (el.open) { input.value = ''; draw() } })
+      pending = pending.then(() => work)
+      return
+    }
+    if (o.toggle) o.toggle(o)
     else o.on = !o.on
     draw()
   }
@@ -1538,7 +1543,7 @@ const KEYS = [
   ['S', 'Status'], ['P', 'Priority'],
   ['A', 'Assignee'], ['L', 'Labels'],
   ['⇧P', 'Project'], ['⇧D', 'Due date'],
-  ['⇧E', 'Estimate'], ['⌘⌫', 'Delete selected'],
+  ['⇧E', 'Estimate'], ['⌘⌫', 'Delete'],
   ['B', 'Switch list and board'], ['⌘K / Ctrl K', 'Commands'],
   ['?', 'This help'],
 ]
