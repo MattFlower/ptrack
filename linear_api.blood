@@ -736,9 +736,15 @@ priv fn Api.find_team(a: Api, given: str) -> TeamRec fails { Error } {
 
 priv fn Api.find_user(a: Api, given: str) -> NamedRec fails { Error } { named(a.users, "User", if given == "me" { a.me } else { given })? }
 
-/// A name means the status as `team` sees it.
+/// A name means the status as `team` sees it, and so does the id that the status has in another
+/// team. If that is triage and `team` doesn't use it, there is nothing to find.
 priv fn Api.find_state(a: Api, given: str, team: Option<i64>) -> StateRec fails { Error } {
-    for s in a.states { if s.uid == given { return s.clone() } }
+    for s in a.states {
+        if s.uid != given { continue }
+        if team is .None || team == .Some(s.team) { return s.clone() }
+        for own in a.states { if team == .Some(own.team) && own.key == s.key { return own.clone() } }
+        fail missing("WorkflowState", given)
+    }
     for s in a.states { if (team is .None || team == .Some(s.team)) && (s.key == given || same_text(s.name, given)) { return s.clone() } }
     fail missing("WorkflowState", given)
 }
