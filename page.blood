@@ -267,7 +267,7 @@ dialog.setup { width: min(720px, calc(100vw - 24px)); }
 .choices fieldset { border: 0; margin: 0; padding: 0; } .choices legend { padding: 0; margin-bottom: 2px; color: var(--soft); font-size: 13px; }
 .tick { display: flex; gap: 8px; align-items: center; padding: 2px 0; } .tick input { margin: 0; accent-color: var(--teal); }
 .some { padding-left: 21px; }
-dialog > .actions { margin-top: 20px; } .manage-keys .secret + .actions { margin-bottom: 14px; }
+dialog > .actions { margin-top: 20px; } .manage-keys .secret ~ .actions:last-child { margin-bottom: 14px; }
 #gate { flex: 1; display: grid; place-content: center; padding: 24px; }
 #gate form { width: min(320px, calc(100vw - 48px)); }
 #gate .btn { text-align: center; }
@@ -2061,6 +2061,18 @@ function keyChoices() {
   }]
 }
 
+/** For each agent, the shell command that adds ptrack to it. */
+function agentCommands(key) {
+  const url = location.origin + '/mcp', header = '"Authorization: Bearer ' + key + '"'
+  return [
+    ['Claude Code', 'claude mcp add --scope user --transport http ptrack ' + url + ' --header ' + header],
+    // Codex can only be told the name of a variable that holds the key, so this writes the key into its settings.
+    // Adding ptrack first drops the old key, so running it again is safe.
+    ['Codex', 'codex mcp add ptrack --url ' + url + ' && printf \'\\n[mcp_servers.ptrack.http_headers]\\nAuthorization = "Bearer ' + key + '"\\n\' >> "${CODEX_HOME:-$HOME/.codex}/config.toml"'],
+    ['Antigravity', 'agy mcp add --header ' + header + ' ptrack ' + url],
+  ]
+}
+
 async function account() {
   const box = h('div')
   const el = dialog('', h('h2', null, ws.me), box, h('div.actions', null, h('button.btn', { onclick: () => el.close() }, 'Done'), h('button.btn', { onclick: () => { el.close(); changePassword() } }, 'Change password'), h('div.gap'), h('button.btn.danger', { onclick: signOut }, 'Sign out')))
@@ -2071,8 +2083,9 @@ async function account() {
     const [choices, chosen] = keyChoices()
     box.replaceChildren(h('section.manage-keys', null, h('h3', null, 'API keys'),
       h('p.faint', null, 'A key lets a program work on issues as you. Programs made for Linear use ' + location.origin + '/graphql, and agents use ' + location.origin + '/mcp.'),
-      made ? h('div', null, h('p', null, 'Copy the key for “' + made.name + '” now. It won’t be shown again.'), h('code.secret', null, made.key), h('div.actions', null, h('button.btn', { onclick: () => copySecret(made.key, 'Copied the key') }, 'Copy key'),
-        made.agent && h('button.btn', { onclick: () => copySecret('claude mcp add --scope user --transport http ptrack ' + location.origin + '/mcp --header "Authorization: Bearer ' + made.key + '"', 'Copied the command') }, 'Copy Claude Code command'))) : null,
+      made ? h('div', null, h('p', null, 'Copy the key for “' + made.name + '” now. It won’t be shown again.'), h('code.secret', null, made.key), h('div.actions', null, h('button.btn', { onclick: () => copySecret(made.key, 'Copied the key') }, 'Copy key')),
+        made.agent && [h('p', null, 'Or copy the command that adds ptrack to an agent, and run it in a terminal:'), h('div.actions', null, agentCommands(made.key).map(([agent, command]) =>
+          h('button.btn', { onclick: () => copySecret(command, 'Copied the command for ' + agent) }, agent)))]) : null,
       keys.map((k) => h('div.link', null, h('span', null, k.name), h('span.id', null, k.hint + '…'), h('span.count', null, allowed(k)), h('span.count', null, k.last_used_at ? ['used ', ago(k.last_used_at)] : 'never used'), h('div.gap'),
         h('button.x', { onclick: () => { if (confirm('Revoke “' + k.name + '”? Programs using it stop working at once.')) attempt(async () => { await api('DELETE', 'keys/' + k.id); await draw() }) } }, 'Revoke'))),
       h('form.new-key', { onsubmit: (e) => { e.preventDefault(); attempt(async () => { const c = chosen(), key = await api('POST', 'keys', { name: name.value, ...c }); await draw({ ...key, agent: !c.teams && (c.scopes.includes('full') || c.scopes.includes('read')) }) }) } }, h('h3', null, 'New key'), name, choices, h('div.actions', null, h('button.btn', null, 'Create key')))))

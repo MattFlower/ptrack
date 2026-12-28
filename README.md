@@ -158,16 +158,34 @@ curl http://localhost:7878/graphql -H "Authorization: ptk_..." -H "Content-Type:
 
 ### Use it from an agent
 
-From any computer that can reach the web server, with an API key:
+From any computer that can reach the web server, with an API key. When you create a key that agents can use, the browser offers these commands with the key and address filled in.
+
+Claude Code:
 
 ```sh
 claude mcp add --scope user --transport http ptrack http://localhost:7878/mcp --header "Authorization: Bearer ptk_..."
 ```
 
-On the computer that holds the database, without a key or a web server:
+Codex, which has no option for the key itself, so the second half adds it to Codex's settings:
+
+```sh
+codex mcp add ptrack --url http://localhost:7878/mcp && printf '\n[mcp_servers.ptrack.http_headers]\nAuthorization = "Bearer ptk_..."\n' >> "${CODEX_HOME:-$HOME/.codex}/config.toml"
+```
+
+Antigravity:
+
+```sh
+agy mcp add --header "Authorization: Bearer ptk_..." ptrack http://localhost:7878/mcp
+```
+
+To change the key later, run the command again with the new one. Claude Code needs `claude mcp remove --scope user ptrack` first.
+
+On the computer that holds the database, without a key or a web server, the line for your agent:
 
 ```sh
 claude mcp add --scope user ptrack -- "$PWD/bin/ptrack" mcp
+codex mcp add ptrack -- "$PWD/bin/ptrack" mcp
+agy mcp add ptrack "$PWD/bin/ptrack" mcp
 ```
 
 Other MCP clients can use either one. Anyone who can read the database file can use the second, so it needs no login; its changes are credited to the agent's own name. Changes show up in the browser within about two seconds.
