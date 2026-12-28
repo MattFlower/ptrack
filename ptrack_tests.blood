@@ -368,6 +368,57 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
     }
 }
 
+test "a Linear import stores no control characters in names and titles" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let kept = create_named(.Label, "Release Notes", .None)?.id
+        let data = read_linear()?
+        for i in 0..data.teams.len() { if data.teams[i].id == "t1" { data.teams[i].name = "Engi\u{7f}neering" } }
+        for i in 0..data.users.len() {
+            // Without a name, the name they are shown with counts.
+            if data.users[i].id == "u1" { data.users[i].name = "\u{7f}"; data.users[i].display_name = "Sam\u{1f}Lee" }
+            if data.users[i].id == "u2" { data.users[i].name = "Zoë\u{1}Lee" }
+        }
+        data.users.push(LinearUser { id: "u3", name: "", display_name: "\u{1}" })
+        data.projects[0].name = "Lau\u{7f}nch"
+        for i in 0..data.labels.len() {
+            if data.labels[i].id == "l1" { data.labels[i].name = "Release\u{7f}Notes" }
+            // Label lists are read with this one between the names.
+            if data.labels[i].id == "l2" { data.labels[i].name = "A\u{1f}PI" }
+        }
+        for i in 0..data.issues.len() {
+            if data.issues[i].id == "i1" {
+                data.issues[i].title = "Pär\u{0}ent\u{7f}"
+                data.issues[i].state = LinearState { name: "Code\u{7f}Check", kind: "started" }
+            }
+            if data.issues[i].id == "i2" {
+                data.issues[i].assignee = .Some(LinearRef { id: "u3" })
+                data.issues[i].creator = .Some(LinearRef { id: "u3" })
+            }
+        }
+        data.attachments[0].title = "PR\u{1b}1"
+        data.attachments[0].subtitle = .Some("Mer\u{7f}ged")
+        for i in 0..data.comments.len() {
+            if data.comments[i].bot_actor is .Some(_) { data.comments[i].bot_actor = .Some(LinearName { name: .Some("Git\u{7f}Hub") }) }
+        }
+
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.statuses.contains("Code Check")
+        let top = get_issue("ENG-7")?
+        assert top.issue.title == "Pär ent"
+        assert top.issue.assignee == .Some("Sam Lee")
+        assert top.issue.project == .Some("Lau nch")
+        assert top.issue.labels == ["Area/A PI", "Release Notes"]
+        assert sql"SELECT id FROM labels WHERE name LIKE 'Release%'".scalar<i64>()? == kept
+        assert top.attachments[0].title == "PR 1" && top.attachments[0].subtitle == .Some("Mer ged")
+        assert top.comments[0].author == "Zoë Lee" && top.comments[1].author == "Git Hub"
+        assert list_teams()?.any({ t => t.name == "Engi neering" })
+        // Someone without any usable name is called the same everywhere.
+        let child = get_issue("ENG-9")?
+        assert child.issue.assignee == .Some("Unnamed") && child.activity[0].actor == "Unnamed"
+    }
+}
+
 test "a Linear import stops when an identifier is already taken" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?

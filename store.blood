@@ -100,13 +100,15 @@ priv fn one_of(what: str, value: str, allowed: [str]) -> str fails { Error } {
     fail invalid("Unknown $what \"$value\". Use one of: $list.")
 }
 
+/// Whether `c` is a line break or control character, which names and titles can't contain.
+priv fn is_control(c: u32) -> bool { c < 32 || c == 127 }
+
 priv fn clean(what: str, value: str, max: u64) -> str fails { Error } {
     let text = value.trim()
     if text.is_empty() { fail invalid("$what can't be empty.") }
     if text.len() > max { fail invalid("$what is too long (the limit is $max bytes).") }
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b < 32 || b == 127 { fail invalid("$what can't contain line breaks or control characters.") }
+    for c in text.chars() {
+        if is_control(c) { fail invalid("$what can't contain line breaks or control characters.") }
     }
     text
 }
