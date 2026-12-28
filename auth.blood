@@ -312,3 +312,11 @@ pub fn Caller.actor(c: Caller) -> Actor {
         .Key { name, key_name, .. } => Actor { name: "$name ($key_name)", person: .Some(name.clone()) },
     }
 }
+
+/// Which login a page is signed in with. It stays the same when the person is renamed. It says when the
+/// login was made too, because its number can be given out again after it is removed. API keys don't get
+/// it: they have no page, and a limited one has no business knowing that.
+pub fn Caller.login(c: Caller) -> Option<str> needs { sql.Db } fails { Error } {
+    let .Person { account, .. } = c else { return .None }
+    .Some(sql"SELECT id || ' ' || created_at FROM accounts WHERE id = $account".scalar<str>() catch { e => fail storage(e) })
+}

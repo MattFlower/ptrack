@@ -2262,16 +2262,24 @@ addEventListener('keydown', (e) => {
   if (run) { e.preventDefault(); run() }
 })
 
+/** The login that this page was loaded for. */
+let login = null
 /** Picks up changes made elsewhere, such as by an agent over MCP. */
 async function poll() {
   if (document.hidden || dragging || !ws) return
-  try { if ((await api('GET', 'revision')).revision !== ws.revision) await refresh() } catch {}
+  try {
+    const now = await api('GET', 'revision')
+    // Somebody else signed in from another tab, and must not find what was being typed here.
+    if (now.login !== login) location.reload()
+    else if (now.revision !== ws.revision) await refresh()
+  } catch {}
 }
 setInterval(poll, 2000)
 document.addEventListener('visibilitychange', poll)
 async function start() {
   const session = await api('GET', 'session')
   if (!session.me) { gate(session.logins); return }
+  login = session.login
   ws = await api('GET', 'workspace')
   route(true)
 }
