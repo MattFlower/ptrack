@@ -484,6 +484,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     let known = imported_in()?
     let last_team = sql"SELECT COALESCE(MAX(id), 0) FROM teams".scalar<i64>() catch { e => fail storage(e) }
     let fresh: Set<str> = Set.new()
+    let reviewing: Set<i64> = Set.new()
     let clashes: Vec<str> = []
 
     for i in data.issues {
@@ -496,7 +497,10 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         if used > 0 { clashes.push("${team.key}-$number"); continue }
 
         let status = ensure_status_in(i.state, mut out.statuses)?
-        if i.state.kind == "triage" { run_in(sql"UPDATE teams SET triage = 1 WHERE id = $team_id")? }
+        if i.state.kind == "triage" {
+            run_in(sql"UPDATE teams SET triage = 1 WHERE id = $team_id")?
+            reviewing.insert(team_id)
+        }
         let text = (i.description ?? "").clone()
         if attached.get_cloned(i.id) is .Some(list) { text = "${text.trim()}\n\n**Links from Linear**\n\n$list".trim() }
         let id = insert_linear_issue_in(i, team_id, number, status, text, people, projects)?
@@ -559,6 +563,11 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     }
     // Linear's lists of members aren't read, so everyone belongs to the teams that are new here.
     run_in(sql"INSERT OR IGNORE INTO team_members(team_id, user_id) SELECT t.id, u.id FROM teams t CROSS JOIN users u WHERE t.id > $last_team")?
+    // The same goes for an older team that has nobody to review what is now in its triage.
+    for team in reviewing.items_view() {
+        let members = sql"SELECT count(*) FROM team_members WHERE team_id = $team".scalar<i64>() catch { e => fail storage(e) }
+        if members == 0 { run_in(sql"INSERT INTO team_members(team_id, user_id) SELECT $team, id FROM users")? }
+    }
     // This comes last, when every issue that a text may mention exists.
     rewrite_texts_in(copies)?
     run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?

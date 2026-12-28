@@ -23,7 +23,7 @@ pub fn change_team(actor: Actor, id: i64, patch: TeamPatch) -> Team needs { sql.
     let tx = begin()?
     errdefer rollback(tx)
     let out = provide { sql.InTx(tx) } {
-        let _ = team_by_id_in(id)?
+        check_may_change_in(actor, team_by_id_in(id)?)?
         if patch.name is .Some(raw) {
             let label = clean("A team name", raw, MAX_NAME)?
             run_in(sql"UPDATE teams SET name = $label WHERE id = $id")?
@@ -42,6 +42,14 @@ pub fn change_team(actor: Actor, id: i64, patch: TeamPatch) -> Team needs { sql.
     }
     commit(tx)?
     out
+}
+
+/// Only members change a team that uses triage, or anyone could let themselves in and skip the
+/// review. If none of them has a login, nobody could ever change it again, so then everyone may.
+priv fn check_may_change_in(actor: Actor, team: Team) needs { sql.Db } fails { Error } {
+    if !team.triage || is_member_in(actor, team.id)? { return }
+    let able = sql"SELECT count(*) FROM team_members m JOIN accounts a ON a.user_id = m.user_id WHERE m.team_id = ${team.id}".scalar<i64>() catch { e => fail storage(e) }
+    if able > 0 { fail Error.Forbidden { message: "${team.name} uses triage, so only its members can change it. Ask one of them to add you." } }
 }
 
 priv fn team_by_id_in(id: i64) -> Team needs { sql.Db } fails { Error } {

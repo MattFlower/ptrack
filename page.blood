@@ -1905,7 +1905,7 @@ function manage() {
     const input = h('input', { placeholder: 'Add a ' + name.toLowerCase(), 'aria-label': name + ' name', required: true, maxlength: 80 })
     const key = keyed && h('input.key', { placeholder: 'KEY', 'aria-label': 'Team key', required: true, maxlength: 6, pattern: '[A-Za-z]{1,6}', title: '1 to 6 letters' })
     return h('section' + (keyed ? '.wide' : ''), null, h('h3', null, { Team: 'Teams', Person: 'People', Project: 'Projects', Label: 'Labels' }[name]),
-      keyed && h('p.faint', null, 'With triage, issues from people who aren’t members of the team wait until a member accepts them.'),
+      keyed && h('p.faint', null, 'With triage, issues from people who aren’t members of the team wait until a member accepts them. Only members can change such a team, unless none of them has a login.'),
       list.map((x) => h('div.link', null, x.color ? h('span.tag', { color: x.color }, x.name) : h('span', null, x.key + ' ' + x.name), h('span.count', null, String(x.issues)), h('div.gap'),
         keyed && [h('label.tick', null, h('input', { type: 'checkbox', checked: x.triage, 'aria-label': 'Triage in ' + x.name, onchange: (e) => change(() => api('PATCH', path + '/' + x.id, { triage: e.target.checked })) }), 'Triage'),
           h('button.x.folk', { title: x.members.join(', '), 'aria-label': 'Choose the members of ' + x.name, onclick: () => chooseMembers(x, change) }, x.members.length === 1 ? '1 member' : x.members.length + ' members')],

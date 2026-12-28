@@ -924,6 +924,38 @@ test "teams have members" {
     }
 }
 
+test "only members change a team that uses triage" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        add_login("Grace", "correct horse")?
+        let grace = sign_in("Grace", "correct horse")?
+        let by_key = create_key(session_caller(grace)?, NewKey { name: "laptop", scopes: ["full"] })?.key
+        let web = create_team(Actor.of("ada"), "WEB", "Website")?
+        provide { Web([]) } {
+            let path = "/api/teams/${web.id}"
+            // Without triage it doesn't matter who is in a team.
+            assert send(grace, .Patch, path, r#"{"name":"Site"}"#).status == 200
+            assert send(me, .Patch, path, r#"{"triage":true}"#).status == 200
+            let before = list_teams()?[1]
+            for change in [r#"{"add_members":["Grace"]}"#, r#"{"remove_members":["ada"],"add_members":["Grace"]}"#, r#"{"triage":false}"#, r#"{"name":"Mine"}"#] {
+                let refused = send(grace, .Patch, path, change)
+                assert refused.status == 403 && refused.body_text()?.contains("only its members can change it")
+                assert http.call_req(http.TestReq.new(.Patch, path).host("localhost:7878").header("Authorization", "Bearer $by_key").body_json(change)).status == 403
+            }
+            assert list_teams()?[1] == before
+
+            assert send(me, .Patch, path, r#"{"add_members":["Grace"]}"#).status == 200
+            assert send(grace, .Patch, path, r#"{"name":"Ours","remove_members":["Grace"]}"#).status == 200
+            assert send(grace, .Patch, path, r#"{"add_members":["Grace"]}"#).status == 403
+
+            // Nobody is left who could let her in.
+            remove_login("ada")?
+            assert send(grace, .Patch, path, r#"{"add_members":["Grace"]}"#).json<Team>()?.members == ["ada", "Grace"]
+        }
+    }
+}
+
 test "only people count as members, not names that look like theirs" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
@@ -1026,6 +1058,26 @@ test "the triage status gets a name that is free" {
         migrate()?
         let made = list_statuses()?[0]
         assert made.kind == "triage" && made.name == "Triage inbox 2" && made.key == status_key(made.name)
+    }
+}
+
+test "an import leaves no team with triage and nobody to review" {
+    for member in ["", "Ada"] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let _ = create_named(.User, "Ada", .None)?
+            for key in ["ENG", "OPS"] { let _ = create_team(if member.is_empty() { Actor.program("bot") } else { Actor.of(member) }, key, key)? }
+            let data = read_linear()?
+            for i in 0..data.issues.len() {
+                if data.issues[i].id == "i1" { data.issues[i].state = LinearState { name: "Inbox", kind: "triage" } }
+            }
+            let _ = import_linear(data, [], false)?
+            for t in list_teams()? {
+                // Members that somebody chose stay as they are, and so do teams that nothing waits in.
+                let expected: Vec<str> = if t.key == "PT" { [] } else if !member.is_empty() { ["Ada"] } else if t.key == "ENG" { ["Ada", "Sam Lee"] } else { [] }
+                assert t.members == expected && t.triage == (t.key == "ENG")
+            }
+        }
     }
 }
 
