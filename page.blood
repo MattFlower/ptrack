@@ -2088,7 +2088,7 @@ function gate(logins) {
   $('gate').replaceChildren(h('form.form', { onsubmit: async (e) => {
     e.preventDefault()
     button.disabled = true
-    try { await api('POST', 'session', { name: name.value, password: password.value }); location.reload() } catch (e) { wrong.textContent = e.message; button.disabled = false; password.select() }
+    try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) { wrong.textContent = e.message; button.disabled = false; password.select() }
   } }, brand, h('label', null, 'Name', name), h('label', null, 'Password', password), wrong, button))
   name.focus()
 }
@@ -2265,8 +2265,8 @@ addEventListener('keydown', (e) => {
 /** The login that this page was loaded for. */
 let login = null
 /** Picks up changes made elsewhere, such as by an agent over MCP. */
-async function poll() {
-  if (document.hidden || dragging || !ws) return
+async function check() {
+  if (!ws) return
   try {
     const now = await api('GET', 'revision')
     // Somebody else signed in from another tab, and must not find what was being typed here.
@@ -2274,6 +2274,10 @@ async function poll() {
     else if (now.revision !== ws.revision) await refresh()
   } catch {}
 }
+const poll = () => { if (!document.hidden && !dragging) check() }
+/** Signing in tells the other tabs, which check at once who that was, also in the background. */
+const tabs = new BroadcastChannel('ptrack')
+tabs.onmessage = check
 setInterval(poll, 2000)
 document.addEventListener('visibilitychange', poll)
 async function start() {
