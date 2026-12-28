@@ -1422,11 +1422,97 @@ test "an imported status never becomes the triage status by its name" {
         // Shortening this one to make room for "backlog" gives the same name again.
         for name in ["Later", "${"a".repeat(72)} backlog"] {
             let triage = change_status(list_statuses()?[0].id, StatusPatch { name: .Some(name.clone()) })?
-            let added: Vec<str> = []
-            let key = ensure_status_in(LinearState { name: name.clone(), kind: "backlog" }, mut added)?
-            assert key != triage.key && added.len() == 1 && added[0].len() <= MAX_NAME
+            let out = ImportSummary {}
+            let key = ensure_status_in(LinearState { name: name.clone(), kind: "backlog" }, mut out)?
+            assert key != triage.key && out.statuses.len() == 1 && out.statuses[0].len() <= MAX_NAME
             assert list_statuses()?.any({ s => s.key == key && s.kind == "backlog" })
         }
+    }
+}
+
+test "an imported status of another kind is listed, and never changes whether issues are finished" {
+    // The kind in Linear, the one of ptrack's "Review", and the key the issues get.
+    let cases = [
+        ("started", "started", "review"),
+        ("started", "backlog", "review"),
+        ("completed", "canceled", "review"),
+        ("duplicate", "canceled", "review"),
+        ("started", "completed", "review_started"),
+        ("backlog", "canceled", "review_backlog"),
+        ("completed", "started", "review_completed"),
+        ("duplicate", "unstarted", "review_canceled"),
+    ]
+    for (theirs, ours, expected) in cases {
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+            migrate()?
+            let _ = create_status("Review", ours)?
+            let out = ImportSummary {}
+            // Every issue asks again, and a later import finds the status that this one adds.
+            for _ in 0..2 { assert ensure_status_in(LinearState { name: "review", kind: theirs.clone() }, mut out)? == expected }
+            assert out.statuses.len() == (if expected == "review" { 0 } else { 1 })
+            let same = theirs == ours || (theirs == "duplicate" && ours == "canceled")
+            assert out.kinds.len() == (if same { 0 } else { 1 })
+            // Linear has a kind that ptrack doesn't, and the notice gives Linear's word for it.
+            assert same || out.kinds[0].starts_with("\"review\" is $theirs in Linear and $ours in ptrack. ")
+            assert finishes_in(expected)? == (theirs == "completed" || theirs == "duplicate")
+        }
+    }
+
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        // The name with the kind in it can be taken by a status that doesn't fit either.
+        let _ = create_status("Review", "completed")?
+        let _ = create_status("Review started", "canceled")?
+        let out = ImportSummary {}
+        for _ in 0..2 { assert ensure_status_in(LinearState { name: "Review", kind: "started" }, mut out)? == "review_started_2" }
+        assert out.statuses == ["Review started 2"]
+
+        // Names without a letter or number share a status, but each is listed as Linear has it.
+        let _ = create_status("Started", "completed")?
+        run_in(sql"INSERT INTO statuses(key, name, kind, position, uid) VALUES('started_started', ${"Started\nstarted"}, 'started', 9, 's9')")?
+        let marks = ImportSummary {}
+        for name in ["?", "!"] { assert ensure_status_in(LinearState { name: name.clone(), kind: "started" }, mut marks)? == "started_started" }
+        assert marks.kinds == [r#""?" is started in Linear and completed in ptrack. Its issues get "Started started" instead."#, r#""!" is started in Linear and completed in ptrack. Its issues get "Started started" instead."#]
+    }
+}
+
+test "a Linear import tells when a status is of another kind in ptrack" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = create_status("Code Review", "completed")?
+        let _ = create_status("Blocked", "backlog")?
+        let data = read_linear()?
+        for i in 0..data.issues.len() {
+            // Two teams use one name for statuses of different kinds.
+            if data.issues[i].id == "i2" { data.issues[i].state = LinearState { name: "Checked", kind: "completed" } }
+            if data.issues[i].id == "i4" { data.issues[i].state = LinearState { name: "Checked", kind: "unstarted" } }
+        }
+        let blocked = data.issues[0].clone()
+        blocked.id = "i5"
+        blocked.number = 12.0
+        blocked.parent = .None
+        blocked.completed_at = .None
+        blocked.state = LinearState { name: "Blocked", kind: "started" }
+        data.issues.push(blocked)
+
+        let trial = import_linear(data, [], true)?
+        let done = import_linear(data, [], false)?
+        assert trial.kinds == done.kinds && trial.statuses == done.statuses
+        assert done.statuses == ["Checked", "Checked unstarted", "Code Review started"]
+        assert done.kinds == [
+            r#""Checked" is unstarted in Linear and completed in ptrack. Its issues get "Checked unstarted" instead."#,
+            r#""Code Review" is started in Linear and completed in ptrack. Its issues get "Code Review started" instead."#,
+            r#""Blocked" is started in Linear and backlog in ptrack. Its issues count as backlog."#,
+        ]
+        for line in done.kinds { assert trial.report(true).contains("  $line\n") && done.report(false).contains("  $line\n") }
+
+        let review = get_issue("ENG-7")?.issue
+        assert review.status == "code_review_started" && review.completed_at == .None
+        assert get_issue("ENG-9")?.issue.completed_at == .Some("2025-01-04T00:00:00.000Z")
+        assert get_issue("OPS-1")?.issue.status == "checked_unstarted" && get_issue("OPS-1")?.issue.completed_at == .None
+        assert get_issue("ENG-12")?.issue.status == "blocked"
+        // Nothing new came in, so there is nothing to tell.
+        assert import_linear(data, [], false)?.kinds.is_empty()
     }
 }
 

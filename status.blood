@@ -62,6 +62,9 @@ priv fn first_status_in() -> str needs { sql.Db } fails { Error } {
     sql"SELECT key FROM statuses WHERE kind = 'unstarted' ORDER BY position, id LIMIT 1".scalar<str>() catch { e => fail storage(e) }
 }
 
+/// Whether issues in a status of this kind count as finished.
+priv fn finishes(kind: str) -> bool { kind == "completed" || kind == "canceled" }
+
 priv fn finishes_in(key: str) -> bool needs { sql.Db } fails { Error } {
     let n = sql"SELECT count(*) FROM statuses WHERE key = $key AND kind IN ('completed', 'canceled')".scalar<i64>() catch { e => fail storage(e) }
     n > 0

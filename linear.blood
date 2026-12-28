@@ -215,35 +215,56 @@ pub struct ImportSummary {
     pub left: Vec<str> = []
     /// Names of the statuses the import had to add.
     pub statuses: Vec<str> = []
+    /// Statuses that are of another kind in ptrack, each with what that means for its issues.
+    pub kinds: Vec<str> = []
     /// Issues that got no parent, because it would have closed a loop.
     pub loops: Vec<str> = []
 }
 
 /// Finds the status with the same name as Linear's, or adds it. Triage is the same thing in both,
 /// whatever it is called.
-priv fn ensure_status_in(state: LinearState, mut added: Vec<str>) -> str needs { sql.Db } fails { Error } {
-    let triage = triage_status_in()?
-    if state.kind == "triage" { return triage }
+///
+/// A status with that name can be of another kind in ptrack. Someone may have chosen that, so its
+/// issues get it anyway, unless they would count as finished in only one of the two. Then they get
+/// a status with the kind in its name. The summary tells about both.
+priv fn ensure_status_in(state: LinearState, mut out: ImportSummary) -> str needs { sql.Db } fails { Error } {
+    if state.kind == "triage" { return triage_status_in()? }
     let kind = match state.kind {
         "backlog" => "backlog",
         "canceled" | "duplicate" => "canceled",
         "started" | "completed" => state.kind.clone(),
         _ => "unstarted",
     }
-    let name = tidy(state.name, MAX_NAME, kind)
-    if status_key(name).is_empty() { name = kind.clone() }
-    let base = name.clone()
+    let theirs = tidy(state.name, MAX_NAME, kind)
+    let base = if status_key(theirs).is_empty() { kind.clone() } else { theirs.clone() }
+    let all = list_statuses()?
+    let namesake = status_named(all, base)
+    let (name, found) = (base.clone(), namesake.clone())
     let tries: i64 = 0
-    while status_key(name) == triage {
+    while found is .Some(s) && (s.kind == "triage" || finishes(s.kind) != finishes(kind)) {
         tries += 1
         let ending = if tries == 1 { " $kind" } else { " $kind $tries" }
         name = "${tidy(base, MAX_NAME - ending.len(), kind)}$ending"
+        found = status_named(all, name)
     }
+    let used = if found is .Some(s) { s.clone() } else {
+        let made = insert_status_in(name, kind)?
+        out.statuses.push(made.name.clone())
+        made
+    }
+    if namesake is .Some(s) && s.kind != kind {
+        let result = if used.id == s.id { "Its issues count as ${s.kind}." } else { "Its issues get \"${used.name}\" instead." }
+        let line = spaced("\"$theirs\" is ${state.kind} in Linear and ${s.kind} in ptrack. $result")
+        if !out.kinds.contains(line) { out.kinds.push(line) }
+    }
+    used.key.clone()
+}
+
+/// The status that `name` leads to, if there is one.
+priv fn status_named(all: [Status], name: str) -> Option<Status> {
     let key = status_key(name)
-    for s in list_statuses()? { if s.key == key { return key } }
-    let made = insert_status_in(name, kind)?
-    added.push(made.name.clone())
-    made.key
+    for s in all { if s.key == key { return .Some(s.clone()) } }
+    .None
 }
 
 // ---- Files and links inside texts ----
@@ -528,7 +549,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         let used = sql"SELECT count(*) FROM issues WHERE team_id = $team_id AND number = $number".scalar<i64>() catch { e => fail storage(e) }
         if used > 0 { clashes.push("${team.key}-$number"); continue }
 
-        let status = ensure_status_in(i.state, mut out.statuses)?
+        let status = ensure_status_in(i.state, mut out)?
         if i.state.kind == "triage" { run_in(sql"UPDATE teams SET triage = 1 WHERE id = $team_id")? }
         let text = (i.description ?? "").clone()
         if attached.get_cloned(i.id) is .Some(list) { text = "${text.trim()}\n\n**Links from Linear**\n\n$list".trim() }
@@ -660,6 +681,8 @@ pub fn ImportSummary.report(s: ImportSummary, dry_run: bool) -> str {
     if s.images > 0 { out.push("  ${s.images} images\n") }
     if !s.statuses.is_empty() { out.push("  new statuses: ${join(s.statuses) ?? ""}\n") }
     if !s.loops.is_empty() { out.push("  no parent for ${join(s.loops) ?? ""}, because parents can't form a loop\n") }
+    if !s.kinds.is_empty() { out.push("These statuses are of another kind in ptrack:\n") }
+    for line in s.kinds { out.push("  $line\n") }
     if !s.left.is_empty() { out.push("These files stay in Linear, so save them yourself before you close your account:\n") }
     for line in s.left { out.push("  $line\n") }
     out
