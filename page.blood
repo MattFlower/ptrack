@@ -195,6 +195,8 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .phead { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .title { width: 100%; border: 1px solid transparent; background: none; font-size: 20px; font-weight: 650; line-height: 1.3; padding: 4px 6px; margin-left: -7px; min-height: 0; resize: none; overflow: hidden; }
 .title:hover { border-color: var(--rule); }
+.unsaved { margin: 4px 0 14px; }
+.unsaved p { margin: 0; overflow-wrap: anywhere; }
 .props { display: grid; grid-template-columns: 84px 1fr; gap: 2px 8px; margin: 10px 0 16px; align-items: center; }
 .props dt { color: var(--soft); font-size: 13px; }
 .props dd { margin: 0; min-width: 0; }
@@ -1298,14 +1300,16 @@ const kept = {}
  * has its `text` and what that was `from`, so an editor in which nothing was changed is closed by now.
  * That of a comment also says in `at` when the comment was written, to show it there if that one is deleted.
  * One that is still being sent stays, because what it is from changes once that is done.
- * A title is only a string. It is saved when it loses the focus, so one that wasn't is dropped.
  */
 function draftsOf(i) {
   const all = kept[i.identifier + ' ' + i.created_at] ??= {}
-  delete all.title
+  dropTitle(all)
   for (const [key, draft] of Object.entries(all)) if (draft.text === draft.from && !draft.busy) delete all[key]
   return all
 }
+
+/** A title is saved when it loses the focus, so one that wasn't is dropped, unless it is still being sent or saving it `failed`. */
+function dropTitle(all) { if (all.title && !all.title.busy && !all.title.failed) delete all.title }
 
 /** Rebuilding the panel would drop text being typed, so drafts are kept and focus is restored. */
 function renderPanel() {
@@ -1316,7 +1320,7 @@ function renderPanel() {
   // After Back it isn't open any more, and losing the focus must not save a title being typed.
   // The panel itself still takes clicks, or they would reach the list that it covers on a narrow screen.
   if (leaving()) {
-    if (!detail) delete drafts.title
+    if (!detail) dropTitle(drafts)
     turnOff()
     return
   }
@@ -1372,15 +1376,48 @@ function joinBox(t) {
     h('div.actions', null, h('button.btn.main', { onclick: join }, 'Join ' + t.name)))
 }
 function grow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 2 + 'px' }
+/**
+ * The title, which is saved when it loses the focus. One that couldn't be saved stays in the box, and the
+ * note under it says so. `busy` is the last request that is still on its way, with the text that it sent,
+ * because more can be typed and sent meanwhile.
+ */
 function titleBox(i) {
-  const commit = async (el) => {
-    const text = el.value.trim()
-    delete drafts.title
-    if (text && text !== i.title) await patch(i.identifier, { title: text }); else el.value = i.title
+  const mine = drafts
+  // The server can have saved it even though its answer never came.
+  if (mine.title?.failed && mine.title.text.trim() === i.title) delete mine.title
+  const commit = async () => {
+    const draft = mine.title, title = draft?.text.trim()
+    if (!draft || draft.busy?.text === draft.text) return
+    if (!title || title === i.title) { reset(); return }
+    const sent = draft.busy = { text: draft.text }
+    await act(async () => {
+      let failed = true
+      try { await api('PATCH', 'issues/' + i.identifier, { title }); failed = false } finally {
+        // The answer to an older request says nothing about what was sent since, even if that is the same text.
+        if (draft.busy === sent) draft.failed = failed
+      }
+      // Shows until the issue is loaded again, or for longer if that fails.
+      i.title = title
+      if (draft.busy === sent && draft.text === sent.text && mine.title === draft) delete mine.title
+    })
+    if (draft.busy === sent) draft.busy = null
+    // Drawing the panel again could swallow the click that took the focus away, so this only updates the note.
+    boxOf(mine, 'title')?.nextSibling.update()
   }
-  return h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: drafts.title ?? i.title,
-    oninput: (e) => { drafts.title = e.target.value; grow(e.target) }, onblur: (e) => { if (e.target.isConnected && drafts.title !== undefined) commit(e.target) },
-    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur() } if (e.key === 'Escape') { e.stopPropagation(); delete drafts.title; e.target.value = i.title; e.target.blur() } } })
+  const reset = () => { delete mine.title; box.value = i.title; grow(box); note.update() }
+  const cancel = () => { reset(); box.blur() }
+  const box = h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: mine.title?.text ?? i.title,
+    oninput: () => { (mine.title ??= {}).text = box.value; grow(box) },
+    // Going to the buttons under it doesn't save it, or Cancel would come too late. After Back the issue isn't
+    // open any more while the next one loads, and what is being typed must not be saved.
+    onblur: (e) => { if (boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && (detail || !opening)) commit() },
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); box.blur() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
+  // Not every browser gives a button the focus when it is clicked, so the box keeps it then.
+  const text = h('p.faint'), note = h('div.unsaved', { onmousedown: (e) => e.preventDefault() }, text,
+    h('div.actions', null, h('button.btn.main', { onclick: commit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
+  note.update = () => { note.hidden = !mine.title?.failed; text.textContent = 'Saving this title failed. The last known title is “' + i.title + '”.' }
+  note.update()
+  return h('div', null, box, note)
 }
 /** Says so, and returns true, while a draft can't be sent. It is `busy` from being sent until the panel shows the result. */
 function unready(draft) {
