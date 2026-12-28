@@ -701,6 +701,29 @@ test "an import after an upgrade doesn't make one person out of two" {
     }
 }
 
+test "an import links people who are in ptrack already, even if they only wrote something" {
+    for wrote in ["an issue", "a comment"] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let sample = read_linear()?
+            let sam = create_named(.User, "Sam", .None)?.id
+            let first = staffed(sample, [("u1", "SAM"), ("u2", "Bea")], [(1, if wrote == "an issue" { "u1" } else { "u2" })])
+            first.issues[0].assignee = .None
+            if wrote == "a comment" { first.comments.push(LinearComment { body: "Hi", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }), user: .Some(LinearRef { id: "u1" }) }) }
+            let _ = import_linear(first, [], false)?
+            // Writing something adds nobody to the list of people.
+            assert list_users()?.len() == 1
+            // The API finds who wrote something by the exact name.
+            let shown = get_issue("ENG-1")?
+            assert (if wrote == "an issue" { shown.activity[0].actor.clone() } else { shown.comments[0].author.clone() }) == "Sam"
+
+            rename_named(.User, sam, "Samuel")?
+            let _ = import_linear(staffed(sample, [("u1", "Samuel"), ("u2", "Bea")], [(2, "u1")]), [], false)?
+            assert worker(2)? == "Samuel" && list_users()?.len() == 1
+        }
+    }
+}
+
 test "importing again follows people who were renamed, and forgets those who were deleted" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?

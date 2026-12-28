@@ -217,8 +217,8 @@ priv fn schema_v8() -> str {
 }
 
 // Remembers who each person in Linear became, so that a later import doesn't have to go by names,
-// which people share and change. Somebody who has only written something isn't in `users`: they have
-// just the name that their texts show.
+// which people share and change. Somebody who has only written something may not be in `users`. Then
+// there is just the name that their texts show.
 priv const SCHEMA_V9: str = "CREATE TABLE import_people(source TEXT PRIMARY KEY, name TEXT NOT NULL, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE)"
 
 priv fn migrations() -> Vec<sql.Migration> {

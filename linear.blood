@@ -573,10 +573,18 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson]) -> Map<str, str> 
     people
 }
 
-/// The name in ptrack of the person with this Linear id, which later imports go on using.
+@derive(sql.Row)
+priv struct PersonRow { id: i64, name: str }
+
+/// The name in ptrack of the person with this Linear id. Later imports go on using it, or if somebody
+/// in ptrack has that name, whatever they are called by then.
 priv fn author_in(source: str, people: Map<str, str>) -> Option<str> needs { sql.Db } fails { Error } {
     let .Some(name) = people.get_cloned(source) else { return .None }
-    run_in(sql"INSERT INTO import_people(source, name) VALUES($source, $name) ON CONFLICT(source) DO UPDATE SET name = excluded.name")?
+    let user: Option<i64> = .None
+    let found = sql"SELECT id, name FROM users WHERE name = $name".query_opt<PersonRow>() catch { e => fail storage(e) }
+    // The case of their name can be different in ptrack.
+    if found is .Some(p) { user = .Some(p.id); name = p.name.clone() }
+    run_in(sql"INSERT INTO import_people(source, name, user_id) VALUES($source, $name, $user) ON CONFLICT(source) DO UPDATE SET name = excluded.name, user_id = COALESCE(user_id, excluded.user_id)")?
     .Some(name)
 }
 
