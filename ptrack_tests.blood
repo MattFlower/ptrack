@@ -1271,6 +1271,41 @@ test "an import leaves no team with triage and nobody to review" {
     }
 }
 
+test "importing again finds reviewers for what still waits in triage" {
+    // What happened to the issue at Linear since doesn't matter, only where it waits in ptrack.
+    for (only, change) in [("", "none"), ("eng", "trashed"), ("ENG", "moved"), ("", "gone"), ("OPS", "none"), ("OPS", "moved"), ("", "team hidden"), ("", "team renamed"), ("core", "team renamed"), ("OPS", "team renamed"), ("", "accepted here")] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let _ = create_named(.User, "Ada", .None)?
+            let data = read_linear()?
+            for i in 0..data.issues.len() {
+                if data.issues[i].id == "i1" { data.issues[i].state = LinearState { name: "Inbox", kind: "triage" } }
+            }
+            let _ = import_linear(data, [], false)?
+            // Earlier versions left an existing team like this.
+            run_in(sql"DELETE FROM team_members")?
+            if change == "accepted here" { run_in(sql"UPDATE issues SET status = 'todo' WHERE number = 7")? }
+            for i in 0..data.issues.len() {
+                if data.issues[i].id != "i1" { continue }
+                if change == "trashed" { data.issues[i].trashed = .Some(true) }
+                if change == "moved" { data.issues[i].team.id = "t2" }
+            }
+            // Some keys for Linear only see some of its teams.
+            if change == "team hidden" { data.teams = [t.clone() for t in data.teams if t.id != "t1"] }
+            for i in 0..data.teams.len() { if change == "team renamed" && data.teams[i].id == "t1" { data.teams[i].key = "CORE" } }
+            if change == "gone" { data.issues = [i.clone() for i in data.issues if i.id != "i1"] }
+            let keys: Vec<str> = if only.is_empty() { [] } else { [only.clone()] }
+            for dry_run in [true, false] {
+                assert import_linear(data, keys, dry_run)?.issues == 0
+                for t in list_teams()? {
+                    let found = !dry_run && t.key == "ENG" && only != "OPS" && change != "team hidden" && change != "accepted here"
+                    assert t.members == (if found { ["Ada", "Sam Lee"] } else { [] })
+                }
+            }
+        }
+    }
+}
+
 test "an imported status never becomes the triage status by its name" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
