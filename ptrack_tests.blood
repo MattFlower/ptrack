@@ -482,7 +482,7 @@ test "nothing but the page and the sign-in is open to strangers" {
         provide { Web([]) } {
             assert send("", .Get, "/api/session", "").body_text()?.contains(r#""logins":false"#)
             let me = ada()?
-            assert send("", .Get, "/api/session", "").body_text()? == r#"{"me":null,"logins":true}"#
+            assert send("", .Get, "/api/session", "").body_text()? == r#"{"me":null,"login":null,"logins":true}"#
             for i in 0..ROUTES.len() {
                 let (method, path) = ROUTES[i]
                 let open = !path.starts_with("/api") && !path.starts_with("/images") && path != "/mcp" && path != "/graphql"
@@ -520,6 +520,40 @@ test "signing in, changing the password and signing out" {
 
             assert send(me, .Delete, "/api/session", "").status == 200
             assert send(me, .Get, "/api/workspace", "").status == 401
+        }
+    }
+}
+
+/// The login that a page is told it has.
+priv fn login_seen(token: str) -> str needs { http.App } fails { std.Malformed, std.json.Bad } {
+    let now = std.json.decode<Revision>(send(token, .Get, "/api/revision", "").body_text()?)?
+    let page = std.json.decode<SessionInfo>(send(token, .Get, "/api/session", "").body_text()?)?
+    assert now.login.is_some() && now.login == page.login
+    now.login ?? ""
+}
+
+test "a page can tell when somebody else signs in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        add_login("grace", "correct horse")?
+        // The clock stands still here, so this login is made to be older than the one that replaces it.
+        run_in(sql"UPDATE accounts SET created_at = '0001-01-01T00:00:00.000Z' WHERE id = 2")?
+        let grace = sign_in("grace", "correct horse")?
+        provide { Web([]) } {
+            let before = login_seen(me)?
+            let hers = login_seen(grace)?
+            assert before != hers
+            // A new name or another session is still the same login.
+            rename_named(.User, list_users()?[0].id, "Ada Lovelace")?
+            assert login_seen(me)? == before
+            assert login_seen(sign_in("Ada Lovelace", "correct horse")?)? == before
+            assert key_caller(create_key(session_caller(me)?, NewKey { name: "agent" })?.key)?.login()? is .None
+            // The next login gets the number of the one that was removed, but isn't the same.
+            remove_login("grace")?
+            add_login("mary", "correct horse")?
+            let next = login_seen(sign_in("mary", "correct horse")?)?
+            assert hers.starts_with("2 ") && next.starts_with("2 ") && next != hers
         }
     }
 }
