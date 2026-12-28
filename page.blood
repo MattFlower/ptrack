@@ -238,6 +238,7 @@ dialog::backdrop { background: #0a1a1966; }
 dialog h2 { margin: 0 0 12px; font-size: 16px; }
 dialog.menu { padding: 0; width: min(440px, calc(100vw - 24px)); margin-top: 12vh; overflow: hidden; }
 dialog.menu input { width: 100%; border: 0; border-bottom: 1px solid var(--rule); border-radius: 0; padding: 13px 16px; outline: none; }
+.menu input[readonly], .ctx-sub input[readonly] { cursor: default; caret-color: transparent; }
 .opts { max-height: 50vh; overflow: auto; padding: 6px; }
 .opt { display: flex; gap: 10px; align-items: center; width: 100%; padding: 7px 10px; border-radius: 6px; }
 .opt.at { background: var(--teal-wash); }
@@ -429,6 +430,7 @@ const IC = {
   views: ['M8 2.8 14 6 8 9.2 2 6Z', 'M2 9.8 8 13l6-3.2'],
   side: ['M2.5 3.5h11v9h-11Z', 'M6.3 3.5v9'],
   parent: ['M8 3.5v9', 'M4.5 7 8 3.5 11.5 7'],
+  link: ['M7.2 4.7 8.7 3.2a2.9 2.9 0 0 1 4.1 4.1l-1.5 1.5', 'M8.8 11.3l-1.5 1.5a2.9 2.9 0 0 1-4.1-4.1l1.5-1.5', 'M6.3 9.7l3.4-3.4'],
   copy: ['M5.5 5.5h8v8h-8Z', 'M10.5 5.5v-3h-8v8h3'],
   del: ['M3 4.5h10', 'M6 4.5V3h4v1.5', 'M4.5 4.5l.7 9h5.6l.7-9'],
 }
@@ -1057,6 +1059,7 @@ function renderSelBar() {
     btn('Due date', 'Due date (Shift+D)', chooseDue),
     btn('Estimate', 'Estimate (Shift+E)', chooseEstimate),
     btn('Parent', 'Set parent', chooseParent),
+    btn('Mark as', 'Mark as… (M)', chooseMark),
     btn('Copy IDs', 'Copy IDs', copyIds),
     btn('Delete', 'Delete selected (⌘⌫)', remove, '.danger'))
 }
@@ -1346,12 +1349,13 @@ function dialog(kind, ...kids) {
 }
 /**
  * A searchable menu. Options are { text, icon, hint, num, on, mark, toggle, run }. With `multi` it
- * stays open and toggles. `free(text)` can offer one more option built from what was typed.
+ * stays open and toggles. `free(text)` can offer one more option built from what was typed. With
+ * `nums` a digit picks the option that has it as `num`. With `keys` a letter does, so there is no search.
  */
-function menu(placeholder, options, { multi = false, nums = false, free = null, done = null } = {}) {
+function menu(placeholder, options, { multi = false, nums = false, keys = false, free = null, done = null } = {}) {
   let at = Math.max(0, options.findIndex((o) => o.on)), list = options, pending = Promise.resolve()
   const box = h('div.opts', { role: 'listbox' })
-  const input = h('input', { placeholder, 'aria-label': placeholder, oninput: () => { at = 0; draw() } })
+  const input = h('input', { placeholder, 'aria-label': placeholder, readonly: keys, oninput: () => { at = 0; draw() } })
   const el = dialog('.menu', input, box)
   if (multi) el.addEventListener('close', () => pending.then(() => done(options)))
   const choose = async (o) => {
@@ -1383,13 +1387,16 @@ function menu(placeholder, options, { multi = false, nums = false, free = null, 
   input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); at = (at + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % (list.length || 1); draw() }
     if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); choose(list[at]) }
-    if (nums && !multi && !input.value && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      const hit = options.find((o) => o.num === e.key)
+    if ((nums || keys) && !multi && !input.value && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const hit = hitBy(options, e)
       if (hit) { e.preventDefault(); choose(hit) }
     }
   })
   draw(); input.focus()
 }
+
+/** The option that a key picks. A key held down since it opened the menu picks nothing. */
+const hitBy = (options, e) => e.repeat || e.isComposing ? undefined : options.find((o) => o.num && o.num.toLowerCase() === e.key.toLowerCase())
 
 /** Each chooser takes one issue, an array of selected issues, or a compose draft with `.set`. */
 const asList = (t) => Array.isArray(t) ? t : [t]
@@ -1493,15 +1500,47 @@ function chooseLabels(t) {
     },
   })
 }
-const issueOptions = (t, run, current = null) => {
+const issueOptions = (t, run, current = null, hint = () => '') => {
   const skip = new Set(asList(t).map((x) => x.identifier).filter(Boolean))
-  return ws.issues.filter((o) => !skip.has(o.identifier)).map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), on: current === o.identifier, mark: current === o.identifier ? '✓' : '', run: () => run(o.identifier) }))
+  return ws.issues.filter((o) => !skip.has(o.identifier)).map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), on: current === o.identifier, mark: current === o.identifier ? '✓' : '', hint: hint(o), run: () => run(o.identifier) }))
 }
 const chooseParent = (t) => {
   const cur = shared(t, (i) => i.parent || null)
   menu('Choose a parent issue' + suffix(t), [{ text: 'No parent', on: cur === null, run: () => apply(t, { parent: null }) }, ...issueOptions(t, (id) => apply(t, { parent: id }), cur)])
 }
-const chooseLink = (i) => menu('How are they linked?', ['blocks', 'blocked_by', 'related', 'duplicate_of'].map((kind) => ({ text: RELATION[kind], run: () => menu(i.identifier + ' ' + RELATION[kind].toLowerCase() + '…', issueOptions(i, (id) => act(() => api('POST', 'issues/' + i.identifier + '/relations', { kind, issue: id })))) })))
+
+// ---- How issues are related ----
+
+/** The relations to choose from. M and then the key picks one. An issue has one parent, so only an issue `alone` can become it. */
+const MARKS = [
+  { key: 'P', text: 'Parent of', alone: true, choose: chooseChild },
+  { key: 'S', text: 'Sub-issue of', choose: (t) => chooseParent(t) },
+  { key: 'R', text: 'Related to', kind: 'related', choose: chooseLinked },
+  { key: 'B', text: 'Blocked by', kind: 'blocked_by', choose: chooseLinked },
+  { key: 'X', text: 'Blocking', kind: 'blocks', choose: chooseLinked },
+  { key: 'M', text: 'Duplicate of', kind: 'duplicate_of', choose: chooseLinked },
+]
+const marksFor = (t) => MARKS.filter((m) => t.length === 1 || !m.alone)
+const markOptions = (t, marks = marksFor(t)) => marks.map((m) => ({ text: m.text + '…', num: m.key, run: () => m.choose(t, m) }))
+const subject = (t) => t.length === 1 ? t[0].identifier : t.length + ' issues'
+const chooseMark = (t) => menu('Mark ' + subject(t) + ' as…', markOptions(t), { keys: true })
+const chooseLink = (i) => menu('How are they linked?', markOptions([i], MARKS.filter((m) => m.kind)), { keys: true })
+/** Each hint names the parent that an issue has now, because picking it moves it away from there. */
+function chooseChild([i], m) {
+  // An issue can't become a sub-issue of one that is part of it. Imported parents can form a loop.
+  const above = []
+  for (let o = i; o && !above.includes(o); o = o.parent && issue(o.parent)) above.push(o)
+  menu(i.identifier + ' ' + m.text.toLowerCase() + '…', issueOptions(above, (id) => patch(id, { parent: i.identifier }), null, (o) => o.parent ? 'part of ' + o.parent : ''))
+}
+function chooseLinked(t, m) {
+  const ids = t.map((i) => i.identifier), text = m.text.toLowerCase()
+  menu(subject(t) + ' ' + text + '…', issueOptions(t, async (id) => {
+    const link = { kind: m.kind, issue: id }
+    // Lists don't show links, so this says that it worked.
+    if (await (ids.length > 1 ? batch(ids, { link }) : act(() => api('POST', 'issues/' + ids[0] + '/relations', link)))) toast(subject(t) + ' marked as ' + text + ' ' + id + '.')
+  }))
+}
+
 function estimateFree(s, onPick) {
   if (!/^\d{1,4}$/.test(s)) return null
   const n = +s
@@ -1656,6 +1695,7 @@ function openCtx(e, clicked) {
         ]
       },
     }) },
+    { key: 'm', label: 'Mark as', icon: IC.link, shortcut: 'M', sub: () => ({ placeholder: 'Mark as…', keys: true, options: () => markOptions(getTargets()) }) },
     { sep: true },
     { label: multi ? 'Copy ' + targetIds.length + ' IDs' : 'Copy ID', icon: IC.copy, does: 'copy', run: () => copyIds(getTargets()) },
     { sep: true },
@@ -1667,10 +1707,10 @@ function openCtx(e, clicked) {
   if (headEl) menuEl.append(headEl)
 
   const actItems = []
-  let activeMain = -1, subEl = null, subIdx = -1, redrawSub = null, subQueue = Promise.resolve()
+  let activeMain = -1, subEl = null, subIdx = -1, redrawSub = null, pickKey = null, subQueue = Promise.resolve()
 
   function closeSub() {
-    if (subEl) { subEl.remove(); subEl = null; subIdx = -1; redrawSub = null }
+    if (subEl) { subEl.remove(); subEl = null; subIdx = -1; redrawSub = pickKey = null }
   }
 
   function highlightMain(idx) {
@@ -1689,7 +1729,7 @@ function openCtx(e, clicked) {
     subIdx = idx
     const spec = entry.item.sub()
     let subAt = Math.max(0, spec.options().findIndex((o) => o.mark === '✓')), filtered = []
-    const input = h('input', { placeholder: spec.placeholder, 'aria-label': spec.placeholder, oninput: () => { subAt = 0; drawSub() } })
+    const input = h('input', { placeholder: spec.placeholder, 'aria-label': spec.placeholder, readonly: spec.keys, oninput: () => { subAt = 0; drawSub() } })
     const listBox = h('div.ctx-list', { role: 'menu' })
     subEl = h('div.ctx-sub', { onmouseenter: () => input.focus({ preventScroll: true }) }, input, listBox)
 
@@ -1725,6 +1765,8 @@ function openCtx(e, clicked) {
       if (listBox.children[subAt]) listBox.children[subAt].scrollIntoView({ block: 'nearest' })
     }
     redrawSub = () => drawSub(true)
+    // The mouse opens a list without the focus, and its letters can be those of other items as well.
+    if (spec.keys) pickKey = (e) => { const hit = hitBy(filtered, e); if (hit) pickOpt(hit); return !!hit }
 
     input.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -1737,8 +1779,8 @@ function openCtx(e, clicked) {
         e.preventDefault(); e.stopPropagation(); closeSub(); menuEl.focus()
       } else if (e.key === 'Escape') {
         e.preventDefault(); e.stopPropagation(); closeCtx()
-      } else if (spec.nums && !input.value && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        const hit = filtered.find((o) => o.num === e.key)
+      } else if ((spec.nums || spec.keys) && !input.value && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const hit = hitBy(filtered, e)
         if (hit) { e.preventDefault(); e.stopPropagation(); pickOpt(hit) }
       }
     })
@@ -1810,6 +1852,7 @@ function openCtx(e, clicked) {
       return
     }
     if (!ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      if (pickKey && pickKey(ev)) { ev.preventDefault(); ev.stopPropagation(); return }
       let hit = actItems.findIndex((a) => a.item.key === ev.key)
       if (hit < 0) hit = actItems.findIndex((a) => a.item.key && a.item.key.toLowerCase() === ev.key.toLowerCase())
       if (hit >= 0) { ev.preventDefault(); ev.stopPropagation(); highlightMain(hit); openSub(hit, true) }
@@ -2030,6 +2073,7 @@ const KEYS = [
   ['1 / 2', 'Accept / decline in triage'], ['3', 'Duplicate in triage'],
   ['⇧P', 'Project'], ['⇧D', 'Due date'],
   ['⇧E', 'Estimate'], ['⌘⌫', 'Delete'],
+  ...MARKS.map((m) => ['M then ' + m.key, m.text]),
   ['B', 'Switch list and board'], ['⌘K / Ctrl K', 'Commands'],
   ['?', 'This help'],
 ]
@@ -2042,10 +2086,11 @@ function commands() {
     ['Assign ', chooseAssignee, 'A'], ['Label ', chooseLabels, 'L'],
     ['Set project of ', chooseProject, '⇧P'], ['Set due date of ', chooseDue, '⇧D'],
     ['Set estimate of ', chooseEstimate, '⇧E'], ['Set parent of ', chooseParent],
+    ...marksFor(list).map((m) => ['Mark ', (t) => m.choose(t, m), 'M ' + m.key, ' as ' + m.text.toLowerCase()]),
     ...(!multi ? [['Link ', (t) => chooseLink(t[0])]] : []),
     ['Copy ID' + (multi ? 's of ' : ' of '), copyIds],
     ['Delete ', remove, '⌘⌫'],
-  ].map(([t, fn, hint]) => ({ text: t + whoText, hint, run: () => fn(list) })) : []
+  ].map(([t, fn, hint, end = '']) => ({ text: t + whoText + end, hint, run: () => fn(list) })) : []
   const selCmds = selected.size ? [{ text: 'Clear selection', hint: 'Esc', run: clearSelection }] : []
   menu('Type a command or find an issue', [...on, ...selCmds, { text: 'New issue', hint: 'C', run: () => compose() }, ...(place.page === 'triage' ? [] : [{ text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }]), { text: 'Clear filters and show everything', run: clearFilters },
     { text: 'Go to all issues', run: () => go({ page: 'issues' }) }, { text: 'Go to all projects', run: () => go({ page: 'projects' }) }, ...ws.teams.map((t) => ({ text: 'Go to ' + t.name, hint: t.key, icon: teamMark(t), run: () => go(issuesOf(t.key)) })),
@@ -2103,6 +2148,7 @@ addEventListener('keydown', (e) => {
     j: () => move(1), ArrowDown: () => move(1), k: () => move(-1), ArrowUp: () => move(-1),
     x: () => { const id = cursor || (list[0] && list[0].identifier); if (id) toggleSelect(id, false) },
     b: () => place.page !== 'triage' && setBoard(!view.board), '?': help,
+    m: () => t.length && chooseMark(t),
     s: () => t.length && chooseStatus(t), p: () => t.length && choosePriority(t),
     a: () => t.length && chooseAssignee(t), l: () => t.length && chooseLabels(t),
     1: () => canReview(t) && accept(t), 2: () => canReview(t) && decline(t), 3: () => t.length === 1 && canReview(t) && declineAsDuplicate(t),

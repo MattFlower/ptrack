@@ -137,21 +137,11 @@ pub fn review_issues(actor: Actor, input: Review) needs { sql.Db } fails { Error
             let i = issue_by_id_in(id)?
             if i.status != triage { fail Error.Conflict { message: "${i.identifier} isn't in triage any more. Someone may have reviewed it already." } }
             let _ = update_issue_in(actor, i.identifier, IssuePatch { status: .Set(status.clone()) })?
-            if input.duplicate_of is .Some(other) { mark_duplicate_in(actor, i.identifier, issue_by_id_in(issue_id_in(other)?)?.identifier)? }
+            if input.duplicate_of is .Some(other) { let _ = link_in(actor.name, id, "duplicate_of", issue_id_in(other)?)? }
             if input.comment is .Some(text) && !text.trim().is_empty() { let _ = add_comment_in(actor.name, i.identifier, text)? }
         }
     }
     commit(tx)?
-}
-
-/// Links an issue to the one it repeats, unless it already is.
-priv fn mark_duplicate_in(actor: Actor, issue: str, other: str) needs { sql.Db } fails { Error } {
-    for r in get_issue(issue)?.relations {
-        if r.identifier != other { continue }
-        if r.kind == "duplicate_of" { return }
-        if r.kind == "duplicated_by" { fail Error.Conflict { message: "$other is already marked as a duplicate of $issue. Remove that link first." } }
-    }
-    add_relation_in(actor.name, issue, "duplicate_of", other)?
 }
 
 priv fn no_triage(t: IntakeRow) -> Error { invalid("${t.name} doesn't use triage.") }
