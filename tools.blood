@@ -79,7 +79,7 @@ pub fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
         tool("get_issue", "Read one issue with its description, sub-issues, links, comments and history.", issue, true, false)?,
         tool("create_issue", "Create an issue. Only the title is required. The status starts as the first unstarted one, and the team defaults to the parent's team or the first one. If the team uses triage and you aren't working for one of its members, the issue waits in triage instead, whatever status you give it.", "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"team\":{\"type\":\"string\",\"description\":\"Team key, such as PT.\"},$ISSUE_FIELDS},\"required\":[\"title\"],\"additionalProperties\":false}", false, false)?,
         tool("update_issue", "Change fields of an issue. Fields left out of changes stay as they are, and null clears one.", "{\"type\":\"object\",\"properties\":{\"issue\":{\"type\":\"string\",\"description\":\"Identifier, such as PT-12.\"},\"changes\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},$ISSUE_FIELDS},\"additionalProperties\":false}},\"required\":[\"issue\",\"changes\"],\"additionalProperties\":false}", false, false)?,
-        tool("delete_issue", "Permanently delete an issue with its comments and history. To drop work but keep the record, set its status to canceled instead.", issue, false, true)?,
+        tool("delete_issue", "Permanently delete an issue with its comments and history. To drop work but keep the record, set its status to canceled instead. Only members of its team can delete one that is in triage.", issue, false, true)?,
         tool("add_comment", "Comment on an issue in Markdown.", r#"{"type":"object","properties":{"issue":{"type":"string","description":"Identifier, such as PT-12."},"body":{"type":"string"}},"required":["issue","body"],"additionalProperties":false}"#, false, false)?,
         tool("link_issues", "Link two issues, read as: issue, relation, other. For example PT-1 blocks PT-2.", r#"{"type":"object","properties":{"issue":{"type":"string"},"relation":{"type":"string","enum":["blocks","blocked_by","related","duplicate_of"]},"other":{"type":"string"}},"required":["issue","relation","other"],"additionalProperties":false}"#, false, false)?,
         tool("unlink_issues", "Remove a link between issues, using its id from get_issue.", r#"{"type":"object","properties":{"relation_id":{"type":"integer"}},"required":["relation_id"],"additionalProperties":false}"#, false, true)?,
@@ -132,7 +132,7 @@ pub fn call_tool(actor: Actor, name: str, raw: str) -> str needs { sql.Db, std.s
         }
         "delete_issue" => {
             let a = args<IssueArgs>(raw)?
-            delete_issue(a.issue)?
+            delete_issue(actor, a.issue)?
             "{\"deleted\":true}"
         }
         "add_comment" => {
