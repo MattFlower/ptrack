@@ -1019,6 +1019,12 @@ priv fn Api.author(a: Api, input: std.json.Value) -> Actor fails { Error } {
     }
 }
 
+/// Why something about an issue in triage isn't allowed. The reason names the team, which a key
+/// without Read may not know.
+priv fn Api.refusal(a: Api, reason: str, plain: str) -> Error {
+    Error.Forbidden { message: if a.access.may("read") { reason.clone() } else { plain.clone() } }
+}
+
 priv fn Api.label_names(a: Api, input: std.json.Value, name: str) -> Vec<str> fails { Error } {
     let out: Vec<str> = []
     if given(input, name) is .Some(.List { items }) {
@@ -1061,10 +1067,7 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
         "issueDelete" => {
             let it = a.find_issue(id)?
             delete_issue_in(a.author(.Null)?, it.id) catch {
-                Error.Forbidden { message } => {
-                    // The reason names the team, which a key without Read may not know.
-                    fail Error.Forbidden { message: if a.access.may("read") { message } else { "This API key can't delete that issue." } }
-                }
+                Error.Forbidden { message } => fail a.refusal(message, "This API key can't delete that issue.")
                 e => fail e
             }
             made.push(.Issue { it })
@@ -1189,7 +1192,10 @@ priv fn Api.update_issue_in(mut a: Api, it: IssueRec, input: std.json.Value) -> 
         for n in added { if !kept.contains(n) { kept.push(n.clone()) } }
         patch.labels = .Set(kept)
     }
-    let _ = update_issue_in(a.author(.Null)?, a.identifier(it), patch)?
+    let _ = update_issue_in(a.author(.Null)?, a.identifier(it), patch) catch {
+        Error.Forbidden { message } => fail a.refusal(message, "This API key can't change the status of that issue.")
+        e => fail e
+    }
     a.reread(it.id)?
 }
 
