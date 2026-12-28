@@ -409,10 +409,22 @@ priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, dry_run: bool
     out
 }
 
+/// `text` with a space for each character that `clean` refuses.
+priv fn spaced(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if is_control(next.c) { out.push(" ") } else { out.push(text[at..at + next.len]) }
+        at += next.len
+    }
+    out
+}
+
 /// Makes a Linear name acceptable to ptrack, which allows one line of limited length.
 priv fn tidy(raw: str, max: u64, fallback: str) -> str {
-    let text = raw.replace("\n", " ").replace("\r", " ").replace("\t", " ").trim()
-    if text.is_empty() { text = fallback.trim() }
+    let text = spaced(raw).trim()
+    if text.is_empty() { text = spaced(fallback).trim() }
     if text.len() <= max { text.clone() } else { text[..text.floor_char_boundary(max)].trim() }
 }
 
@@ -461,7 +473,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     let people: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
     for u in data.users {
-        let name = tidy(u.name, MAX_NAME, u.display_name)
+        let name = tidy(u.name, MAX_NAME, tidy(u.display_name, MAX_NAME, "Unnamed"))
         if !taken.insert(std.text.ascii_lower_str(name)) { name = tidy("${u.name} (${u.display_name})", MAX_NAME, u.display_name) }
         people.insert(u.id.clone(), name)
     }
@@ -553,8 +565,8 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         let id = known.get_cloned(issue.id) ?? 0
         let author = "Linear"
         if c.user is .Some(u) { author = people.get_cloned(u.id) ?? author }
-        else if c.external_user is .Some(u) { author = u.name ?? author }
-        else if c.bot_actor is .Some(b) { author = b.name ?? author }
+        else if c.external_user is .Some(u) { author = tidy(u.name ?? "", MAX_NAME, author) }
+        else if c.bot_actor is .Some(b) { author = tidy(b.name ?? "", MAX_NAME, author) }
         let body = c.body.clone()
         let created = c.created_at.clone()
         let edited = c.edited_at ?? created.clone()
