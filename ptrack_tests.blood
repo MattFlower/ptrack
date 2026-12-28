@@ -498,6 +498,40 @@ test "a Linear import stores no control characters in names and titles" {
     }
 }
 
+test "a Linear import stores attachment addresses that programs can send back" {
+    assert plain_address("https://example.org/a b?q=é%20#x") == "https://example.org/a b?q=é%20#x"
+    assert plain_address("https://example.org/release\u{85}notes") == "https://example.org/release%C2%85notes"
+    assert plain_address("https://example.org/\u{0}\u{1f}\u{7f}\u{2028}\u{2029}") == "https://example.org/%00%1F%7F%E2%80%A8%E2%80%A9"
+    // Browsers ignore these.
+    assert plain_address("\u{0} https://exam\r\nple.org/\ta\n") == "https://example.org/a"
+    assert plain_address(" \n") == ""
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        // Encoding makes this one too long for an attachment.
+        let long = "https://example.org/${"a".repeat(MAX_URL - 22)}"
+        data.attachments = [
+            LinearAttachment { title: "", url: "https://example.org/release\u{85}notes", issue: to.clone() },
+            LinearAttachment { title: "Twice", url: "https://example.org/release\u{85}no\ntes", issue: to.clone() },
+            LinearAttachment { title: "File", url: "https://uploads.linear.app/w/\nfi\u{2028}le", issue: to.clone() },
+            LinearAttachment { title: "Hidden file", url: "\nhttps://uploads.linear.app/w/hidden", issue: to.clone() },
+            LinearAttachment { title: "Long", url: "$long\u{85}", issue: to },
+        ]
+        let _ = import_linear(data, ["ENG"], false)?
+        let top = get_issue("ENG-7")?
+        assert top.attachments.len() == 1
+        let link = top.attachments[0].clone()
+        assert link.url == "https://example.org/release%C2%85notes" && link.title == link.url
+        assert top.issue.description.ends_with("**Links from Linear**\n\n- [File](https://uploads.linear.app/w/fi%E2%80%A8le)\n- [Hidden file](https://uploads.linear.app/w/hidden)\n- [Long]($long%C2%85)")
+
+        // Sending the address back finds the same attachment.
+        let (id, fresh) = attach_in(issue_id_in("ENG-7")?, "ada", link.url, .None, .None, "{}", false)?
+        assert id == link.id && !fresh
+    }
+}
+
 test "a Linear import keeps people apart whose names look the same" {
     let long = "a".repeat(MAX_NAME)
     let users = [

@@ -451,6 +451,25 @@ priv fn tidy(raw: str, max: u64, fallback: str) -> str {
     if text.len() <= max { text.clone() } else { text[..text.floor_char_boundary(max)].trim() }
 }
 
+/// `url` without the characters that `clean` refuses, still leading to the same page. This does what
+/// a browser does with them: it ignores tabs and line breaks, and what surrounds the address, and
+/// percent-encodes the rest.
+priv fn plain_address(url: str) -> str {
+    let at: u64 = 0
+    let end = url.len()
+    while at < end && url.byte(at) <= ' ' { at += 1 }
+    while end > at && url.byte(end - 1) <= ' ' { end -= 1 }
+    let out = ""
+    while at < end {
+        let next = std.text.decode_char(url, at)
+        let part = url[at..at + next.len]
+        at += next.len
+        if part == "\t" || part == "\n" || part == "\r" { continue }
+        if is_control(next.c) { std.enc.push_percent(mut out, part, .Component) } else { out.push(part) }
+    }
+    out
+}
+
 priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 needs { sql.Db } fails { Error } {
     let table = kind.table()
     let label = tidy(name, MAX_NAME, "Unnamed")
@@ -524,9 +543,11 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     // Files kept at Linear go into the text, where images are copied. Everything else is a link.
     let attached: Map<str, str> = Map.new()
     let links: Vec<LinearAttachment> = []
-    for a in data.attachments {
+    for given in data.attachments {
+        let a = given.clone()
+        a.url = plain_address(given.url)
         let web = a.url.starts_with("https://") || a.url.starts_with("http://")
-        if web && a.url.len() <= MAX_URL && !a.url.starts_with("https://uploads.linear.app/") { links.push(a.clone()); continue }
+        if web && a.url.len() <= MAX_URL && !a.url.starts_with("https://uploads.linear.app/") { links.push(a); continue }
         let list = attached.get_cloned(a.issue.id) ?? ""
         list.push("- [${tidy(a.title, 200, a.url).replace("[", "(").replace("]", ")")}](${a.url})\n")
         attached.insert(a.issue.id.clone(), list)
