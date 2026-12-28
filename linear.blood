@@ -1,9 +1,9 @@
 /// Imports a Linear workspace through Linear's GraphQL API.
 ///
 /// Everything is read first and then written in one transaction, so an import either happens
-/// completely or not at all. Linear ids are remembered: a later run adds what is new and leaves
-/// issues that were already imported as they are in ptrack, except that it tries again to copy
-/// images it couldn't copy before.
+/// completely or not at all. The Linear ids of issues and people are remembered: a later run adds
+/// what is new for the same people, and leaves issues that were already imported as they are in
+/// ptrack, except that it tries again to copy images it couldn't copy before.
 namespace ptrack
 
 pub service LinearApi {
@@ -511,12 +511,50 @@ priv fn wanted_teams(data: LinearData, only: [str]) -> Map<str, LinearTeam> fail
     teams
 }
 
-/// The name each person gets in ptrack, by their Linear id. Two people can share a name in Linear
-/// but not in ptrack, so the first one keeps it and the others get one that nobody has in Linear.
-priv fn name_people(users: [LinearUser]) -> Map<str, str> {
+@derive(sql.Row)
+priv struct KnownPerson { source: str, name: str, user_id: Option<i64> }
+
+/// Everyone in Linear that earlier imports brought here. Those who are in ptrack's list of people
+/// come first.
+priv fn known_people_in() -> Vec<KnownPerson> needs { sql.Db } fails { Error } {
+    sql"SELECT p.source, COALESCE(u.name, p.name) AS name, p.user_id FROM import_people p LEFT JOIN users u ON u.id = p.user_id ORDER BY p.user_id IS NULL, p.rowid".query_as<KnownPerson>() catch { e => fail storage(e) }
+}
+
+@derive(sql.Row)
+priv struct EarlierRow { source: str, updated_at: str, user_id: i64 }
+
+/// Imports used to store only the names of people. This finds out who they became from the issues
+/// that are here: one that didn't change on either side is still assigned to the same person. If
+/// somebody became several people, the oldest issue counts.
+priv fn recall_people_in(issues: [LinearIssue]) needs { sql.Db } fails { Error } {
+    // This leaves out people whom an earlier run found. It may have been by name, if it couldn't see
+    // these issues, and then they must not become somebody else from Linear too.
+    let rows = sql"SELECT m.source, i.updated_at, i.assignee_id AS user_id FROM imports m JOIN issues i ON i.id = m.issue_id LEFT JOIN activity a ON a.issue_id = m.issue_id AND a.field = 'assignee' WHERE i.assignee_id IS NOT NULL AND i.assignee_id NOT IN (SELECT user_id FROM import_people WHERE user_id IS NOT NULL) AND a.id IS NULL ORDER BY m.issue_id".query_as<EarlierRow>() catch { e => fail storage(e) }
+    if rows.is_empty() { return }
+    let places: Map<str, u64> = Map.new()
+    for n in 0..issues.len() { places.insert(issues[n].id.clone(), n) }
+    for r in rows {
+        let .Some(n) = places.get_cloned(r.source) else { continue }
+        if issues[n].updated_at != r.updated_at { continue }
+        if issues[n].assignee is .Some(p) {
+            let (source, user) = (p.id.clone(), r.user_id)
+            run_in(sql"INSERT OR IGNORE INTO import_people(source, name, user_id) SELECT $source, name, id FROM users WHERE id = $user")?
+        }
+    }
+}
+
+/// The name each person gets in ptrack, by their Linear id. Those in `known` keep the one they have.
+/// Two people can share a name in Linear but not in ptrack, so the first one keeps it and the others
+/// get one that nobody has in Linear.
+priv fn name_people(users: [LinearUser], known: [KnownPerson]) -> Map<str, str> {
     let people: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
+    for k in known {
+        // Older imports could make one person in ptrack out of two in Linear, who then stay together.
+        if taken.insert(std.text.ascii_lower_str(k.name)) || k.user_id is .Some(_) { people.insert(k.source.clone(), k.name.clone()) }
+    }
     for u in users {
+        if people.contains(u.id) { continue }
         let name = tidy(u.name, MAX_NAME, tidy(u.display_name, MAX_NAME, "Unnamed"))
         if taken.insert(std.text.ascii_lower_str(name)) { people.insert(u.id.clone(), name) }
     }
@@ -535,9 +573,27 @@ priv fn name_people(users: [LinearUser]) -> Map<str, str> {
     people
 }
 
+/// The name in ptrack of the person with this Linear id, which later imports go on using.
+priv fn author_in(source: str, people: Map<str, str>) -> Option<str> needs { sql.Db } fails { Error } {
+    let .Some(name) = people.get_cloned(source) else { return .None }
+    run_in(sql"INSERT INTO import_people(source, name) VALUES($source, $name) ON CONFLICT(source) DO UPDATE SET name = excluded.name")?
+    .Some(name)
+}
+
+/// The person in ptrack with this Linear id. They are added if they aren't there yet.
+priv fn assignee_in(source: str, people: Map<str, str>) -> Option<i64> needs { sql.Db } fails { Error } {
+    let .Some(name) = author_in(source, people)? else { return .None }
+    let known = sql"SELECT user_id FROM import_people WHERE source = $source AND user_id IS NOT NULL".scalar_opt<i64>() catch { e => fail storage(e) }
+    if known is .Some(_) { return known }
+    let id = ensure_named_in(.User, name, .None)?
+    run_in(sql"UPDATE import_people SET user_id = $id WHERE source = $source")?
+    .Some(id)
+}
+
 priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: Map<str, str>) -> ImportSummary needs { sql.Db } fails { Error } {
     let out = ImportSummary { images: copies.len() }
-    let people = name_people(data.users)
+    recall_people_in(data.issues)?
+    let people = name_people(data.users, known_people_in()?)
     let projects: Map<str, LinearProject> = Map.new()
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()
@@ -625,7 +681,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         if !fresh.contains(issue.id) { continue }
         let id = known.get_cloned(issue.id) ?? 0
         let author = "Linear"
-        if c.user is .Some(u) { author = people.get_cloned(u.id) ?? author }
+        if c.user is .Some(u) { author = author_in(u.id, people)? ?? author }
         else if c.external_user is .Some(u) { author = tidy(u.name ?? "", MAX_NAME, author) }
         else if c.bot_actor is .Some(b) { author = tidy(b.name ?? "", MAX_NAME, author) }
         let body = c.body.clone()
@@ -683,7 +739,7 @@ priv fn insert_linear_issue_in(i: LinearIssue, team: i64, number: i64, status: s
     let rank = i.priority.to_u64()
     let priority = if rank < PRIORITIES.len() { PRIORITIES[rank].clone() } else { "none" }
     let assignee: Option<i64> = .None
-    if i.assignee is .Some(u) && people.get_cloned(u.id) is .Some(name) { assignee = .Some(ensure_named_in(.User, name, .None)?) }
+    if i.assignee is .Some(u) { assignee = assignee_in(u.id, people)? }
     let project: Option<i64> = .None
     if i.project is .Some(p) && projects.get_cloned(p.id) is .Some(found) { project = .Some(ensure_named_in(.Project, found.name, .Some(found.color))?) }
     let estimate: Option<i64> = .None
@@ -698,7 +754,7 @@ priv fn insert_linear_issue_in(i: LinearIssue, team: i64, number: i64, status: s
     let source = i.id.lower()
     let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, estimate, due_date, sort_order, created_at, updated_at, completed_at, uid) VALUES($team, $number, $title, $text, $status, $priority, $assignee, $project, $estimate, $due, $order, $created, $updated, $finished, $source) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     let creator = "Linear"
-    if i.creator is .Some(u) { creator = people.get_cloned(u.id) ?? creator }
+    if i.creator is .Some(u) { creator = author_in(u.id, people)? ?? creator }
     let id = row.n
     run_in(sql"INSERT INTO activity(issue_id, actor, field, created_at) VALUES($id, $creator, 'created', $created)")?
     id

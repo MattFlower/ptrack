@@ -82,7 +82,7 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 | Links to other Linear issues | point at the same issues in ptrack |
 | Other uploaded files, such as PDFs | not copied; they stay on Linear's servers, and the import lists them |
 
-An import happens completely or not at all. You can run it again later: it adds new issues and leaves the ones it already copied alone, so changes made in Linear after the first import don't come across. If an image couldn't be copied, the next run tries it again.
+An import happens completely or not at all. You can run it again later: it adds new issues and leaves the ones it already copied alone, so changes made in Linear after the first import don't come across. New issues go to the same people as before, even if someone was renamed in Linear or in ptrack. If an image couldn't be copied, the next run tries it again.
 
 Linear can also export a CSV file (Settings > Administration > Import Export), but that has no comments or links between issues, so ptrack uses the API instead.
 
