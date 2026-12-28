@@ -215,6 +215,8 @@ pub struct ImportSummary {
     pub left: Vec<str> = []
     /// Names of the statuses the import had to add.
     pub statuses: Vec<str> = []
+    /// Issues that got no parent, because it would have closed a loop.
+    pub loops: Vec<str> = []
 }
 
 /// Finds the status with the same name as Linear's, or adds it. Triage is the same thing in both,
@@ -514,6 +516,8 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     let last_team = sql"SELECT COALESCE(MAX(id), 0) FROM teams".scalar<i64>() catch { e => fail storage(e) }
     let fresh: Set<str> = Set.new()
     let clashes: Vec<str> = []
+    // Each new issue that has a parent, with its identifier and the parent's Linear id.
+    let parents: Vec<(i64, str, str)> = []
 
     for i in data.issues {
         let .Some(team) = teams.get_cloned(i.team.id) else { continue }
@@ -541,18 +545,18 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         run_in(sql"INSERT INTO imports(source, issue_id) VALUES($source, $id)")?
         known.insert(i.id.clone(), id)
         fresh.insert(i.id.clone())
+        if i.parent is .Some(p) { parents.push((id, "${team.key}-$number", p.id.clone())) }
         out.issues += 1
     }
     if !clashes.is_empty() {
         fail Error.Conflict { message: "These identifiers from Linear are already used by other ptrack issues: ${join(clashes) ?? ""}. Nothing was imported. Import into a new database, or delete those issues first." }
     }
 
-    for i in data.issues {
-        if !fresh.contains(i.id) { continue }
-        if i.parent is .Some(p) && known.get_cloned(p.id) is .Some(parent) {
-            let id = known.get_cloned(i.id) ?? 0
-            run_in(sql"UPDATE issues SET parent_id = $parent WHERE id = $id")?
-        }
+    for (id, name, source) in parents {
+        let .Some(parent) = known.get_cloned(source) else { continue }
+        // Issues are read page by page, so parents changed in the meantime can seem to form a loop.
+        if is_within_in(parent, id)? { out.loops.push(name.clone()); continue }
+        run_in(sql"UPDATE issues SET parent_id = $parent WHERE id = $id")?
     }
     for r in data.relations {
         if !fresh.contains(r.issue.id) && !fresh.contains(r.related_issue.id) { continue }
@@ -655,6 +659,7 @@ pub fn ImportSummary.report(s: ImportSummary, dry_run: bool) -> str {
     if s.deleted > 0 { out.push("  ${s.deleted} deleted issues were skipped\n") }
     if s.images > 0 { out.push("  ${s.images} images\n") }
     if !s.statuses.is_empty() { out.push("  new statuses: ${join(s.statuses) ?? ""}\n") }
+    if !s.loops.is_empty() { out.push("  no parent for ${join(s.loops) ?? ""}, because parents can't form a loop\n") }
     if !s.left.is_empty() { out.push("These files stay in Linear, so save them yourself before you close your account:\n") }
     for line in s.left { out.push("  $line\n") }
     out

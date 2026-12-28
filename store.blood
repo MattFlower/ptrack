@@ -470,7 +470,7 @@ priv fn apply_issue_patch_in(id: i64, patch: IssuePatch) needs { sql.Db } fails 
         let value: Option<i64> = .None
         if wanted_name(patch.parent) is .Some(name) {
             let parent = issue_id_in(name)?
-            check_parent_in(id, parent)?
+            if is_within_in(parent, id)? { fail invalid("An issue can't be its own parent, directly or through its sub-issues.") }
             value = .Some(parent)
         }
         run_in(sql"UPDATE issues SET parent_id = $value WHERE id = $id")?
@@ -572,13 +572,17 @@ pub fn batch_issues(actor: Actor, input: IssueBatch) needs { sql.Db } fails { Er
     commit(tx)?
 }
 
-/// Refuses a parent that is the issue itself or one of its descendants.
-priv fn check_parent_in(id: i64, parent: i64) needs { sql.Db } fails { Error } {
-    let at: Option<i64> = .Some(parent)
+/// Whether the issue `id` is `top` itself or one of its descendants.
+priv fn is_within_in(id: i64, top: i64) -> bool needs { sql.Db } fails { Error } {
+    let seen: Set<i64> = Set.new()
+    let at: Option<i64> = .Some(id)
     while at is .Some(current) {
-        if current == id { fail invalid("An issue can't be its own parent, directly or through its sub-issues.") }
+        if current == top { return true }
+        // Older imports could store parents that form a loop, which may leave `top` out.
+        if !seen.insert(current) { return false }
         at = sql"SELECT parent_id FROM issues WHERE id = $current".scalar_opt<i64>() catch { e => fail storage(e) }
     }
+    false
 }
 
 /// Records what differs between two versions of an issue and reports whether anything did.

@@ -66,6 +66,7 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 |---|---|
 | Identifiers such as `ENG-42` | the same, and new issues carry on from the highest number |
 | Title, description, priority, due date, labels, project, assignee, parent | the same; a label in a group becomes `Group/Label` |
+| Parents that form a loop | one issue in the loop gets no parent, and the import lists it |
 | Created, updated and completed dates | the same |
 | Comments | the same authors and dates, but replies aren't nested |
 | Blocks, related and duplicate links | the same |
