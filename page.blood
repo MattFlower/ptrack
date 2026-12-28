@@ -323,12 +323,13 @@ const HUES = ['var(--amber)', '#7a6bb0', '#3c6e9e', '#a34a72']
 const $ = (id) => document.getElementById(id)
 
 let ws = null, detail = null, cursor = null, anchor = null, rangeBase = null, dragging = null, drafts = {}, ctx = null
-/** Stands for the issue that is still loading and opens next. Going anywhere else first drops it. */
+/** Stands for the issue that is still loading and opens next. Going anywhere else first drops it, and so does deleting it. */
 let opening = null
 /**
  * Counts the requests for an open issue. `detail.asked` is the number of the one that it answers, and
  * `detail.opened` stays the same until the answer to opening the issue again shows. `detail.failed` is the
- * number of a refresh that failed, or 0. If that was asked later than what shows, the next poll asks again.
+ * number of a refresh that failed or is still needed, or 0. If that is later than what shows, the next poll
+ * asks again.
  */
 let asks = 0
 const selected = new Set()
@@ -1196,16 +1197,21 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
   if (from === undefined && !selected.size && (!push || detail)) cursor = anchor = push ? detail.issue.identifier : id
   const mine = opening = { id, from: from === undefined ? cursor : from }
   if (from === undefined) redraw(); else render()
-  const asked = ++asks
-  let loaded, failed
-  try { loaded = await api('GET', 'issues/' + id) } catch (e) { failed = e }
-  if (opening !== mine) return
+  let loaded, failed, asked, known
+  // An answer can be from before a change that the list shows by now, so then this asks again. It does so
+  // only once, or an issue would never open on a slow connection while others keep changing things.
+  for (let tries = 0; tries < 2 && !failed && known !== ws.revision; tries++) {
+    asked = ++asks
+    known = ws.revision
+    // An odd address such as PT-1%23x must not load PT-1, or deleting PT-1 wouldn't stop it. The rest stays
+    // as it is, because the server takes it literally, such as the plus in a team R+D from Linear.
+    try { loaded = await api('GET', 'issues/' + id.replace(/[?#]/g, encodeURIComponent)) } catch (e) { failed = e }
+    if (opening !== mine) return
+  }
   opening = null
   if (failed) {
     toast(failed.message)
-    if (push && cursor === id && !selected.size) cursor = anchor = detail ? detail.issue.identifier : mine.from
-    // This took the place of an issue that the address still names, so that one loads after all.
-    if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else { if (detail) turnOn(); redraw() }
+    stay(mine, push)
     return
   }
   const again = detail && detail.issue.identifier === loaded.issue.identifier
@@ -1214,6 +1220,15 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
   if (!selected.size) { cursor = detail.issue.identifier; anchor = cursor }
   if (push && location.pathname !== '/issue/' + detail.issue.identifier) history.pushState({ at: pathOf(place) }, '', '/issue/' + detail.issue.identifier)
   render(); $('panel').scrollTop = 0
+  // The second answer can be out of date as well. It shows until a refresh has a newer one, which starts
+  // now, and again with the next poll if it fails.
+  if (known !== ws.revision) { detail.failed = ++asks; check() }
+}
+/** Goes back to what was there before an issue started to load that doesn't open after all. */
+function stay({ id, from }, push = true) {
+  if (push && cursor === id && !selected.size) cursor = anchor = detail ? detail.issue.identifier : from
+  // It took the place of an issue that the address still names, so that one loads after all.
+  if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else { if (detail) turnOn(); redraw() }
 }
 function closeIssue(push = true) {
   detail = null
@@ -1237,15 +1252,19 @@ function closeMenus() {
   }
 }
 addEventListener('popstate', () => { if (ws) { closeMenus(); route(false) } })
+/** The issue that the address names, or null. The server ignores a plus and zeros in front of the number and the case of A to Z only. */
+function named() {
+  const m = /^\/issue\/(.+)$/.exec(location.pathname)
+  if (!m) return null
+  let id = m[1]
+  try { id = decodeURIComponent(id) } catch { /* Malformed, so the server won't find it either. */ }
+  return id.replace(/[a-z]/g, (c) => c.toUpperCase()).replace(/-\+?0*(?=\d)/, '-')
+}
 /** Opens what the address says. An issue remembers which page it was opened from. */
 function route(first, keep = false) {
-  const m = /^\/issue\/(.+)$/.exec(location.pathname)
+  const name = named(), m = name !== null
   const next = placeAt(m ? (history.state && history.state.at) || '/' : location.pathname)
-  let id = m && m[1]
-  try { id = id && decodeURIComponent(id) } catch { /* Malformed, so the server won't find it either. */ }
-  // Only the issue that the address names may stay open. The server ignores zeros in front of the
-  // number and the case of A to Z only.
-  const name = m && id.replace(/[a-z]/g, (c) => c.toUpperCase()).replace(/-0+(?=\d)/, '-')
+  // Only the issue that the address names may stay open.
   if (m && detail && name !== detail.issue.identifier) detail = null
   opening = null
   if (first || pathOf(next) !== pathOf(place)) go(next, m ? null : 'replaceState')
@@ -1469,7 +1488,11 @@ function remove(t) {
     if (ids.length === 1) await api('DELETE', 'issues/' + ids[0])
     else await api('POST', 'issues/batch', { issues: ids, delete: true })
     for (const id of ids) selected.delete(id)
-    if (detail && ids.includes(detail.issue.identifier)) closeIssue()
+    // The server may have read an issue that is still loading before it was deleted, so that must not open.
+    const loading = opening && ids.includes(opening.id) ? opening : null
+    if (loading) opening = null
+    if (ids.includes(detail ? detail.issue.identifier : named())) closeIssue()
+    else if (loading) stay(loading)
   }).then((ok) => { if (ok && ids.length > 1) toast('Deleted ' + ids.length + ' issues') })
 }
 
