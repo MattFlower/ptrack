@@ -10,6 +10,9 @@ priv struct Failure { error: str }
 priv struct Done { ok: bool }
 @derive(std.Json)
 priv struct CommentBody { body: str }
+/// `from` is the text that the new one was written from.
+@derive(std.Json)
+priv struct CommentPatch { body: str, from: Option<str> = .None }
 @derive(std.Json)
 priv struct TeamBody { key: str, name: str }
 @derive(std.Json)
@@ -266,7 +269,11 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
             add_relation(me.name, text_param(req, 0), link.kind, link.issue)?
             done()
         }
-        11 => { edit_comment(id_param(req, 0)?, body<CommentBody>(req)?.body)?; done() }
+        11 => {
+            let input = body<CommentPatch>(req)?
+            edit_comment(id_param(req, 0)?, input.body, input.from)?
+            done()
+        }
         12 => { delete_comment(id_param(req, 0)?)?; done() }
         13 => { delete_relation(id_param(req, 0)?)?; done() }
         14 => {

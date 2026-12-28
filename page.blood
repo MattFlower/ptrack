@@ -575,12 +575,14 @@ function waiting(text) {
   toast('An image is still uploading. Try again in a moment.')
   return true
 }
+/** The box on screen for the draft `key` of `mine`. Drawing the panel again replaces it, and there is none while another issue shows. */
+const boxOf = (mine, key) => drafts === mine ? $('panel').querySelector('[data-field="' + CSS.escape(key) + '"]') : null
+/** Changes a part of what a text box says, as if it was typed. */
+const put = (el, text, from, to, select) => { el.setRangeText(text, from, to, select); el.dispatchEvent(new Event('input')) }
 /** Lets a text box take images that are pasted or dropped, and returns a button to pick some. In the panel the text is that of `draft`. */
 function takeImages(box, draft) {
   const mine = drafts
-  // Drawing the panel again replaces the box, so find the one on screen now. There is none while another issue shows.
-  const now = () => box.isConnected || !box.dataset.field ? box : drafts === mine ? $('panel').querySelector('[data-field="' + box.dataset.field + '"]') : null
-  const put = (el, text, from, to, select) => { el.setRangeText(text, from, to, select); el.dispatchEvent(new Event('input')) }
+  const now = () => box.isConnected || !box.dataset.field ? box : boxOf(mine, box.dataset.field)
   const swap = (mark, text) => {
     const el = now(), at = el ? el.value.indexOf(mark) : -1
     if (at >= 0) put(el, text, at, at + mark.length, 'preserve')
@@ -1259,12 +1261,14 @@ const kept = {}
 /**
  * The drafts of an issue that opens: what was typed there before and neither saved nor cancelled. Each one
  * has its `text` and what that was `from`, so an editor in which nothing was changed is closed by now.
+ * That of a comment also says in `at` when the comment was written, to show it there if that one is deleted.
+ * One that is still being sent stays, because what it is from changes once that is done.
  * A title is only a string. It is saved when it loses the focus, so one that wasn't is dropped.
  */
 function draftsOf(i) {
   const all = kept[i.identifier + ' ' + i.created_at] ??= {}
   delete all.title
-  for (const [key, draft] of Object.entries(all)) if (draft.text === draft.from) delete all[key]
+  for (const [key, draft] of Object.entries(all)) if (draft.text === draft.from && !draft.busy) delete all[key]
   return all
 }
 
@@ -1311,7 +1315,7 @@ function renderPanel() {
     h('section.sec', null, h('h3', null, 'Comments and history'), timeline(), commentBox(i)),
   ].filter(Boolean))
   if (field) {
-    const el = panel.querySelector('[data-field="' + field + '"]')
+    const el = boxOf(drafts, field)
     if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(...range) } catch {} }
   }
   panel.scrollTop = same ? top : 0
@@ -1336,24 +1340,38 @@ function titleBox(i) {
     oninput: (e) => { drafts.title = e.target.value; grow(e.target) }, onblur: (e) => { if (e.target.isConnected && drafts.title !== undefined) commit(e.target) },
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur() } if (e.key === 'Escape') { e.stopPropagation(); delete drafts.title; e.target.value = i.title; e.target.blur() } } })
 }
-/** Edits the draft `key`. `start` is the text as it is now, which can be newer than the one the draft is from. */
+/** Says so, and returns true, while a draft can't be sent. It is `busy` from being sent until the panel shows the result. */
+function unready(draft) {
+  if (!draft.busy) return waiting(draft.text)
+  toast('Still saving. Try again in a moment.')
+  return true
+}
+/**
+ * Edits the draft `key`. `start` is the text as it is now, which can be newer than the one the draft is from.
+ * `onsave` gets both texts, so that the server can tell if `start` is out of date too.
+ */
 function editor(key, start, label, onsave) {
   // Another issue may be open by the time this is saved, with drafts of its own.
   const mine = drafts, draft = mine[key]
   const box = h('textarea', { 'data-field': key, 'aria-label': label, rows: 6, value: draft.text, oninput: (e) => { draft.text = e.target.value },
     onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
   const submit = async () => {
-    const text = box.value
-    if (waiting(text)) return
-    if (start !== draft.from && !confirm('Somebody changed this text after you started. Replace it with yours?')) return
-    if (await onsave(text)) { delete mine[key]; render() }
+    if (unready(draft)) return
+    const text = draft.text
+    if (start !== draft.from && start !== text && !confirm('Somebody changed this text after you started. Replace it with yours?')) return
+    draft.busy = true
+    const ok = await act(async () => { await onsave(text, start); draft.from = text })
+    draft.busy = false
+    // Meanwhile more may have been typed, or this edit cancelled and another one started.
+    if (!ok || mine[key] !== draft) return
+    if (draft.text === text) { delete mine[key]; render() } else toast('Saved, except for what you typed since then.')
   }
   const cancel = () => { delete mine[key]; render() }
   return h('div', null, box, h('div.actions', null, h('button.btn.main', { onclick: submit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel'), takeImages(box, draft), h('span.count', null, 'Markdown works here')))
 }
 function description(i) {
-  if (drafts.description !== undefined) return editor('description', i.description, 'Description', (text) => patch(i.identifier, { description: text }))
-  const edit = () => { drafts.description = { from: i.description, text: i.description }; render(); $('panel').querySelector('[data-field=description]').focus() }
+  if (drafts.description !== undefined) return editor('description', i.description, 'Description', (text, now) => api('PATCH', 'issues/' + i.identifier, { description: text, description_from: now }))
+  const edit = () => { drafts.description = { from: i.description, text: i.description }; render(); boxOf(drafts, 'description').focus() }
   return h('div.desc', { tabindex: 0, role: 'button', 'aria-label': 'Edit description', onclick: (e) => { if (!e.target.closest('a') && !String(getSelection())) edit() }, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) { e.preventDefault(); edit() } } },
     i.description ? markdown(i.description) : h('span.faint', null, 'Add a description'))
 }
@@ -1361,15 +1379,19 @@ const link = (i, label, ondelete) => h('div.link', null, label && h('span.count'
 /** Programs attach these. The server only takes http and https addresses, and this checks again. */
 const attachment = (a) => h('div.link', null, h('a.go', { href: /^https?:\/\//i.test(a.url) ? a.url : null, target: '_blank', rel: 'noopener noreferrer', title: a.url }, h('span.name', null, a.title), a.subtitle && h('span.count', null, a.subtitle)),
   h('button.x', { 'aria-label': 'Remove attachment ' + a.title, onclick: () => { if (confirm('Remove “' + a.title + '” from this issue?')) act(() => api('DELETE', 'attachments/' + a.id)) } }, '×'))
+/** The draft of an edited comment. The number alone isn't enough, because the next comment gets that of a deleted one. */
+const noteKey = (c) => 'comment' + c.id + ' ' + c.created_at
 function timeline() {
-  const items = [...detail.comments.map((c) => [c.created_at, note(c)]), ...detail.activity.map((a) => [a.created_at, h('div.event', null, h('strong', null, a.actor), ' ', sentence(a), ' · ', ago(a.created_at))])]
+  const there = new Set(detail.comments.map(noteKey))
+  const lost = Object.entries(drafts).filter(([key, draft]) => key.startsWith('comment') && !there.has(key) && draft.text !== draft.from)
+  const items = [...detail.comments.map((c) => [c.created_at, note(c)]), ...lost.map(([key, draft]) => [draft.at, commentBox(detail.issue, key)]), ...detail.activity.map((a) => [a.created_at, h('div.event', null, h('strong', null, a.actor), ' ', sentence(a), ' · ', ago(a.created_at))])]
   return items.sort((a, b) => a[0].localeCompare(b[0])).map((x) => x[1])
 }
 function note(c) {
-  const key = 'comment' + c.id
-  if (drafts[key] !== undefined) return editor(key, c.body, 'Edit comment', (text) => act(() => api('PATCH', 'comments/' + c.id, { body: text })))
+  const key = noteKey(c)
+  if (drafts[key] !== undefined) return editor(key, c.body, 'Edit comment', (text, now) => api('PATCH', 'comments/' + c.id, { body: text, from: now }))
   return h('article.note', null, h('header', null, h('strong', null, c.author), ago(c.created_at), c.updated_at !== c.created_at && 'edited', h('div.gap'),
-    h('button.x', { onclick: () => { drafts[key] = { from: c.body, text: c.body }; render(); $('panel').querySelector('[data-field=' + key + ']').focus() } }, 'Edit'),
+    h('button.x', { onclick: () => { drafts[key] = { from: c.body, text: c.body, at: c.created_at }; render(); boxOf(drafts, key).focus() } }, 'Edit'),
     h('button.x', { onclick: () => { if (confirm('Delete this comment?')) act(() => api('DELETE', 'comments/' + c.id)) } }, 'Delete')), markdown(c.body))
 }
 function sentence(a) {
@@ -1383,16 +1405,29 @@ function sentence(a) {
   if (a.new_value === null) return 'cleared the ' + name + ' (was ' + say(a.old_value) + ')'
   return a.old_value === null ? 'set the ' + name + ' to ' + say(a.new_value) : 'changed the ' + name + ' from ' + say(a.old_value) + ' to ' + say(a.new_value)
 }
-function commentBox(i) {
-  const draft = drafts.new ??= { from: '', text: '' }
-  const box = h('textarea', { 'data-field': 'new', placeholder: 'Write a comment', 'aria-label': 'Write a comment', value: draft.text, oninput: (e) => { draft.text = e.target.value },
-    onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send() } } })
+/** Takes a new comment. With another `key` it has the draft of a comment that was deleted while it was being edited. */
+function commentBox(i, key = 'new') {
+  const mine = drafts, draft = mine[key] ??= { from: '', text: '' }, lost = key !== 'new'
+  const box = h('textarea', { 'data-field': key, placeholder: 'Write a comment', 'aria-label': lost ? 'Edit deleted comment' : 'Write a comment', rows: lost && 6, value: draft.text, oninput: (e) => { draft.text = e.target.value },
+    onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send() } if (lost && e.key === 'Escape') { e.stopPropagation(); cancel() } } })
   const send = async () => {
-    const text = box.value
-    if (!text.trim() || waiting(text)) return
-    if (await act(async () => { await api('POST', 'issues/' + i.identifier + '/comments', { body: text }); draft.text = box.value = '' })) $('panel').scrollTop = $('panel').scrollHeight
+    if (!draft.text.trim() || unready(draft)) return
+    const text = draft.text
+    draft.busy = true
+    const ok = await act(async () => {
+      await api('POST', 'issues/' + i.identifier + '/comments', { body: text })
+      // What was typed meanwhile stays. It is a comment of its own now, so nothing of it is saved yet.
+      const rest = draft.text.startsWith(text) ? draft.text.slice(text.length) : draft.text, el = boxOf(mine, key)
+      draft.from = ''
+      draft.text = rest
+      if (el) put(el, '', 0, el.value.length - rest.length, 'preserve')
+    })
+    draft.busy = false
+    if (ok && drafts === mine) $('panel').scrollTop = $('panel').scrollHeight
   }
-  return h('div', null, box, h('div.actions', null, h('button.btn', { onclick: send }, 'Comment'), takeImages(box, draft)))
+  const cancel = () => { delete mine[key]; render() }
+  return h('div', null, lost && h('p.faint', null, 'This comment was deleted while you were editing it. Your text isn’t saved.'), box,
+    h('div.actions', null, h('button.btn' + (lost ? '.main' : ''), { onclick: send }, lost ? 'Save as a new comment' : 'Comment'), lost && h('button.btn', { onclick: cancel }, 'Cancel'), takeImages(box, draft)))
 }
 async function copy(text, said) { try { await navigator.clipboard.writeText(text); toast(said || 'Copied ' + text) } catch { toast("The browser didn't allow copying.") } }
 function copyIds(t) {
