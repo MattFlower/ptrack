@@ -91,6 +91,22 @@ test "sub-issues roll up and cannot form a loop" {
     }
 }
 
+test "parents that already form a loop can be chosen and changed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        for title in ["One", "Two", "Below", "Other"] { let _ = quick(title)? }
+        // Only an import could make a loop, so this one goes straight into the database.
+        run_in(sql"UPDATE issues SET parent_id = CASE id WHEN 1 THEN 2 WHEN 2 THEN 1 ELSE 2 END WHERE id < 4")?
+        for parent in ["PT-1", "PT-3"] {
+            assert update_issue(Actor.of("ada"), "PT-4", IssuePatch { parent: .Set(parent.clone()) })?.parent == .Some(parent.clone())
+        }
+        assert (try update_issue(Actor.of("ada"), "PT-1", IssuePatch { parent: .Set("PT-4") })) is .Err(Error.Invalid { .. })
+        // Taking one issue out ends the loop.
+        assert update_issue(Actor.of("ada"), "PT-1", IssuePatch { parent: .Clear })?.parent == .None
+        assert get_issue("PT-2")?.issue.parent == .Some("PT-1")
+    }
+}
+
 test "links read correctly from both sides and block until finished" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
@@ -368,6 +384,32 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
         assert again.issues == 1 && again.already == 2 && again.comments == 0
         assert get_issue("ENG-7")?.issue.title == "Edited here"
         assert get_issue("OPS-1")?.issue.title == "Other team"
+    }
+}
+
+test "a Linear import leaves out a parent that would close a loop" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        // ENG-7 and ENG-9 are each other's parent, and OPS-1 is its own.
+        for i in 0..data.issues.len() {
+            if data.issues[i].id == "i1" { data.issues[i].parent = .Some(LinearRef { id: "i2" }) }
+            if data.issues[i].id == "i4" { data.issues[i].parent = .Some(LinearRef { id: "i4" }) }
+        }
+        // ENG-9 was read three times. The second one makes the issue, so only its parent counts.
+        let (trashed, late) = (data.issues[0].clone(), data.issues[0].clone())
+        assert late.id == "i2"
+        trashed.trashed = .Some(true)
+        trashed.parent = .None
+        late.parent = .Some(LinearRef { id: "i2" })
+        data.issues.insert(0, trashed)?
+        data.issues.push(late)
+        let done = import_linear(data, [], false)?
+        assert done.issues == 3 && done.loops == ["OPS-1", "ENG-7"]
+        assert done.report(false).contains("OPS-1, ENG-7")
+        assert get_issue("ENG-9")?.issue.parent == .Some("ENG-7")
+        assert get_issue("ENG-7")?.issue.parent == .None && get_issue("OPS-1")?.issue.parent == .None
+        assert import_linear(data, [], false)?.loops.is_empty()
     }
 }
 
