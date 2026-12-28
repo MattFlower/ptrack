@@ -803,7 +803,8 @@ function viewChanged() {
 }
 function saveView() {
   // A view has no tabs, so it gets the statuses that this one shows. None would mean all of them.
-  const only = shownStatuses().map((s) => s.key)
+  // It doesn't keep the search, nor what only the search finds.
+  const only = shownStatuses(false).map((s) => s.key)
   if (!only.length) { toast('This tab has none of the statuses you chose, so the view would be empty.'); return }
   const name = prompt('Name this view of ' + teamOf(place.team).name + ':')
   if (name) makeView(name, { ...toSaved(), status: place.tab === 'all' ? view.status : only })
@@ -847,12 +848,13 @@ const fits = (i, f) => (!f.status.length || f.status.includes(i.status)) &&
   (!f.label || i.labels.includes(f.label)) && (!f.priority || i.priority === f.priority)
 /**
  * The statuses that the page, its tab and the filters leave. Issues in triage have a page of their
- * own. Elsewhere they only show up when somebody searches, or asks for their status.
+ * own. Elsewhere, on every tab, they only show up when somebody searches, or asks for their status.
+ * With `searching` false, a search adds nothing.
  */
-function shownStatuses() {
+function shownStatuses(searching = !!query.trim() && !boarded()) {
   const kinds = place.page === 'issues' && place.team ? TABS[place.tab][1] : null
-  const wanted = (s) => place.page === 'triage' ? isTriage(s) : !isTriage(s) || view.status.includes(s.key) || (!!query.trim() && !boarded())
-  return ws.statuses.filter((s) => wanted(s) && (!kinds || kinds.includes(s.kind)) && (!view.status.length || view.status.includes(s.key)))
+  const wanted = (s) => place.page === 'triage' ? isTriage(s) : isTriage(s) ? searching || view.status.includes(s.key) : !kinds || kinds.includes(s.kind)
+  return ws.statuses.filter((s) => wanted(s) && (!view.status.length || view.status.includes(s.key)))
 }
 function visible() {
   if (!listing()) return []
@@ -2020,10 +2022,10 @@ function openCtx(e, clicked) {
 
 function compose(start = {}) {
   if (!ws.teams.length) { toast('Create a team first.'); manage(); return }
-  // A new issue fits the list it is made from, or it would be hidden there.
+  // A new issue fits the list it is made from, or it would be hidden there. A search puts none in triage.
   const f = listing() ? view : BLANK, own = (key) => (f[key] && f[key] !== NONE ? f[key] : null)
   const inside = place.page === 'project' && projectOf(place.id)
-  const usual = firstStatus(), some = listing() ? shownStatuses() : []
+  const usual = firstStatus(), some = listing() ? shownStatuses(false) : []
   const d = Object.assign({ team: place.team || f.team || (inside && inside.teams[0]) || ws.teams[0].key, status: (some.includes(usual) || !some.length ? usual : some[0]).key, priority: f.priority || 'none', assignee: own('assignee'), project: inside ? inside.name : own('project'), labels: f.label ? [f.label] : [], parent: null, estimate: null, due_date: null }, start)
   d.set = (changes) => { Object.assign(d, changes); draw() }
   const note = h('p.faint')
