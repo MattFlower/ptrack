@@ -133,7 +133,7 @@ Triage is off until you turn it on, and can't be turned off while issues wait in
 
 **Statuses.** Add, rename, reorder and delete them under Set up. Each one has a kind: backlog, not started, started, completed or canceled. The kind decides whether an issue counts as finished, so you can call them whatever you like. The status Triage is built in, and can only be renamed. New issues get the first "not started" status.
 
-**Unsaved text.** A comment or description that you haven't saved or cancelled stays with its issue while you look at other issues and pages. It is lost when you reload or close the tab, or when somebody else signs in with the same browser.
+**Unsaved text.** A comment or description that you haven't saved or cancelled stays with its issue while you look at other issues and pages. So does a title that couldn't be saved, for example because ptrack wasn't running. It is lost when you reload or close the tab, or when somebody else signs in with the same browser.
 
 **Images.** Paste or drop a picture into a description or comment, or use Add image. PNG, JPEG, GIF and WebP work, up to 20 MB each. They are stored in the database with your issues, so backups include them, and only people who are signed in can see them. ptrack deletes a picture that no issue or comment has used for a week the next time it starts.
 
