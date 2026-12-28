@@ -324,6 +324,11 @@ const $ = (id) => document.getElementById(id)
 let ws = null, detail = null, cursor = null, anchor = null, rangeBase = null, dragging = null, drafts = {}, ctx = null
 /** Stands for the issue that is still loading and opens next. Going anywhere else first drops it. */
 let opening = null
+/**
+ * Counts the requests for an open issue. `detail.asked` is the number of the one that it answers, and
+ * `detail.opened` stays the same until the issue is opened again.
+ */
+let asks = 0
 const selected = new Set()
 /** Filters for issues without a project or a person. A name never starts with a space. */
 const NONE = ' '
@@ -392,10 +397,15 @@ async function refresh() {
   if (!exists(place)) go(place, detail || opening ? null : 'replaceState')
   else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
   if (detail) {
-    const id = detail.issue.identifier
+    const id = detail.issue.identifier, opened = detail.opened, asked = ++asks
     const now = await api('GET', 'issues/' + id).catch(() => null)
-    // Meanwhile it may have been closed, or another issue opened.
-    if (detail && detail.issue.identifier === id) { if (now) detail = now; else closeIssue() }
+    // Meanwhile it may have been closed, or another issue opened. If what shows was asked for later than
+    // this, by opening it again or by another refresh, then this answer is out of date.
+    if (detail && detail.issue.identifier === id && detail.asked < asked) {
+      // It was already being opened again when this was asked, so only a new answer can be relied on.
+      if (detail.opened !== opened) return refresh()
+      if (now) detail = { ...now, asked, opened }; else closeIssue()
+    }
   }
   render()
 }
@@ -1162,6 +1172,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
   if (from === undefined && !selected.size && (!push || detail)) cursor = anchor = push ? detail.issue.identifier : id
   const mine = opening = { id, from: from === undefined ? cursor : from }
   if (from === undefined) redraw(); else render()
+  const asked = ++asks
   let loaded, failed
   try { loaded = await api('GET', 'issues/' + id) } catch (e) { failed = e }
   if (opening !== mine) return
@@ -1173,7 +1184,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
     if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else redraw()
     return
   }
-  detail = loaded
+  detail = { ...loaded, asked, opened: mine }
   if (!selected.size) { cursor = detail.issue.identifier; anchor = cursor }
   if (push && location.pathname !== '/issue/' + detail.issue.identifier) history.pushState({ at: pathOf(place) }, '', '/issue/' + detail.issue.identifier)
   render(); $('panel').scrollTop = 0
