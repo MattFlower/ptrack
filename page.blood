@@ -1540,10 +1540,11 @@ function chooseLabels(t) {
     multi: true,
     free: (name) => ws.labels.some((x) => x.name.toLowerCase() === name.toLowerCase()) ? null : { text: 'Create “' + name + '”', make: async () => { let made; await act(async () => { made = await api('POST', 'labels', { name }) }); return made && option(made, 'none', 'all') } },
     done: (all) => {
-      if (draft || list.length === 1) {
+      if (draft) {
         const names = all.filter((o) => o.state === 'all').map((o) => o.text)
-        if (names.slice().sort().join('\n') !== list[0].labels.slice().sort().join('\n')) apply(t, { labels: names })
+        if (names.slice().sort().join('\n') !== t.labels.slice().sort().join('\n')) apply(t, { labels: names })
       } else {
+        // Someone else may have changed the labels since this page got them, so sending the whole set could undo that.
         const add = all.filter((o) => o.state === 'all' && o.init !== 'all').map((o) => o.text)
         const rem = all.filter((o) => o.state === 'none' && o.init !== 'none').map((o) => o.text)
         if (add.length || rem.length) batch(list.map((i) => i.identifier), { add_labels: add, remove_labels: rem })
