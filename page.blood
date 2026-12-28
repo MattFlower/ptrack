@@ -2274,6 +2274,9 @@ addEventListener('keydown', (e) => {
     return
   }
   if (typing) return
+  // An Enter that picked something in a menu can still be held down. It must not open the issue at the cursor
+  // instead of the picked one, or click a button that has the focus again, such as Close.
+  if (e.repeat && e.key === 'Enter') { e.preventDefault(); return }
   const list = shown(), at = list.findIndex((i) => i.identifier === cursor), t = targets()
   const move = (n) => {
     if (!list.length) return
