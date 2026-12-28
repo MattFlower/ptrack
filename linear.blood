@@ -219,6 +219,8 @@ pub struct ImportSummary {
     pub kinds: Vec<str> = []
     /// Issues that got no parent, because it would have closed a loop.
     pub loops: Vec<str> = []
+    /// Keys of the teams that everyone in ptrack became a member of.
+    pub joined: Vec<str> = []
 }
 
 /// Finds the status with the same name as Linear's, or adds it. Triage is the same thing in both,
@@ -633,17 +635,18 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         out.comments += 1
     }
     // Linear's lists of members aren't read, so everyone belongs to the teams that are new here.
-    run_in(sql"INSERT OR IGNORE INTO team_members(team_id, user_id) SELECT t.id, u.id FROM teams t CROSS JOIN users u WHERE t.id > $last_team")?
+    let added = sql"SELECT id, key, uid FROM teams WHERE id > $last_team ORDER BY id".query_as<ImportTeamRow>() catch { e => fail storage(e) }
+    for t in added { add_everyone_in(t, mut out)? }
     // The same goes for an older team that has nobody to review what this run or an earlier one put
     // in its triage, if this run covers that team. Where Linear has those issues by now doesn't matter.
     let triage = triage_status_in()?
-    let waiting = sql"SELECT DISTINCT t.id, t.key, t.uid FROM imports m JOIN issues i ON i.id = m.issue_id JOIN teams t ON t.id = i.team_id WHERE i.status = $triage".query_as<WaitingRow>() catch { e => fail storage(e) }
+    let waiting = sql"SELECT DISTINCT t.id, t.key, t.uid FROM imports m JOIN issues i ON i.id = m.issue_id JOIN teams t ON t.id = i.team_id WHERE i.status = $triage ORDER BY t.id".query_as<ImportTeamRow>() catch { e => fail storage(e) }
     for t in waiting {
         // A team that an import added has its id at Linear, where its key may have changed.
         if !data.teams.any({ l => teams.contains(l.id) && (l.key == t.key || l.id.lower() == t.uid) }) { continue }
         let team = t.id
         let members = sql"SELECT count(*) FROM team_members WHERE team_id = $team".scalar<i64>() catch { e => fail storage(e) }
-        if members == 0 { run_in(sql"INSERT INTO team_members(team_id, user_id) SELECT $team, id FROM users")? }
+        if members == 0 { add_everyone_in(t, mut out)? }
     }
     // This comes last, when every issue that a text may mention exists.
     rewrite_texts_in(copies)?
@@ -654,9 +657,16 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
 @derive(sql.Row)
 priv struct ImportRow { source: str, issue_id: i64 }
 
-/// A team with imported issues in triage.
 @derive(sql.Row)
-priv struct WaitingRow { id: i64, key: str, uid: str }
+priv struct ImportTeamRow { id: i64, key: str, uid: str }
+
+/// Makes everyone in ptrack a member of `team`, which has no members yet. The summary tells about it
+/// if there is anyone.
+priv fn add_everyone_in(team: ImportTeamRow, mut out: ImportSummary) needs { sql.Db } fails { Error } {
+    let id = team.id
+    let count = sql"INSERT INTO team_members(team_id, user_id) SELECT $id, id FROM users".exec() catch { e => fail storage(e) }
+    if count > 0 { out.joined.push(team.key.clone()) }
+}
 
 priv fn ensure_team_in(team: LinearTeam) -> i64 needs { sql.Db } fails { Error } {
     let key = team.key.clone()
@@ -702,6 +712,7 @@ pub fn ImportSummary.report(s: ImportSummary, dry_run: bool) -> str {
     if s.images > 0 { out.push("  ${s.images} images\n") }
     if !s.statuses.is_empty() { out.push("  new statuses: ${join(s.statuses) ?? ""}\n") }
     if !s.loops.is_empty() { out.push("  no parent for ${join(s.loops) ?? ""}, because parents can't form a loop\n") }
+    if !s.joined.is_empty() { out.push("  everyone becomes a member of: ${join(s.joined) ?? ""}\n") }
     if !s.kinds.is_empty() { out.push("These statuses are of another kind in ptrack:\n") }
     for line in s.kinds { out.push("  $line\n") }
     if !s.left.is_empty() { out.push("These files stay in Linear, so save them yourself before you close your account:\n") }

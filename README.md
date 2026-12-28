@@ -74,7 +74,7 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 | Statuses | the same names; ptrack adds the ones it doesn't have, and the dry run lists them |
 | Statuses that are of another kind in ptrack | keep their kind in ptrack; but if only one of the two counts as finished, the issues get a status such as `Review started`; the dry run lists both |
 | Issues in triage | stay in triage, which is turned on for their team |
-| Members of a team | not copied; everyone becomes a member of the teams that the import adds, and of teams it covers that have imported issues in triage but no members |
+| Members of a team | not copied; everyone becomes a member of the teams that the import adds, and of teams it covers that have imported issues in triage but no members; the dry run lists these teams |
 | Estimates | rounded to whole numbers |
 | Archived issues | copied like the rest |
 | Cycles, initiatives, milestones, project descriptions, documents, history, deleted issues | not copied |

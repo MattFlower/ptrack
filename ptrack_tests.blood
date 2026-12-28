@@ -1405,7 +1405,8 @@ test "an import leaves no team with triage and nobody to review" {
             for i in 0..data.issues.len() {
                 if data.issues[i].id == "i1" { data.issues[i].state = LinearState { name: "Inbox", kind: "triage" } }
             }
-            let _ = import_linear(data, [], false)?
+            let done = import_linear(data, [], false)?
+            assert done.joined == (if member.is_empty() { ["ENG"] } else { [] })
             for t in list_teams()? {
                 // Members that somebody chose stay as they are, and so do teams that nothing waits in.
                 let expected: Vec<str> = if t.key == "PT" { [] } else if !member.is_empty() { ["Ada"] } else if t.key == "ENG" { ["Ada", "Sam Lee"] } else { [] }
@@ -1485,13 +1486,33 @@ test "importing again finds reviewers for what still waits in triage" {
             for i in 0..data.teams.len() { if change == "team renamed" && data.teams[i].id == "t1" { data.teams[i].key = "CORE" } }
             if change == "gone" { data.issues = [i.clone() for i in data.issues if i.id != "i1"] }
             let keys: Vec<str> = if only.is_empty() { [] } else { [only.clone()] }
+            let found = only != "OPS" && change != "team hidden" && change != "accepted here"
             for dry_run in [true, false] {
-                assert import_linear(data, keys, dry_run)?.issues == 0
-                for t in list_teams()? {
-                    let found = !dry_run && t.key == "ENG" && only != "OPS" && change != "team hidden" && change != "accepted here"
-                    assert t.members == (if found { ["Ada", "Sam Lee"] } else { [] })
-                }
+                let done = import_linear(data, keys, dry_run)?
+                // This can be all that an import changes, so the dry run has to tell about it too.
+                assert done.issues == 0 && done.joined == (if found { ["ENG"] } else { [] })
+                assert done.report(dry_run).contains("  everyone becomes a member of: ENG\n") == found
+                for t in list_teams()? { assert t.members == (if found && !dry_run && t.key == "ENG" { ["Ada", "Sam Lee"] } else { [] }) }
             }
+            assert import_linear(data, keys, false)?.joined.is_empty()
+        }
+    }
+}
+
+test "a Linear import tells which teams everyone becomes a member of" {
+    for people in [true, false] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let data = read_linear()?
+            // Without anyone in ptrack, the new teams stay empty.
+            if !people { data.users = [] }
+            for dry_run in [true, false] {
+                let done = import_linear(data, [], dry_run)?
+                assert done.joined == (if people { ["ENG", "OPS"] } else { [] })
+                assert done.report(dry_run).contains("  everyone becomes a member of: ENG, OPS\n") == people
+                assert done.report(dry_run).contains("everyone") == people
+            }
+            for t in list_teams()? { assert t.members == (if people && t.key != "PT" { ["Sam Lee"] } else { [] }) }
         }
     }
 }
