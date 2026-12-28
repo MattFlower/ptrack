@@ -275,6 +275,28 @@ test "a text that somebody else changed meanwhile isn't replaced" {
     }
 }
 
+test "the number of a deleted comment never goes to another one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        for title in ["A", "B", "C"] { let _ = quick(title)? }
+        let first = add_comment("ada", "PT-1", "Pending")?.id
+        let second = add_comment("ada", "PT-2", "Pending")?.id
+        // A page that hasn't refreshed yet can still show both. One goes by itself, one with its issue.
+        delete_issue(Actor.of("ada"), "PT-2")?
+        delete_comment(first)?
+        let _ = add_comment("ada", "PT-3", "Pending")?
+        provide { Web([]) } {
+            for id in [first, second] {
+                assert send(me, .Patch, "/api/comments/$id", r#"{"body":"Done","from":"Pending"}"#).status == 404
+                assert send(me, .Delete, "/api/comments/$id", "").status == 404
+            }
+        }
+        let left = get_issue("PT-3")?.comments
+        assert left.len() == 1 && left[0].body == "Pending"
+    }
+}
+
 test "other websites cannot reach the web API" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
@@ -1669,6 +1691,27 @@ test "an older database gets members and triage without changing what is there" 
         let _ = create_named(.User, "Sam", .None)?
         let _ = change_team(Actor.of("Ada"), 2, TeamPatch { triage: .Some(true) })?
         assert report(Actor.of("Grace"), "Member")?.status == "todo" && report(Actor.of("Sam"), "New here")?.status == "triage_inbox"
+    }
+}
+
+test "comments in an older database keep their numbers, and new ones get higher ones" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations()[..10])?
+        run_in(sql"INSERT INTO issues(team_id, number, title, description, status, priority, sort_order, created_at, updated_at, uid) VALUES(1, 1, 'Old', '', 'todo', 'none', 0, '2025', '2025', 'i1')")?
+        run_in(sql"INSERT INTO comments(id, issue_id, author, body, created_at, updated_at, uid) VALUES(3, 1, 'Ada', 'One', '2025-01', '2025-02', 'c3'), (7, 1, 'Grace', 'Two', '2025-03', '2025-03', 'c7'), (9, 1, 'Ada', 'Gone', '2025-04', '2025-04', 'c9')")?
+        // A page can still show a comment that was deleted before the update.
+        delete_comment(9)?
+        let before = get_issue("PT-1")?.comments
+        migrate()?
+        assert before.len() == 2 && get_issue("PT-1")?.comments == before
+        assert sql"SELECT uid FROM comments WHERE id = 7".scalar<str>()? == "c7"
+        let next = add_comment("Ada", "PT-1", "Three")?.id
+        assert next > 9
+        delete_comment(next)?
+        assert add_comment("Ada", "PT-1", "Four")?.id == next + 1
+        // They still go away with their issue.
+        delete_issue(Actor.of("Ada"), "PT-1")?
+        assert sql"SELECT count(*) FROM comments".scalar<i64>()? == 0
     }
 }
 
