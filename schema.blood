@@ -242,6 +242,29 @@ INSERT INTO import_assigned(user_id, name) SELECT id, name FROM users
     );
 "#
 
+// The page names a comment by its number. Until now a new comment could get the number of a deleted
+// one, so whoever still saw the deleted one could change or delete the new one instead. SQLite can't
+// add AUTOINCREMENT to a table that exists, so the comments move to a new one and keep their numbers.
+// Nothing tells which numbers were given out before and deleted, so in a database that was already
+// used, new comments start far above the highest one that is left.
+priv const SCHEMA_V11: str = r#"
+CREATE TABLE new_comments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    uid TEXT
+);
+INSERT INTO sqlite_sequence(name, seq) SELECT 'new_comments', 1000000 + (SELECT coalesce(max(id), 0) FROM comments) FROM meta WHERE revision > 1;
+INSERT INTO new_comments(id, issue_id, author, body, created_at, updated_at, uid) SELECT id, issue_id, author, body, created_at, updated_at, uid FROM comments ORDER BY id;
+DROP TABLE comments;
+ALTER TABLE new_comments RENAME TO comments;
+CREATE INDEX comments_issue ON comments(issue_id);
+CREATE UNIQUE INDEX comments_uid ON comments(uid);
+"#
+
 priv fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
@@ -254,6 +277,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 8, name: "triage", up: schema_v8() },
         sql.Migration { version: 9, name: "imported people", up: SCHEMA_V9 },
         sql.Migration { version: 10, name: "people from older imports", up: SCHEMA_V10 },
+        sql.Migration { version: 11, name: "comment numbers", up: SCHEMA_V11 },
     ]
 }
 

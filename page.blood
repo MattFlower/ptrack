@@ -1464,8 +1464,8 @@ const link = (i, label, ondelete) => h('div.link', null, label && h('span.count'
 /** Programs attach these. The server only takes http and https addresses, and this checks again. */
 const attachment = (a) => h('div.link', null, h('a.go', { href: /^https?:\/\//i.test(a.url) ? a.url : null, target: '_blank', rel: 'noopener noreferrer', title: a.url }, h('span.name', null, a.title), a.subtitle && h('span.count', null, a.subtitle)),
   h('button.x', { 'aria-label': 'Remove attachment ' + a.title, onclick: () => { if (confirm('Remove “' + a.title + '” from this issue?')) act(() => api('DELETE', 'attachments/' + a.id)) } }, '×'))
-/** The draft of an edited comment. The number alone isn't enough, because the next comment gets that of a deleted one. */
-const noteKey = (c) => 'comment' + c.id + ' ' + c.created_at
+/** The draft of an edited comment. Its number never goes to another one, even after it is deleted. */
+const noteKey = (c) => 'comment' + c.id
 function timeline() {
   const there = new Set(detail.comments.map(noteKey))
   const lost = Object.entries(drafts).filter(([key, draft]) => key.startsWith('comment') && !there.has(key) && draft.text !== draft.from)
