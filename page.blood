@@ -1433,7 +1433,9 @@ const targets = () => {
   const picked = shown().filter((i) => selected.has(i.identifier))
   if (picked.length) return picked
   // The panel can have newer data than the lists, and a team's Home has no list for the cursor.
-  const open = detail && detail.issue, one = open && (!cursor || cursor === open.identifier) ? open : cursor && issue(cursor)
+  const open = detail && detail.issue
+  // With nothing open and no cursor, such as after Back to an issue that the list hides, it is the one that is loading.
+  const one = open && (!cursor || cursor === open.identifier) ? open : issue(cursor || (opening && opening.id))
   return one ? [one] : []
 }
 function shared(t, fn) {
@@ -2176,7 +2178,8 @@ addEventListener('keydown', (e) => {
   const keys = {
     c: () => compose(), '/': () => $('search').focus(),
     j: () => move(1), ArrowDown: () => move(1), k: () => move(-1), ArrowUp: () => move(-1),
-    x: () => { const id = cursor || (list[0] && list[0].identifier); if (id) toggleSelect(id, false) },
+    // Without a cursor it starts at the top, but not while an issue loads: that one would open with another selected.
+    x: () => { const id = cursor || (!opening && list[0] && list[0].identifier); if (id) toggleSelect(id, false) },
     b: () => place.page !== 'triage' && setBoard(!view.board), '?': help,
     m: () => t.length && chooseMark(t),
     s: () => t.length && chooseStatus(t), p: () => t.length && choosePriority(t),
