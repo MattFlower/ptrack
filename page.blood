@@ -1299,12 +1299,13 @@ const kept = {}
  * The drafts of an issue that opens: what was typed there before and neither saved nor cancelled. Each one
  * has its `text` and what that was `from`, so an editor in which nothing was changed is closed by now.
  * That of a comment also says in `at` when the comment was written, to show it there if that one is deleted.
- * One that is still being sent stays, because what it is from changes once that is done.
+ * One that is still being sent stays, because what it is from changes once that is done. So does a title that
+ * couldn't be saved, because the issue can have another one by now.
  */
 function draftsOf(i) {
   const all = kept[i.identifier + ' ' + i.created_at] ??= {}
   dropTitle(all)
-  for (const [key, draft] of Object.entries(all)) if (draft.text === draft.from && !draft.busy) delete all[key]
+  for (const [key, draft] of Object.entries(all)) if (draft.text === draft.from && !draft.busy && !draft.failed) delete all[key]
   return all
 }
 
@@ -1379,25 +1380,28 @@ function grow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight 
 /**
  * The title, which is saved when it loses the focus. One that couldn't be saved stays in the box, and the
  * note under it says so. `busy` is the last request that is still on its way, with the text that it sent,
- * because more can be typed and sent meanwhile.
+ * because more can be typed and sent meanwhile. `from` is the title that the text is meant to replace.
  */
 function titleBox(i) {
   const mine = drafts
   // The server can have saved it even though its answer never came.
   if (mine.title?.failed && mine.title.text.trim() === i.title) delete mine.title
-  const commit = async () => {
-    const draft = mine.title, title = draft?.text.trim()
+  // One that couldn't be saved can be old by now. It only replaces what somebody else wrote since if whoever
+  // typed it agrees. That is asked with `ask`, and not for just leaving the box.
+  const commit = async (ask) => {
+    const draft = mine.title, title = draft?.text.trim(), again = draft?.failed
     if (!draft || draft.busy?.text === draft.text) return
     if (!title || title === i.title) { reset(); return }
+    if (again && i.title !== draft.from && !(ask && confirm('Somebody changed this title after you started. Replace it with yours?'))) return
     const sent = draft.busy = { text: draft.text }
     await act(async () => {
       let failed = true
-      try { await api('PATCH', 'issues/' + i.identifier, { title }); failed = false } finally {
+      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: again ? i.title : undefined }); failed = false } finally {
         // The answer to an older request says nothing about what was sent since, even if that is the same text.
         if (draft.busy === sent) draft.failed = failed
       }
       // Shows until the issue is loaded again, or for longer if that fails.
-      i.title = title
+      i.title = draft.from = title
       if (draft.busy === sent && draft.text === sent.text && mine.title === draft) delete mine.title
     })
     if (draft.busy === sent) draft.busy = null
@@ -1407,14 +1411,14 @@ function titleBox(i) {
   const reset = () => { delete mine.title; box.value = i.title; grow(box); note.update() }
   const cancel = () => { reset(); box.blur() }
   const box = h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: mine.title?.text ?? i.title,
-    oninput: () => { (mine.title ??= {}).text = box.value; grow(box) },
+    oninput: () => { (mine.title ??= { from: i.title }).text = box.value; grow(box) },
     // Going to the buttons under it doesn't save it, or Cancel would come too late. After Back the issue isn't
     // open any more while the next one loads, and what is being typed must not be saved.
     onblur: (e) => { if (boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && (detail || !opening)) commit() },
-    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); box.blur() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(true); box.blur() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
   // Not every browser gives a button the focus when it is clicked, so the box keeps it then.
   const text = h('p.faint'), note = h('div.unsaved', { onmousedown: (e) => e.preventDefault() }, text,
-    h('div.actions', null, h('button.btn.main', { onclick: commit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
+    h('div.actions', null, h('button.btn.main', { onclick: () => commit(true) }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
   note.update = () => { note.hidden = !mine.title?.failed; text.textContent = 'Saving this title failed. The last known title is “' + i.title + '”.' }
   note.update()
   return h('div', null, box, note)
