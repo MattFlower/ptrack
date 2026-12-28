@@ -1399,7 +1399,7 @@ function dialog(kind, ...kids) {
  */
 function menu(placeholder, options, { multi = false, nums = false, keys = false, free = null, done = null } = {}) {
   let at = Math.max(0, options.findIndex((o) => o.on)), list = options, pending = null
-  const box = h('div.opts', { role: 'listbox' })
+  const box = h('div.opts', { role: 'listbox', onkeydown: ignoreHeld })
   const input = h('input', { placeholder, 'aria-label': placeholder, readonly: keys, oninput: () => { at = 0; draw() } })
   const el = dialog('.menu', input, box)
   if (multi) {
@@ -1443,6 +1443,9 @@ function menu(placeholder, options, { multi = false, nums = false, keys = false,
   })
   draw(); input.focus()
 }
+
+/** For a list of options. Browsers click a button that has the focus again for each repeat of a held Enter. */
+const ignoreHeld = (e) => { if (e.repeat && e.key === 'Enter') e.preventDefault() }
 
 /** The option that a key picks. A key held down since it opened the menu picks nothing. */
 const hitBy = (options, e) => e.repeat || e.isComposing ? undefined : options.find((o) => o.num && o.num.toLowerCase() === e.key.toLowerCase())
@@ -1556,10 +1559,15 @@ const issueOptions = (t, run, current = null, hint = () => '') => {
   const skip = new Set(asList(t).map((x) => x.identifier).filter(Boolean))
   return ws.issues.filter((o) => !skip.has(o.identifier)).map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), on: current === o.identifier, mark: current === o.identifier ? '✓' : '', hint: hint(o), run: () => run(o.identifier) }))
 }
-const chooseParent = (t) => {
-  const cur = shared(t, (i) => i.parent || null)
-  menu('Choose a parent issue' + suffix(t), [{ text: 'No parent', on: cur === null, run: () => apply(t, { parent: null }) }, ...issueOptions(t, (id) => apply(t, { parent: id }), cur)])
+/** An issue can't become part of itself or of its sub-issues, at any level, so those are left out. */
+function parentOptions(t) {
+  const cur = shared(t, (i) => i.parent || null), parts = {}, within = new Set(asList(t))
+  for (const o of ws.issues) if (o.parent) (parts[o.parent] ||= []).push(o)
+  // This goes on to the issues it adds. A Set takes each one once, so imported parents that form a loop end it.
+  for (const i of within) for (const o of parts[i.identifier] || []) within.add(o)
+  return [{ text: 'No parent', on: cur === null, mark: cur === null ? '✓' : '', run: () => apply(t, { parent: null }) }, ...issueOptions([...within], (id) => apply(t, { parent: id }), cur)]
 }
+const chooseParent = (t) => menu('Choose a parent issue' + suffix(t), parentOptions(t))
 
 // ---- How issues are related ----
 
@@ -1738,16 +1746,7 @@ function openCtx(e, clicked) {
       },
       free: (s) => estimateFree(s, (n) => apply(getTargets(), { estimate: n })),
     }) },
-    { label: 'Parent', icon: IC.parent, sub: () => ({
-      placeholder: 'Choose a parent issue…',
-      options: () => {
-        const list = getTargets(), cur = shared(list, (i) => i.parent || null)
-        return [
-          { text: 'No parent', mark: cur === null ? '✓' : '', run: () => apply(list, { parent: null }) },
-          ...issueOptions(list, (id) => apply(list, { parent: id }), cur),
-        ]
-      },
-    }) },
+    { label: 'Parent', icon: IC.parent, sub: () => ({ placeholder: 'Choose a parent issue…', options: () => parentOptions(getTargets()) }) },
     { key: 'm', label: 'Mark as', icon: IC.link, shortcut: 'M', sub: () => ({ placeholder: 'Mark as…', keys: true, options: () => markOptions(getTargets()) }) },
     { sep: true },
     { label: multi ? 'Copy ' + targetIds.length + ' IDs' : 'Copy ID', icon: IC.copy, does: 'copy', run: () => copyIds(getTargets()) },
@@ -1783,7 +1782,7 @@ function openCtx(e, clicked) {
     const spec = entry.item.sub()
     let subAt = Math.max(0, spec.options().findIndex((o) => o.mark === '✓')), filtered = []
     const input = h('input', { placeholder: spec.placeholder, 'aria-label': spec.placeholder, readonly: spec.keys, oninput: () => { subAt = 0; drawSub() } })
-    const listBox = h('div.ctx-list', { role: 'menu' })
+    const listBox = h('div.ctx-list', { role: 'menu', onkeydown: ignoreHeld })
     subEl = h('div.ctx-sub', { onmouseenter: () => input.focus({ preventScroll: true }) }, input, listBox)
 
     const pickOpt = (o) => {
