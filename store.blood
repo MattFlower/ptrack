@@ -101,7 +101,7 @@ priv fn one_of(what: str, value: str, allowed: [str]) -> str fails { Error } {
 }
 
 /// Whether `c` is a line break or control character, which names and titles can't contain.
-priv fn is_control(c: u32) -> bool { c < 32 || c == 127 }
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
 
 priv fn clean(what: str, value: str, max: u64) -> str fails { Error } {
     let text = value.trim()
