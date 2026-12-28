@@ -543,10 +543,17 @@ priv fn recall_people_in(issues: [LinearIssue]) needs { sql.Db } fails { Error }
     }
 }
 
+/// Names of the people in ptrack, except those that an import from before `import_people` may have
+/// given them.
+priv fn other_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
+    sql.column<str>(sql"SELECT u.name FROM users u LEFT JOIN import_assigned p ON p.user_id = u.id AND u.name = p.name WHERE p.user_id IS NULL") catch { e => fail storage(e) }
+}
+
 /// The name each person gets in ptrack, by their Linear id. Those in `known` keep the one they have.
 /// Two people can share a name in Linear but not in ptrack, so the first one keeps it and the others
-/// get one that nobody has in Linear.
-priv fn name_people(users: [LinearUser], known: [KnownPerson]) -> Map<str, str> {
+/// get one that nobody has in Linear, nor any of the `others` who are in ptrack already. Somebody who
+/// really has the name of one of those is the same person.
+priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) -> Map<str, str> {
     let people: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
     for k in known {
@@ -558,6 +565,8 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson]) -> Map<str, str> 
         let name = tidy(u.name, MAX_NAME, tidy(u.display_name, MAX_NAME, "Unnamed"))
         if taken.insert(std.text.ascii_lower_str(name)) { people.insert(u.id.clone(), name) }
     }
+    // From here on names are made up.
+    for name in others { taken.insert(std.text.ascii_lower_str(name)) }
     for u in users {
         if people.contains(u.id) { continue }
         let base = "${u.name} (${u.display_name})"
@@ -616,7 +625,7 @@ priv fn assignee_in(source: str, people: Map<str, str>) -> Option<i64> needs { s
 priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: Map<str, str>) -> ImportSummary needs { sql.Db } fails { Error } {
     let out = ImportSummary { images: copies.len() }
     recall_people_in(data.issues)?
-    let people = name_people(data.users, known_people_in()?)
+    let people = name_people(data.users, known_people_in()?, other_people_in()?)
     let projects: Map<str, LinearProject> = Map.new()
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()

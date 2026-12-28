@@ -86,7 +86,7 @@ An import happens completely or not at all. You can run it again later: it adds 
 
 Linear can also export a CSV file (Settings > Administration > Import Export), but that has no comments or links between issues, so ptrack uses the API instead.
 
-If you make your login before importing, use the name you have in Linear, so that your imported issues belong to it. If you have already imported them, `user add` with that name gives the imported person a login. With another name you aren't in any of the imported teams; if one has issues in triage that nobody can review, its Triage page offers to join it.
+If you make your login before importing, use the name you have in Linear, so that your imported issues belong to it. If somebody else in Linear has the same name, import first: one of you keeps it, and the other gets a name such as `Sam (sam2)`. A login that you make with such a name beforehand doesn't get their issues. If you have already imported your issues, `user add` with the name that they are assigned to gives the imported person a login. With another name you aren't in any of the imported teams; if one has issues in triage that nobody can review, its Triage page offers to join it.
 
 ### Use it in a browser
 

@@ -221,6 +221,27 @@ priv fn schema_v8() -> str {
 // there is just the name that their texts show.
 priv const SCHEMA_V9: str = "CREATE TABLE import_people(source TEXT PRIMARY KEY, name TEXT NOT NULL, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE)"
 
+// Imports from before `import_people` stored only the names of people. These are the ones they
+// assigned something to, whom a later import may still have to find by a name that it made up. The
+// first change of an issue's assignee tells who had it before, and without one it still is the same
+// person. This is worked out only once, because names in the history can later be somebody else's.
+// Whoever is renamed after that no longer has the name that an import gave them. Nothing shows who
+// was renamed before, so imports can still take somebody for the person who had their name then.
+priv const SCHEMA_V10: str = r#"
+CREATE TABLE import_assigned(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL);
+INSERT INTO import_assigned(user_id, name) SELECT id, name FROM users
+    WHERE id IN (
+        SELECT i.assignee_id FROM imports m JOIN issues i ON i.id = m.issue_id
+        LEFT JOIN activity a ON a.issue_id = m.issue_id AND a.field = 'assignee'
+        WHERE a.id IS NULL
+    ) OR name IN (
+        SELECT a.old_value FROM activity a JOIN (
+            SELECT MIN(c.id) AS id FROM activity c JOIN imports m ON m.issue_id = c.issue_id
+            WHERE c.field = 'assignee' GROUP BY c.issue_id
+        ) f ON f.id = a.id
+    );
+"#
+
 priv fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
@@ -232,6 +253,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 7, name: "team areas", up: SCHEMA_V7 },
         sql.Migration { version: 8, name: "triage", up: schema_v8() },
         sql.Migration { version: 9, name: "imported people", up: SCHEMA_V9 },
+        sql.Migration { version: 10, name: "people from older imports", up: SCHEMA_V10 },
     ]
 }
 
