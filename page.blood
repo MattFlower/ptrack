@@ -190,6 +190,8 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .empty p { margin: 0 0 14px; }
 
 #panel { width: min(560px, 48vw); flex: none; overflow: auto; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 20px 28px; }
+/* Turned off while the next issue loads. It only fades when that takes long enough to notice. */
+#panel > [inert] { opacity: .5; transition: opacity .2s .15s; }
 .phead { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .title { width: 100%; border: 1px solid transparent; background: none; font-size: 20px; font-weight: 650; line-height: 1.3; padding: 4px 6px; margin-left: -7px; min-height: 0; resize: none; overflow: hidden; }
 .title:hover { border-color: var(--rule); }
@@ -319,6 +321,8 @@ const HUES = ['var(--amber)', '#7a6bb0', '#3c6e9e', '#a34a72']
 const $ = (id) => document.getElementById(id)
 
 let ws = null, detail = null, cursor = null, anchor = null, rangeBase = null, dragging = null, drafts = {}, ctx = null
+/** Stands for the issue that is still loading and opens next. Going anywhere else first drops it. */
+let opening = null
 const selected = new Set()
 /** Filters for issues without a project or a person. A name never starts with a space. */
 const NONE = ' '
@@ -384,10 +388,13 @@ async function refresh() {
   // Filters somebody is still changing are left alone.
   const follow = place.page === 'view' && !viewChanged()
   ws = next
-  if (!exists(place)) go(place, detail ? null : 'replaceState')
+  if (!exists(place)) go(place, detail || opening ? null : 'replaceState')
   else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
   if (detail) {
-    try { detail = await api('GET', 'issues/' + detail.issue.identifier) } catch { closeIssue() }
+    const id = detail.issue.identifier
+    const now = await api('GET', 'issues/' + id).catch(() => null)
+    // Meanwhile it may have been closed, or another issue opened.
+    if (detail && detail.issue.identifier === id) { if (now) detail = now; else closeIssue() }
   }
   render()
 }
@@ -637,7 +644,7 @@ function go(next, how = 'pushState') {
   Object.assign(view, BLANK, next.page === 'view' ? fromSaved(viewOf(next.id).filters) : view.scopes[view.scope])
   if (next.team) view.open[next.team] = true
   place = next; drawer = false; query = ''
-  if (how) detail = null
+  if (how) detail = opening = null
   if ($('search')) $('search').value = ''
   selected.clear(); rangeBase = cursor = anchor = null
   if (how && location.pathname !== pathOf(place)) history[how](null, '', pathOf(place))
@@ -704,7 +711,7 @@ function renderHead() {
     place.page === 'projects' && btn(t ? 'Add project' : 'New project', () => addProject(t)),
     place.page === 'views' && btn('New view', () => newView(t)),
   ].filter(Boolean))
-  if (!detail) document.title = pageTitle()
+  if (!detail && !opening) document.title = pageTitle()
 }
 
 /** A team's front page: how much there is to do, what is under way and what changed last. */
@@ -1019,8 +1026,9 @@ const pick = (i) => (e) => {
   if (e.metaKey || e.ctrlKey) { e.preventDefault(); toggleSelect(i.identifier, false); return }
   if (selected.size) selected.clear()
   rangeBase = null
-  anchor = i.identifier
-  openIssue(i.identifier)
+  const from = settled()
+  cursor = anchor = i.identifier
+  openIssue(i.identifier, { from })
 }
 const mark = (i) => (selected.has(i.identifier) ? '.selected' : '') + (i.identifier === cursor ? '.cursor' : '') + (finished(i) ? '.finished' : '')
 const small = (i, fn, kid, label) => h('button', { 'aria-label': label, onclick: (e) => { e.stopPropagation(); fn(i) } }, kid)
@@ -1125,10 +1133,44 @@ function renderFilters() {
 
 // ---- Issue panel ----
 
-async function openIssue(id, push = true) {
-  if (selected.size) selected.clear()
-  rangeBase = null
-  try { detail = await api('GET', 'issues/' + id) } catch (e) { toast(e.message); if (!push) render(); return }
+/**
+ * Where the cursor is, or was before it went to an issue that is still loading and may not open.
+ * There is none when a filter hides that issue meanwhile.
+ */
+const settled = () => opening && (!cursor || cursor === opening.id) ? opening.from : cursor
+/** Draws again, but keeps the focus on a link that was just used, so that Enter can try it again. */
+function redraw() {
+  const was = document.activeElement, box = [$('panel'), $('issues')].find((b) => b.contains(was))
+  // The list can have a new order and new titles by now, so a link is found by the issue it goes to.
+  const name = (x) => (x.querySelector('.id') || x).textContent
+  const alike = () => [...box.querySelectorAll('a, button')].filter((x) => name(x) === name(was))
+  const at = box ? alike().indexOf(was) : -1
+  render()
+  if (at >= 0 && !was.isConnected && alike()[at]) alike()[at].focus({ preventScroll: true })
+}
+/**
+ * Without `push` the address already names the issue. `keep` leaves the selected issues alone.
+ * Rows and arrows move the cursor themselves, and say in `from` where it was `settled` before.
+ */
+async function openIssue(id, { push = true, keep = false, from } = {}) {
+  if (!keep) { selected.clear(); rangeBase = null }
+  // Shortcuts and arrows work from the cursor. After Back it goes to the issue in the address at once, but
+  // for a link it stays on the issue that is still open.
+  if (from === undefined && !selected.size && (!push || detail)) cursor = anchor = push ? detail.issue.identifier : id
+  const mine = opening = { id, from: from === undefined ? cursor : from }
+  if (from === undefined) redraw(); else render()
+  let loaded, failed
+  try { loaded = await api('GET', 'issues/' + id) } catch (e) { failed = e }
+  if (opening !== mine) return
+  opening = null
+  if (failed) {
+    toast(failed.message)
+    if (push && cursor === id && !selected.size) cursor = anchor = detail ? detail.issue.identifier : mine.from
+    // This took the place of an issue that the address still names, so that one loads after all.
+    if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else redraw()
+    return
+  }
+  detail = loaded
   if (!selected.size) { cursor = detail.issue.identifier; anchor = cursor }
   if (push && location.pathname !== '/issue/' + detail.issue.identifier) history.pushState({ at: pathOf(place) }, '', '/issue/' + detail.issue.identifier)
   render(); $('panel').scrollTop = 0
@@ -1138,24 +1180,37 @@ function closeIssue(push = true) {
   if (push && location.pathname !== pathOf(place)) history.pushState(null, '', pathOf(place))
   render()
 }
+/** Closes the panel because somebody asked for that, so an issue that is still loading stays away too. */
+function dismiss() { opening = null; closeIssue() }
 addEventListener('popstate', () => { if (ws) route(false) })
 /** Opens what the address says. An issue remembers which page it was opened from. */
-function route(first) {
+function route(first, keep = false) {
   const m = /^\/issue\/(.+)$/.exec(location.pathname)
   const next = placeAt(m ? (history.state && history.state.at) || '/' : location.pathname)
   let id = m && m[1]
   try { id = id && decodeURIComponent(id) } catch { /* Malformed, so the server won't find it either. */ }
   // Only the issue that the address names may stay open. The server ignores zeros in front of the
   // number and the case of A to Z only.
-  if (m && detail && id.replace(/[a-z]/g, (c) => c.toUpperCase()).replace(/-0+(?=\d)/, '-') !== detail.issue.identifier) detail = null
+  const name = m && id.replace(/[a-z]/g, (c) => c.toUpperCase()).replace(/-0+(?=\d)/, '-')
+  if (m && detail && name !== detail.issue.identifier) detail = null
+  opening = null
   if (first || pathOf(next) !== pathOf(place)) go(next, m ? null : 'replaceState')
   else if (!m) closeIssue(false)
-  if (m) openIssue(id, false)
+  if (m) openIssue(name, { push: false, keep })
 }
 
 /** Rebuilding the panel would drop text being typed, so drafts are kept and focus is restored. */
 function renderPanel() {
   const panel = $('panel')
+  // An issue that was left stays in view until the next one has loaded, or the panel would flicker.
+  // Nothing in it can be used by then. That takes the focus away, which would save a title being typed.
+  // The panel itself still takes clicks, or they would reach the list that it covers on a narrow screen.
+  // A browser that can't turn things off closes the panel instead.
+  if (!detail && opening && 'inert' in panel) {
+    delete drafts.title
+    for (const kid of panel.children) kid.inert = true
+    return
+  }
   panel.hidden = !detail
   if (!detail) { panel.replaceChildren(); panel.dataset.id = ''; return }
   const i = detail.issue, same = panel.dataset.id === i.identifier
@@ -1168,7 +1223,7 @@ function renderPanel() {
   const none = (text) => h('span.faint', null, text)
   panel.replaceChildren(...[
     h('div.phead', null, h('span.id', null, i.identifier), i.parent && h('button.count', { onclick: () => openIssue(i.parent) }, 'part of ' + i.parent), h('div.gap'),
-      h('button.btn', { onclick: () => copy(i.identifier) }, 'Copy ID'), h('button.btn.danger', { onclick: () => remove(i) }, 'Delete'), h('button.btn', { onclick: () => closeIssue(), 'aria-label': 'Close issue' }, 'Close')),
+      h('button.btn', { onclick: () => copy(i.identifier) }, 'Copy ID'), h('button.btn.danger', { onclick: () => remove(i) }, 'Delete'), h('button.btn', { onclick: dismiss, 'aria-label': 'Close issue' }, 'Close')),
     inTriage(i) && reviewBox(i),
     titleBox(i),
     h('dl.props', null,
@@ -2014,7 +2069,7 @@ addEventListener('keydown', (e) => {
     if (typing) e.target.blur()
     else if (drawer) toggleSide()
     else if (selected.size) clearSelection()
-    else if (detail) closeIssue()
+    else if (detail || opening) dismiss()
     return
   }
   if (typing) return
@@ -2023,9 +2078,11 @@ addEventListener('keydown', (e) => {
     if (!list.length) return
     blurChk()
     rangeBase = null
+    const from = settled()
     cursor = list[Math.max(0, Math.min(list.length - 1, at < 0 ? 0 : at + n))].identifier
     anchor = cursor
-    if (detail && !selected.size) openIssue(cursor); else render()
+    // At the end of the list the cursor stays, and asking again for what is loading would only delay it.
+    if ((opening ? opening.id !== cursor : detail) && !selected.size) openIssue(cursor, { from }); else render()
     scrollCursor()
   }
   if (e.shiftKey) {
@@ -2050,7 +2107,7 @@ addEventListener('keydown', (e) => {
     a: () => t.length && chooseAssignee(t), l: () => t.length && chooseLabels(t),
     1: () => canReview(t) && accept(t), 2: () => canReview(t) && decline(t), 3: () => t.length === 1 && canReview(t) && declineAsDuplicate(t),
   }
-  if (e.key === 'Enter' && cursor && issue(cursor) && !e.target.closest('button, a, [role=button]')) { e.preventDefault(); openIssue(cursor); return }
+  if (e.key === 'Enter' && cursor && issue(cursor) && !e.target.closest('button, a, [role=button]')) { e.preventDefault(); openIssue(cursor, { from: settled() }); return }
   const run = keys[e.key]
   if (run) { e.preventDefault(); run() }
 })
