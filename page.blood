@@ -1185,7 +1185,21 @@ function closeIssue(push = true) {
 }
 /** Closes the panel because somebody asked for that, so an issue that is still loading stays away too. */
 function dismiss() { opening = null; closeIssue() }
-addEventListener('popstate', () => { if (ws) route(false) })
+/**
+ * Closes what was opened for the page or issue that is being left, or it would still change that one.
+ * A menu with ticks saves them, as it does whenever it closes. That can't wait for the close event,
+ * which comes after the next page has opened and would set the filters of that one. A form such as a
+ * new issue stays, because its text would be lost, and so does a menu on top of it, which belongs to it.
+ */
+function closeMenus() {
+  closeCtx()
+  for (const el of document.querySelectorAll('dialog[open]')) {
+    if (!el.matches('.menu, .due')) return
+    el.close()
+    if (el.finish) el.finish()
+  }
+}
+addEventListener('popstate', () => { if (ws) { closeMenus(); route(false) } })
 /** Opens what the address says. An issue remembers which page it was opened from. */
 function route(first, keep = false) {
   const m = /^\/issue\/(.+)$/.exec(location.pathname)
@@ -1353,17 +1367,20 @@ function dialog(kind, ...kids) {
  * `nums` a digit picks the option that has it as `num`. With `keys` a letter does, so there is no search.
  */
 function menu(placeholder, options, { multi = false, nums = false, keys = false, free = null, done = null } = {}) {
-  let at = Math.max(0, options.findIndex((o) => o.on)), list = options, pending = Promise.resolve()
+  let at = Math.max(0, options.findIndex((o) => o.on)), list = options, pending = null
   const box = h('div.opts', { role: 'listbox' })
   const input = h('input', { placeholder, 'aria-label': placeholder, readonly: keys, oninput: () => { at = 0; draw() } })
   const el = dialog('.menu', input, box)
-  if (multi) el.addEventListener('close', () => pending.then(() => done(options)))
+  if (multi) {
+    el.finish = () => { el.finish = null; if (pending) pending.then(() => done(options)); else done(options) }
+    el.addEventListener('close', () => { if (el.finish) el.finish() })
+  }
   const choose = async (o) => {
     if (!o) return
     if (!multi) { el.close(); o.run(); return }
     if (o.make) {
       const work = o.make().then((made) => { if (!made) return; options.push(made); if (el.open) { input.value = ''; draw() } })
-      pending = pending.then(() => work)
+      pending = Promise.resolve(pending).then(() => work)
       return
     }
     if (o.toggle) o.toggle(o)
@@ -1556,7 +1573,7 @@ const chooseEstimate = (t) => {
 function chooseDue(t) {
   const cur = shared(t, (i) => i.due_date || null)
   const input = h('input', { type: 'date', 'aria-label': 'Due date', value: cur || '' })
-  const el = dialog('', h('h2', null, 'Due date' + suffix(t)), h('form.form', { onsubmit: (e) => { e.preventDefault(); el.close(); apply(t, { due_date: input.value || null }) } }, input, h('div.actions', null, h('button.btn.main', null, 'Save'), h('button.btn', { type: 'button', onclick: () => { el.close(); apply(t, { due_date: null }) } }, 'No date'))))
+  const el = dialog('.due', h('h2', null, 'Due date' + suffix(t)), h('form.form', { onsubmit: (e) => { e.preventDefault(); el.close(); apply(t, { due_date: input.value || null }) } }, input, h('div.actions', null, h('button.btn.main', null, 'Save'), h('button.btn', { type: 'button', onclick: () => { el.close(); apply(t, { due_date: null }) } }, 'No date'))))
   input.focus()
 }
 
