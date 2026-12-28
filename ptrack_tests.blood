@@ -546,13 +546,23 @@ test "a Linear import keeps people apart whose names look the same" {
         LinearUser { id: "u7", name: long.clone(), display_name: "two" },
         LinearUser { id: "u8", name: "${long}b", display_name: "three" },
     ]
-    let people = name_people(users)
+    let people = name_people(users, [])
     let names: Vec<str> = []
     for u in users { names.push(people.get_cloned(u.id) ?? "") }
     assert names == [
         "Sam Lee", "Sam Lee (sam) 3", "Sam Lee (sam)", "SAM LEE (Sam) 4", "sam lee (SAM) 2",
         long, "${"a".repeat(MAX_NAME - 2)} 2", "${"a".repeat(MAX_NAME - 2)} 3",
     ]
+    // Whoever is in ptrack already keeps their name, and nobody else gets it. Two can be one person
+    // there. Somebody who only wrote something gives way.
+    let known = [
+        KnownPerson { source: "u4", name: "sam lee", user_id: .Some(1) },
+        KnownPerson { source: "gone", name: "Sam Lee", user_id: .Some(1) },
+        KnownPerson { source: "u3", name: "SAM LEE", user_id: .None },
+        KnownPerson { source: "u2", name: "Sam Lee (samuel)", user_id: .None },
+    ]
+    let later = name_people(users[..4], known)
+    assert [later.get(u.id)? for u in users[..4]] == ["Sam Lee (samuel) 2", "Sam Lee (samuel)", "Sam Lee (sam)", "sam lee"]
 
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
@@ -572,6 +582,140 @@ test "a Linear import keeps people apart whose names look the same" {
         assert child.issue.assignee == .Some("Sam Lee (sam)") && child.activity[0].actor == "Sam Lee (sam)"
         assert top.comments[0].author == "Sam Lee (sam)"
         assert sql"SELECT assignee_id FROM issues WHERE number = 9".scalar<i64>()? == login
+    }
+}
+
+/// The sample workspace with only these people, who are all shown as "sam", and only these issues of
+/// the first team. Each issue has a number, and the person who made it and is assigned to it.
+priv fn staffed(data: LinearData, people: [(str, str)], work: [(i64, str)]) -> LinearData {
+    let out = LinearData { teams: data.teams.clone(), users: [], projects: [], labels: [], issues: [], comments: [], relations: [], attachments: [] }
+    for (id, name) in people { out.users.push(LinearUser { id: id.clone(), name: name.clone(), display_name: "sam" }) }
+    for (number, person) in work {
+        let issue = data.issues[0].clone()
+        issue.id = "w$number"
+        issue.number = number.to_f64()
+        issue.team = LinearRef { id: "t1" }
+        issue.parent = .None
+        issue.label_ids = []
+        issue.assignee = .Some(LinearRef { id: person.clone() })
+        issue.creator = issue.assignee.clone()
+        out.issues.push(issue)
+    }
+    out
+}
+
+/// Who ENG-`number` is assigned to, after checking that its history names the same person.
+priv fn worker(number: i64) -> str needs { sql.Db } fails { Error } {
+    let detail = get_issue("ENG-$number")?
+    let name = detail.issue.assignee ?? "nobody"
+    assert detail.activity[0].actor == name
+    name
+}
+
+test "importing again finds the same people, whatever order Linear lists them in" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        let first = staffed(sample, [("u1", "Sam"), ("u2", "Sam"), ("u3", "Sam")], [(1, "u3")])
+        // This is all that the second one did so far, so they aren't in the list of people yet.
+        let note = LinearComment { body: "Hi", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }), user: .Some(LinearRef { id: "u2" }) }
+        first.comments.push(note)
+        let _ = import_linear(first, [], false)?
+        assert worker(1)? == "Sam (sam) 2" && get_issue("ENG-1")?.comments[0].author == "Sam (sam)"
+
+        // The first one left, and somebody joined whose real name is one that the import made up.
+        let next = staffed(sample, [("u4", "Sam (sam)"), ("u3", "Sam"), ("u5", "sam"), ("u2", "Sam")], [(1, "u3"), (2, "u2"), (3, "u3"), (4, "u4"), (5, "u5")])
+        for dry_run in [true, false] { assert import_linear(next, [], dry_run)?.issues == 4 }
+        assert worker(2)? == "Sam (sam)" && worker(3)? == "Sam (sam) 2"
+        assert worker(4)? == "Sam (sam) (sam)" && worker(5)? == "sam"
+        assert list_users()?.len() == 4
+    }
+}
+
+test "the first import after an upgrade finds people by the issues they already have" {
+    for merged in [false, true] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let sample = read_linear()?
+            let _ = import_linear(staffed(sample, [("u1", "Sam"), ("u2", "Sam"), ("u3", "Sam")], [(1, "u1"), (2, "u2"), (3, "u3")]), [], false)?
+            // Earlier versions didn't store who is who, and could make one person out of two.
+            run_in(sql"DELETE FROM import_people")?
+            if merged {
+                run_in(sql"UPDATE issues SET assignee_id = (SELECT id FROM users WHERE name = 'Sam (sam)') WHERE number = 3")?
+                run_in(sql"UPDATE activity SET actor = 'Sam (sam)' WHERE actor = 'Sam (sam) 2'")?
+                run_in(sql"DELETE FROM users WHERE name = 'Sam (sam) 2'")?
+            } else {
+                rename_named(.User, sql"SELECT id FROM users WHERE name = 'Sam (sam)'".scalar<i64>()?, "Samuel")?
+            }
+            let next = staffed(sample, [("u3", "Sam"), ("u2", "Sam"), ("u1", "Sam")], [(1, "u1"), (2, "u2"), (3, "u3"), (4, "u1"), (5, "u2"), (6, "u3")])
+            // An issue that somebody else got in Linear since says nothing about them.
+            next.issues[0].assignee = .Some(LinearRef { id: "u3" })
+            next.issues[0].updated_at = "2025-03-01T00:00:00.000Z"
+            let _ = import_linear(next, [], false)?
+            assert [worker(4)?, worker(5)?, worker(6)?] == (if merged { ["Sam", "Sam (sam)", "Sam (sam)"] } else { ["Sam", "Samuel", "Sam (sam) 2"] })
+        }
+    }
+}
+
+test "an import after an upgrade isn't misled by names and issues that changed since" {
+    for change in ["name taken over", "both assigned at once", "team hidden"] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let sample = read_linear()?
+            let people: Vec<(str, str)> = [("u1", "Ada"), ("u2", "Bea"), ("u3", "Cal")]
+            let _ = import_linear(staffed(sample, people, [(1, "u1"), (2, "u2")]), [], false)?
+            run_in(sql"DELETE FROM import_people")?
+            let bea = sql"SELECT id FROM users WHERE name = 'Bea'".scalar<i64>()?
+            let next = staffed(sample, people, [(1, "u1"), (2, "u2"), (3, "u2"), (4, "u3")])
+            if change == "both assigned at once" {
+                let _ = update_issue(Actor.of("ada"), "ENG-1", IssuePatch { assignee: .Set("Bea") })?
+                next.issues[0].assignee = .Some(LinearRef { id: "u3" })
+                next.issues[0].updated_at = get_issue("ENG-1")?.issue.updated_at
+            } else { rename_named(.User, bea, "Beatrice")? }
+            if change == "name taken over" {
+                // The history of ENG-2 says "Bea", who is somebody else now.
+                let _ = create_named(.User, "Bea", .None)?
+                next.users[1].name = "Beatrice"
+                next.issues[1].updated_at = "2025-03-01T00:00:00.000Z"
+            }
+            // Some keys for Linear only see some of the issues.
+            if change == "team hidden" { let _ = import_linear(staffed(sample, people, [(1, "u1")]), [], false)? }
+            let _ = import_linear(next, [], false)?
+            assert sql"SELECT assignee_id FROM issues WHERE number = 3".scalar<i64>()? == bea
+            assert worker(4)? == "Cal"
+        }
+    }
+}
+
+test "an import after an upgrade doesn't make one person out of two" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        let people: Vec<(str, str)> = [("u2", "Sam"), ("u1", "Sam")]
+        let _ = import_linear(staffed(sample, [("u1", "Sam")], [(1, "u1")]), [], false)?
+        run_in(sql"DELETE FROM import_people")?
+        // Without ENG-1, which this key for Linear doesn't see, nothing tells that "Sam" is the first one.
+        let _ = import_linear(staffed(sample, people, [(2, "u2")]), [], false)?
+        let _ = import_linear(staffed(sample, people, [(1, "u1"), (2, "u2"), (3, "u1"), (4, "u2")]), [], false)?
+        assert [worker(3)?, worker(4)?] == ["Sam (sam)", "Sam"]
+    }
+}
+
+test "importing again follows people who were renamed, and forgets those who were deleted" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        let _ = import_linear(staffed(sample, [("u1", "Sam")], [(1, "u1")]), [], false)?
+        let sam = list_users()?[0].id
+        rename_named(.User, sam, "Samuel")?
+        // The name in Linear changed too, and others now have both of the earlier ones.
+        let people: Vec<(str, str)> = [("u2", "Sam"), ("u3", "Samuel"), ("u1", "Sammy")]
+        let _ = import_linear(staffed(sample, people, [(2, "u1"), (3, "u2"), (4, "u3")]), [], false)?
+        assert [worker(2)?, worker(3)?, worker(4)?] == ["Samuel", "Sam", "Samuel (sam)"]
+
+        delete_named(Actor.of("ada"), .User, sam)?
+        let _ = import_linear(staffed(sample, people, [(5, "u1"), (6, "u3")]), [], false)?
+        assert [worker(5)?, worker(6)?] == ["Sammy", "Samuel (sam)"]
     }
 }
 
