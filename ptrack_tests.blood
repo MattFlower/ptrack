@@ -108,6 +108,48 @@ test "links read correctly from both sides and block until finished" {
     }
 }
 
+test "several issues are linked to the same one completely or not at all" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        for title in ["One", "Two", "Three", "Four"] { let _ = quick(title)? }
+        add_relation("ada", "PT-1", "blocked_by", "PT-4")?
+        provide { Web([]) } {
+            let batch = "/api/issues/batch"
+            // The link that PT-1 already has stays as it is, and isn't logged again.
+            let rev = revision()?
+            assert send(me, .Post, batch, r#"{"issues":["PT-1","PT-2"," pt-2 ","PT-3"],"link":{"kind":"blocked_by","issue":"pt-4"}}"#).status == 200
+            assert revision()? == rev + 1
+            assert get_issue("PT-4")?.relations.len() == 3
+            for id in ["PT-1", "PT-2", "PT-3"] {
+                let d = get_issue(id)?
+                assert d.relations.len() == 1 && d.relations[0].kind == "blocked_by" && d.relations[0].identifier == "PT-4"
+                assert d.activity.len() == 2 && d.activity[1].field == "blocked_by" && d.activity[1].new_value == .Some("PT-4")
+            }
+
+            // Nor does it get in the way of other changes.
+            assert send(me, .Post, batch, r#"{"issues":["PT-1"],"changes":{"title":"Uno"},"link":{"kind":"blocked_by","issue":"PT-4"}}"#).status == 200
+            assert get_issue("PT-1")?.issue.title == "Uno" && get_issue("PT-1")?.relations.len() == 1
+
+            let before = revision()?
+            // A link can't say the opposite of one that is there.
+            assert send(me, .Post, batch, r#"{"issues":["PT-1"],"link":{"kind":"blocks","issue":"PT-4"}}"#).status == 409
+            // One that fails takes the others with it.
+            assert send(me, .Post, batch, r#"{"issues":["PT-2","PT-3"],"link":{"kind":"related","issue":"PT-3"}}"#).status == 422
+            assert send(me, .Post, batch, r#"{"issues":["PT-2","PT-99"],"link":{"kind":"related","issue":"PT-3"}}"#).status == 404
+            assert send(me, .Post, batch, r#"{"issues":["PT-2"],"link":{"kind":"related","issue":"PT-99"}}"#).status == 404
+            assert send(me, .Post, batch, r#"{"issues":["PT-2"],"link":{"kind":"similar","issue":"PT-3"}}"#).status == 422
+            assert send(me, .Post, batch, r#"{"issues":["PT-2"],"delete":true,"link":{"kind":"related","issue":"PT-3"}}"#).status == 422
+            assert revision()? == before && get_issue("PT-2")?.relations.len() == 1
+
+            // Being related reads the same from both sides, so it is there already.
+            assert send(me, .Post, batch, r#"{"issues":["PT-2"],"link":{"kind":"related","issue":"PT-3"}}"#).status == 200
+            assert send(me, .Post, "/api/issues/PT-3/relations", r#"{"kind":"related","issue":"PT-2"}"#).status == 409
+            assert get_issue("PT-3")?.relations.len() == 2
+        }
+    }
+}
+
 test "filters combine and search treats wildcards as text" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?

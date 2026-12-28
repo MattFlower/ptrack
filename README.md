@@ -97,6 +97,19 @@ Open <http://localhost:7878> and sign in. Press `?` for keyboard shortcuts and `
 
 Issues have a status, priority, assignee, project, labels, estimate, due date, parent and sub-issues, links (blocks, blocked by, related, duplicate), Markdown comments and a history. You can see them as a list or a board.
 
+**Relations.** Press `M` to say how an issue relates to another one, then a second key, and choose the other issue:
+
+| Keys | The issue becomes |
+|---|---|
+| `M` `P` | the parent of the other one |
+| `M` `S` | a sub-issue of it |
+| `M` `R` | related to it |
+| `M` `B` | blocked by it |
+| `M` `X` | blocking it |
+| `M` `M` | a duplicate of it |
+
+The same list is under Mark as when you right-click an issue or select several, and in the commands. Several selected issues can get all of these at once, except that they can't share a sub-issue. Marking a duplicate only adds the link and leaves the status as it is.
+
 **Teams.** The sidebar has an area for each team, which shows only what belongs to that team:
 
 - *Home*: how many issues it has, what is under way and what changed last.

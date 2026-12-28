@@ -10,8 +10,6 @@ priv struct Done { ok: bool }
 @derive(std.Json)
 priv struct CommentBody { body: str }
 @derive(std.Json)
-priv struct RelationBody { kind: str, issue: str }
-@derive(std.Json)
 priv struct TeamBody { key: str, name: str }
 @derive(std.Json)
 priv struct NamedBody { name: str, color: Option<str> = .None }
@@ -263,7 +261,7 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
         8 => { delete_issue(text_param(req, 0))?; done() }
         9 => http.Response.json(201, add_comment(me.name, text_param(req, 0), body<CommentBody>(req)?.body)?),
         10 => {
-            let link = body<RelationBody>(req)?
+            let link = body<NewLink>(req)?
             add_relation(me.name, text_param(req, 0), link.kind, link.issue)?
             done()
         }

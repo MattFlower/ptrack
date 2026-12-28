@@ -496,10 +496,10 @@ priv fn apply_issue_patch_in(id: i64, patch: IssuePatch) needs { sql.Db } fails 
     }
 }
 
-/// Applies the same change, label additions/removals or deletion to several issues in one transaction.
+/// Applies the same change, label additions/removals, link or deletion to several issues in one transaction.
 pub fn batch_issues(actor: Actor, input: IssueBatch) needs { sql.Db } fails { Error } {
     if input.issues.is_empty() { fail invalid("Choose at least one issue.") }
-    if input.delete && (input.changes is .Some(_) || !input.sort_orders.is_empty() || !input.add_labels.is_empty() || !input.remove_labels.is_empty()) {
+    if input.delete && (input.changes is .Some(_) || !input.sort_orders.is_empty() || !input.add_labels.is_empty() || !input.remove_labels.is_empty() || input.link is .Some(_)) {
         fail invalid("Can't delete issues and change them at the same time.")
     }
     if !input.sort_orders.is_empty() && input.sort_orders.len() != input.issues.len() {
@@ -561,6 +561,11 @@ pub fn batch_issues(actor: Actor, input: IssueBatch) needs { sql.Db } fails { Er
                         run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
                     }
                 }
+            }
+            if input.link is .Some(link) {
+                let other = issue_id_in(link.issue)?
+                // Issues that already have the link keep it, like a label that is added again.
+                for id in ids { let _ = link_in(actor.name, id, link.kind, other)? }
             }
         }
     }
@@ -670,19 +675,32 @@ pub fn add_relation(actor: str, identifier: str, kind: str, other: str) needs { 
 }
 
 priv fn add_relation_in(actor: str, identifier: str, kind: str, other: str) needs { sql.Db } fails { Error } {
+    if !link_in(actor, issue_id_in(identifier)?, kind, issue_id_in(other)?)? {
+        fail Error.Conflict { message: "Those issues are already linked that way." }
+    }
+}
+
+/// Links two issues, unless they already are, and reports whether the link is new. The same link
+/// the other way round says the opposite, so that one has to go first.
+priv fn link_in(actor: str, here: i64, kind: str, there: i64) -> bool needs { sql.Db } fails { Error } {
     let wanted = one_of("relation", kind, RELATION_KINDS)?
-    let here = issue_id_in(identifier)?
-    let there = issue_id_in(other)?
     if here == there { fail invalid("An issue can't be linked to itself.") }
     // "A blocked_by B" is stored as "B blocks A", so each link has one row.
     let from = if wanted == "blocked_by" { there } else { here }
     let to = if wanted == "blocked_by" { here } else { there }
     let stored = if wanted == "blocked_by" { "blocks" } else if wanted == "duplicate_of" { "duplicate" } else { wanted.clone() }
-    let same = sql"SELECT count(*) FROM relations WHERE kind = $stored AND ((issue_id = $from AND other_id = $to) OR (issue_id = $to AND other_id = $from))".scalar<i64>() catch { e => fail storage(e) }
-    if same > 0 { fail Error.Conflict { message: "Those issues are already linked that way." } }
+    let same = sql"SELECT count(*) FROM relations WHERE kind = $stored AND issue_id = $from AND other_id = $to".scalar<i64>() catch { e => fail storage(e) }
+    if same > 0 { return false }
+    let reverse = sql"SELECT count(*) FROM relations WHERE kind = $stored AND issue_id = $to AND other_id = $from".scalar<i64>() catch { e => fail storage(e) }
+    if reverse > 0 {
+        // Being related goes both ways.
+        if stored == "related" { return false }
+        fail Error.Conflict { message: "${issue_by_id_in(here)?.identifier} and ${issue_by_id_in(there)?.identifier} are already linked the other way round. Remove that link first." }
+    }
     run_in(sql"INSERT INTO relations(issue_id, kind, other_id, uid) VALUES($from, $stored, $to, ${sql.frag(NEW_UID)})")?
     let target = issue_by_id_in(there)?.identifier
     log_in(here, actor, wanted, .None, .Some(target))?
+    true
 }
 
 pub fn delete_relation(id: i64) needs { sql.Db } fails { Error } {
