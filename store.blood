@@ -668,9 +668,14 @@ pub fn edit_comment(id: i64, body: str, from: Option<str>) needs { sql.Db } fail
         let found = sql"SELECT body FROM comments WHERE id = $id".scalar_opt<str>() catch { e => fail storage(e) }
         let now = found ?? fail not_found("That comment no longer exists.")
         if from is .Some(f) { check_text(now, f, text)? }
-        run_in(sql"UPDATE comments SET body = $text, updated_at = ${sql.frag(NOW)} WHERE id = $id")?
+        set_comment_in(id, text)?
     }
     commit(tx)?
+}
+
+/// Gives a comment a new text. The same text again is no edit, so the comment keeps its time.
+priv fn set_comment_in(id: i64, text: str) needs { sql.Db } fails { Error } {
+    run_in(sql"UPDATE comments SET body = $text, updated_at = ${sql.frag(NOW)} WHERE id = $id AND body != $text")?
 }
 
 /// Refuses to replace the text `now` if somebody else wrote it after the caller started from `from`.

@@ -275,6 +275,32 @@ test "a text that somebody else changed meanwhile isn't replaced" {
     }
 }
 
+test "saving a comment again with the same text is no edit" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let _ = quick("A")?
+        let id = add_comment("ada", "PT-1", "First")?.id
+        let (wrote, edited) = ("2025-01-01T00:00:00.000Z", "2025-02-01T00:00:00.000Z")
+        run_in(sql"UPDATE comments SET created_at = $wrote, updated_at = $wrote")?
+        provide { Web([]) } {
+            let comment = "/api/comments/$id"
+            for sent in [r#"{"body":"First","from":"First"}"#, r#"{"body":"First"}"#] {
+                assert send(me, .Patch, comment, sent).status == 200
+                assert get_issue("PT-1")?.comments[0].updated_at == wrote
+            }
+            let change = r#"{"body":"Second","from":"First"}"#
+            assert send(me, .Patch, comment, change).status == 200
+            let now = get_issue("PT-1")?.comments[0]
+            assert now.body == "Second" && now.created_at == wrote && now.updated_at != wrote
+            // The answer may get lost, and then the same edit comes again later.
+            run_in(sql"UPDATE comments SET updated_at = $edited")?
+            assert send(me, .Patch, comment, change).status == 200
+            assert get_issue("PT-1")?.comments[0].updated_at == edited
+        }
+    }
+}
+
 test "the number of a deleted comment never goes to another one" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
