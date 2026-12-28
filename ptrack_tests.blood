@@ -405,7 +405,7 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
         assert top.comments[0].body == "first ![](/images/$copy) ![](https://uploads.linear.app/w/lost)"
         assert read_image("/images/$copy")?.data == PNG.to_vec()
         assert top.comments[0].author == "Sam Lee (sam2)"
-        assert top.comments[1].author == "GitHub"
+        assert top.comments[1].author == "GitHub (via Linear bot)"
         assert top.activity[0].actor == "Sam Lee (sam2)"
         assert top.children[0].identifier == "ENG-9"
         assert top.children[0].completed_at == .Some("2025-01-04T00:00:00.000Z")
@@ -490,7 +490,7 @@ test "a Linear import stores no control characters in names and titles" {
         assert top.issue.labels == ["Area/A PI", "Release Notes"]
         assert sql"SELECT id FROM labels WHERE name LIKE 'Release%'".scalar<i64>()? == kept
         assert top.attachments[0].title == "PR 1" && top.attachments[0].subtitle == .Some("Mer ged")
-        assert top.comments[0].author == "Zoë Lee" && top.comments[1].author == "Git Hub"
+        assert top.comments[0].author == "Zoë Lee" && top.comments[1].author == "Git Hub (via Linear bot)"
         assert list_teams()?.any({ t => t.name == "Engi neering" })
         // Someone without any usable name is called the same everywhere.
         let child = get_issue("ENG-9")?
@@ -721,6 +721,65 @@ test "an import links people who are in ptrack already, even if they only wrote 
             let _ = import_linear(staffed(sample, [("u1", "Samuel"), ("u2", "Bea")], [(2, "u1")]), [], false)?
             assert worker(2)? == "Samuel" && list_users()?.len() == 1
         }
+    }
+}
+
+test "an imported comment by a bot or outside person never looks like it's from somebody else" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = ada()?
+        let data = staffed(read_linear()?, [("u1", "Sam")], [(1, "u1")])
+        let long = "é".repeat(MAX_NAME)
+        let said = LinearComment { body: "", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }) }
+        for n in 0..6 {
+            let c = said.clone()
+            c.body = "$n"
+            match n {
+                0 => { c.user = .Some(LinearRef { id: "u1" }) }
+                1 => { c.bot_actor = .Some(LinearName { name: .Some("Sam") }) }
+                2 => { c.external_user = .Some(LinearName { name: .Some("Sam") }) }
+                3 => { c.bot_actor = .Some(LinearName {}) }
+                4 => { c.external_user = .Some(LinearName { name: .Some(long.clone()) }) }
+                _ => {}
+            }
+            data.comments.push(c)
+        }
+        let _ = import_linear(data, [], false)?
+        let names: Vec<str> = []
+        for c in get_issue("ENG-1")?.comments { names.push(c.author.clone()) }
+        assert names == ["Sam", "Sam (via Linear bot)", "Sam (via Linear)", "Unnamed (via Linear bot)", "${"é".repeat(MAX_NAME / 2)} (via Linear)", "Linear"]
+
+        // Programs that use the API can tell them apart too.
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            let read = answer(key, "{ issue(id: \"ENG-1\") { comments { nodes { body user { name } botActor { name } } } } }", "")
+            assert read.contains(r#"{"body":"0","user":{"name":"Sam"},"botActor":null}"#)
+            assert read.contains(r#"{"body":"1","user":null,"botActor":{"name":"Sam (via Linear bot)"}}"#)
+            assert read.contains(r#"{"body":"2","user":null,"botActor":{"name":"Sam (via Linear)"}}"#)
+        }
+    }
+}
+
+test "an imported comment by a bot or outside person gets a name that nobody has" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        // One of them is only in ptrack, and the other only in Linear.
+        let _ = create_named(.User, "Sam (via Linear bot)", .None)?
+        let data = staffed(read_linear()?, [("u1", "Sam"), ("u2", "SAM (via Linear)")], [(1, "u1")])
+        let said = LinearComment { body: "Hi", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }) }
+        let long = "a".repeat(MAX_NAME - 1)
+        for name in ["Sam", "${long}1", "${long}2"] {
+            let c = said.clone()
+            c.bot_actor = .Some(LinearName { name: .Some(name.clone()) })
+            data.comments.push(c)
+        }
+        let c = said.clone()
+        c.external_user = .Some(LinearName { name: .Some("Sam") })
+        data.comments.push(c)
+        let _ = import_linear(data, [], false)?
+        let names: Vec<str> = []
+        for c in get_issue("ENG-1")?.comments { names.push(c.author.clone()) }
+        assert names == ["Sam (via Linear bot) 2", "${long}1 (via Linear bot)", "${long}2 (via Linear bot)", "Sam (via Linear) 2"]
     }
 }
 
