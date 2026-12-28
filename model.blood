@@ -113,8 +113,9 @@ pub struct IssueDetail {
 }
 
 /// A team and the names of its members. With `triage`, issues from other people wait for a review.
+/// It is `unattended` if none of its members has a login, so that nobody can do that review.
 @derive(std.Json, Eq, Show)
-pub struct Team { pub id: i64, pub key: str, pub name: str, pub issues: i64, pub triage: bool, pub members: Vec<str> }
+pub struct Team { pub id: i64, pub key: str, pub name: str, pub issues: i64, pub triage: bool, pub unattended: bool, pub members: Vec<str> }
 
 /// A project and the keys of its teams: those it was added to and those with issues in it. The
 /// page uses `uid` in addresses, because `id` may go to another project after this one is deleted.
