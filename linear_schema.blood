@@ -108,6 +108,10 @@ type Team {
   issueCount: Int!
   """Where a new issue starts."""
   defaultIssueState: WorkflowState
+  """Whether issues from people who aren't members wait in triage until a member reviews them."""
+  triageEnabled: Boolean!
+  """Where those issues wait, or null if the team doesn't use triage."""
+  triageIssueState: WorkflowState
   states(filter: WorkflowStateFilter, PAGE): WorkflowStateConnection!
   issues(filter: IssueFilter, PAGE): IssueConnection!
   labels(filter: IssueLabelFilter, PAGE): IssueLabelConnection!
@@ -117,7 +121,7 @@ type Team {
 type WorkflowState {
   id: ID!
   name: String!
-  """"backlog", "unstarted", "started", "completed" or "canceled"."""
+  """"triage", "backlog", "unstarted", "started", "completed" or "canceled"."""
   type: String!
   color: String!
   position: Float!
@@ -392,7 +396,7 @@ allowMembersToInvite: Boolean restrictTeamCreationToAdmins: Boolean restrictLabe
 slaDayCount: SLADayCountType!
 }
 extend type Team {
-cycleLockToActive: Boolean! requirePriorityToLeaveTriage: Boolean! cycleIssueAutoAssignCompleted: Boolean! cycleIssueAutoAssignStarted: Boolean! initiativesEnabled: Boolean! scimManaged: Boolean! private: Boolean! cyclesEnabled: Boolean! inheritIssueEstimation: Boolean! inheritWorkflowStatuses: Boolean! viewerCanJoin: Boolean! viewerCanLeave: Boolean! issueEstimationExtended: Boolean! issueEstimationAllowZero: Boolean! aiDiscussionSummariesEnabled: Boolean! aiThreadSummariesEnabled: Boolean! groupIssueHistory: Boolean! slackIssueComments: Boolean! slackNewIssue: Boolean! slackIssueStatuses: Boolean! triageEnabled: Boolean! issueOrderingNoPriorityFirst: Boolean! issueSortOrderDefaultToBottom: Boolean!
+cycleLockToActive: Boolean! requirePriorityToLeaveTriage: Boolean! cycleIssueAutoAssignCompleted: Boolean! cycleIssueAutoAssignStarted: Boolean! initiativesEnabled: Boolean! scimManaged: Boolean! private: Boolean! cyclesEnabled: Boolean! inheritIssueEstimation: Boolean! inheritWorkflowStatuses: Boolean! viewerCanJoin: Boolean! viewerCanLeave: Boolean! issueEstimationExtended: Boolean! issueEstimationAllowZero: Boolean! aiDiscussionSummariesEnabled: Boolean! aiThreadSummariesEnabled: Boolean! groupIssueHistory: Boolean! slackIssueComments: Boolean! slackNewIssue: Boolean! slackIssueStatuses: Boolean! issueOrderingNoPriorityFirst: Boolean! issueSortOrderDefaultToBottom: Boolean!
 cycleCalenderUrl: String! setIssueSortOrderOnStateChange: String! inviteHash: String!
 pinnedResources: [TeamPinnedResource!]!
 upcomingCycleCount: Float! autoArchivePeriod: Float! cycleStartDay: Float! defaultIssueEstimate: Float! cycleDuration: Float! cycleCooldownTime: Float!
@@ -412,7 +416,7 @@ triageResponsibility: TriageResponsibility
 retiredAt: DateTime archivedAt: DateTime
 viewerMembership: TeamMembership
 visibility: TeamVisibility! @always(is: "\"public\"")
-mergeWorkflowState: WorkflowState draftWorkflowState: WorkflowState startWorkflowState: WorkflowState mergeableWorkflowState: WorkflowState reviewWorkflowState: WorkflowState triageIssueState: WorkflowState markedAsDuplicateWorkflowState: WorkflowState
+mergeWorkflowState: WorkflowState draftWorkflowState: WorkflowState startWorkflowState: WorkflowState mergeableWorkflowState: WorkflowState reviewWorkflowState: WorkflowState markedAsDuplicateWorkflowState: WorkflowState
 allMembersCanJoin: Boolean autoCloseChildIssues: Boolean autoCloseParentIssues: Boolean
 }
 extend type WorkflowState {

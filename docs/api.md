@@ -74,6 +74,20 @@ To show a picture, send the file to `/api/images` with the same key and put the 
 curl -H "Authorization: $PTRACK_KEY" --data-binary @shot.png http://localhost:7878/api/images
 ```
 
+## Triage
+
+A team that uses triage reviews issues from outside before they join its own. `Team.triageEnabled` says whether it does, and `Team.triageIssueState` is where those issues wait: a state of the type `triage`. Teams without triage don't have that state.
+
+A key counts as the person it belongs to. If they are a member of the team, `issueCreate` works as usual. If not, or if the request has `createAsUser`, the issue starts in triage, even when it asks for another `stateId`. Ask for `state { type }` in the answer if your program needs to know.
+
+Lists include issues in triage, as at Linear. This leaves them out:
+
+```graphql
+{ issues(filter: { state: { type: { neq: "triage" } } }) { nodes { identifier title } } }
+```
+
+To accept one, give it another `stateId`. Only a key that belongs to a member can do that.
+
 ## What a key may do
 
 A key can do everything its owner can do with issues, or only what you choose when you make it. These are Linear's permissions:
@@ -107,6 +121,7 @@ Lists take `first`, `after`, `last`, `before`, `orderBy` and mostly `filter`, wi
 
 - **A request succeeds or fails as a whole.** If one mutation in it fails, none of them happen. Linear may keep the first ones.
 - **`issueDelete` is permanent.** ptrack has no trash or archive.
+- **Triage depends on who creates an issue.** Linear puts every issue without a `stateId` in triage if the team uses it. ptrack only does that with issues from people who aren't members, and then a `stateId` doesn't change it.
 - **Statuses are shared by all teams.** Each team still shows them with ids of its own, as at Linear.
 - **Some fields are always empty,** such as cycles, milestones, reactions and email addresses. They exist because Linear's SDK asks for them.
 - **Not included:** webhooks, OAuth, file uploads through GraphQL, replies to comments, batch and archive mutations, moving an issue to another team, and changing teams, people, projects or statuses. Asking for one of these gives an error that names it.

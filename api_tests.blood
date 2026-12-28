@@ -81,9 +81,9 @@ test "limited API keys do only what they may" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let me = ada()?
-        let web = create_team("WEB", "Website")?
+        let web = create_team(Actor.of("ada"), "WEB", "Website")?
         let _ = quick("Mine")?
-        let _ = create_issue("ada", NewIssue { title: "Secret", team: .Some("WEB") })?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "Secret", team: .Some("WEB") })?
         let maker = key_for("maker", ["issues:create"], .None)?
         let reader = key_for("reader", ["read"], .None)?
         let talker = key_for("talker", ["comments:create"], .None)?
@@ -144,9 +144,9 @@ test "API lists are filtered and read page by page" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let _ = ada()?
-        let _ = create_team("WEB", "Website")?
+        let _ = create_team(Actor.of("ada"), "WEB", "Website")?
         for n in 1u64..8u64 {
-            let i = create_issue("ada", NewIssue { title: "Number $n", team: .Some(if n == 7 { "WEB" } else { "PT" }), labels: if n % 2 == 0 { ["Bug"] } else { [] }, priority: .Some(if n > 4 { "high" } else { "low" }), assignee: if n == 3 { .Some("ada") } else { .None } })?
+            let i = create_issue(Actor.of("ada"), NewIssue { title: "Number $n", team: .Some(if n == 7 { "WEB" } else { "PT" }), labels: if n % 2 == 0 { ["Bug"] } else { [] }, priority: .Some(if n > 4 { "high" } else { "low" }), assignee: if n == 3 { .Some("ada") } else { .None } })?
             let (day, id) = ("2025-01-0${n}T00:00:00.000Z", i.identifier)
             run_in(sql"UPDATE issues SET created_at = $day, updated_at = $day WHERE title = ${i.title}")?
         }
@@ -335,10 +335,13 @@ test "API lists without dates stay right when an item between pages is deleted" 
 
             for old in ["after", "before"] { assert answer(key, page, "{\"$old\":\"999999999_$MY_ID\"}").contains("isn't a cursor of this list") }
 
-            // Statuses keep the order they have in ptrack.
+            // Statuses keep the order they have in ptrack. This team doesn't use triage.
             let states = answer(key, "{ workflowStates { nodes { name } } }", "")
-            let names = std.text.join([std.json.encode(s.name) for s in list_statuses()?], "},{\"name\":")
+            let names = std.text.join([std.json.encode(s.name) for s in list_statuses()? if s.kind != "triage"], "},{\"name\":")
             assert states.contains("[{\"name\":$names}]")
+            // Programs keep these, so they are the same as before ptrack had triage.
+            let first = answer(key, "{ workflowStates(first: 1) { nodes { name position } pageInfo { endCursor } } }", "")
+            assert first.contains(r#"{"name":"Backlog","position":0"#) && first.contains(std.enc.hex_str("${sortable(1)}/0/"))
         }
     }
 }
@@ -347,7 +350,7 @@ test "API requests that ask for too much are refused" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let _ = ada()?
-        for n in 0..3 { let _ = create_issue("ada", NewIssue { title: "x", assignee: .Some("ada") })? }
+        for n in 0..3 { let _ = create_issue(Actor.of("ada"), NewIssue { title: "x", assignee: .Some("ada") })? }
         let key = key_for("bot", [], .None)?
         provide { Web([]) } {
             // Every fragment uses the next one twice.
@@ -375,7 +378,7 @@ test "everything programs can refer to has a lasting id" {
         migrate()?
         let _ = ada()?
         let _ = import_linear(read_linear()?, [], false)?
-        let _ = create_team("WEB", "Website")?
+        let _ = create_team(Actor.of("ada"), "WEB", "Website")?
         let _ = create_named(.Project, "Launch 2", .None)?
         let _ = create_status("Waiting", "started")?
         let i = quick("One")?.identifier
@@ -399,7 +402,7 @@ test "a project's address opens that project" {
         let launch = create_project("Launch", .None, ["PT"])?
         let other = create_project("Other", .None, [])?
         let i = quick("One")?.identifier
-        let _ = update_issue("ada", i, IssuePatch { project: .Set("Launch") })?
+        let _ = update_issue(Actor.of("ada"), i, IssuePatch { project: .Set("Launch") })?
         provide { Web(["tracker.example"]) } {
             // The page finds a project by its uid, which another project never gets.
             let path = "/project/${launch.uid}"
@@ -453,5 +456,38 @@ test "imported ids and link titles have the form the API expects" {
         }
         let links = get_issue("ENG-7")?.attachments
         assert links.len() == 1 && links[0].title.len() <= MAX_TITLE && links[0].title.starts_with("https://example.com/é") && links[0].url.len() == 820
+    }
+}
+
+test "programs see triage the way Linear shows it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let web = create_team(Actor.of("ada"), "WEB", "Website")?
+        let _ = create_named(.User, "Grace", .None)?
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            let about = "{ team(id: \"WEB\") { triageEnabled triageIssueState { name type } defaultIssueState { name } states { nodes { type } } members { nodes { name } } } }"
+            let off = answer(key, about, "")
+            assert off.contains(r#""triageEnabled":false,"triageIssueState":null,"defaultIssueState":{"name":"Todo"}"#) && !off.contains(r#"{"type":"triage"}"#)
+            assert off.contains(r#""members":{"nodes":[{"name":"ada"}]}"#)
+            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { triage: .Some(true) })?
+            let on = answer(key, about, "")
+            assert on.contains(r#""triageEnabled":true,"triageIssueState":{"name":"Triage","type":"triage"},"defaultIssueState":{"name":"Todo"},"states":{"nodes":[{"type":"triage"},{"type":"backlog"}"#)
+
+            // A key works for its owner. A name that a program only claims to speak for isn't a member.
+            let make = "mutation($$i: IssueCreateInput!) { issueCreate(input: $$i) { issue { identifier state { type } } } }"
+            assert answer(key, make, r#"{"i":{"teamId":"WEB","title":"Mine"}}"#).contains(r#"{"identifier":"WEB-1","state":{"type":"unstarted"}}"#)
+            assert answer(key, make, r#"{"i":{"teamId":"WEB","title":"Theirs","stateId":"Done","createAsUser":"ada"}}"#).contains(r#"{"identifier":"WEB-2","state":{"type":"triage"}}"#)
+            assert answer(key, "{ issues(filter: {state: {type: {eq: \"triage\"}}}) { nodes { identifier } } }", "") == r#"{"data":{"issues":{"nodes":[{"identifier":"WEB-2"}]}}}"#
+
+            let accept = "mutation { issueUpdate(id: \"WEB-2\", input: {stateId: \"Todo\"}) { success } }"
+            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: ["Grace"], remove_members: ["ada"] })?
+            assert answer(key, accept, "").contains("FORBIDDEN")
+            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: ["ada"] })?
+            assert answer(key, accept, "").contains("true") && get_issue("WEB-2")?.issue.status == "todo"
+            // Only the statuses of teams with triage include it.
+            assert answer(key, "mutation { issueCreate(input: {teamId: \"PT\", title: \"x\", stateId: \"Triage\"}) { success } }", "").contains("Entity not found: WorkflowState")
+        }
     }
 }

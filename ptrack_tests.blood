@@ -2,7 +2,7 @@
 namespace ptrack
 
 priv fn quick(title: str) -> Issue needs { sql.Db } fails { Error } {
-    create_issue("ada", NewIssue { title: title.clone() })?
+    create_issue(Actor.of("ada"), NewIssue { title: title.clone() })?
 }
 
 /// Sends a request from a browser signed in with `token`.
@@ -19,10 +19,10 @@ priv fn ada() -> str needs { sql.Db, std.sys.Random } fails { Error } {
 test "issues are numbered per team and start with sensible defaults" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
-        let _ = create_team("web", "Website")?
+        let _ = create_team(Actor.of("ada"), "web", "Website")?
         let a = quick("First")?
         let b = quick("Second")?
-        let c = create_issue("ada", NewIssue { title: "Third", team: .Some("WEB") })?
+        let c = create_issue(Actor.of("ada"), NewIssue { title: "Third", team: .Some("WEB") })?
         assert list_teams()?[0].key == "PT"
         assert a.identifier == "PT-1"
         assert b.identifier == "PT-2"
@@ -37,7 +37,7 @@ test "a rejected create leaves nothing behind" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let before = revision()?
-        assert (try create_issue("ada", NewIssue { title: "x", labels: ["Bug", "Missing"] })) is .Err(Error.NotFound { .. })
+        assert (try create_issue(Actor.of("ada"), NewIssue { title: "x", labels: ["Bug", "Missing"] })) is .Err(Error.NotFound { .. })
         assert list_issues(IssueFilter {})?.is_empty()
         assert revision()? == before
         assert quick("next")?.identifier == "PT-1"
@@ -48,14 +48,14 @@ test "a patch changes only the fields it names, and null clears one" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let _ = create_named(.User, "Grace", .None)?
-        let made = create_issue("ada", NewIssue { title: "Ship", assignee: .Some("grace"), estimate: .Some(3), labels: ["bug"] })?
+        let made = create_issue(Actor.of("ada"), NewIssue { title: "Ship", assignee: .Some("grace"), estimate: .Some(3), labels: ["bug"] })?
         assert made.assignee == .Some("Grace")
-        let next = update_issue("ada", "pt-1", std.json.decode<IssuePatch>(r#"{"estimate":null,"status":"done"}"#)?)?
+        let next = update_issue(Actor.of("ada"), "pt-1", std.json.decode<IssuePatch>(r#"{"estimate":null,"status":"done"}"#)?)?
         assert next.estimate == .None
         assert next.assignee == .Some("Grace")
         assert next.labels == ["Bug"]
         assert next.completed_at.is_some()
-        let reopened = update_issue("ada", "PT-1", IssuePatch { status: .Set("todo") })?
+        let reopened = update_issue(Actor.of("ada"), "PT-1", IssuePatch { status: .Set("todo") })?
         assert reopened.completed_at == .None
     }
 }
@@ -64,7 +64,7 @@ test "history records each changed field once and skips changes that do nothing"
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let _ = quick("One")?
-        let _ = update_issue("bot", "PT-1", IssuePatch { priority: .Set("High"), title: .Set("One") })?
+        let _ = update_issue(Actor.of("bot"), "PT-1", IssuePatch { priority: .Set("High"), title: .Set("One") })?
         let log = get_issue("PT-1")?.activity
         assert log.len() == 2
         assert log[1].field == "priority"
@@ -78,14 +78,14 @@ test "sub-issues roll up and cannot form a loop" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let _ = quick("Parent")?
-        let _ = create_issue("ada", NewIssue { title: "Child", parent: .Some("PT-1"), status: .Some("done") })?
-        let _ = create_issue("ada", NewIssue { title: "Grandchild", parent: .Some("PT-2") })?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "Child", parent: .Some("PT-1"), status: .Some("done") })?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "Grandchild", parent: .Some("PT-2") })?
         let top = get_issue("PT-1")?
         assert top.issue.children == 1
         assert top.issue.children_done == 1
         assert top.children[0].identifier == "PT-2"
-        assert (try update_issue("ada", "PT-1", IssuePatch { parent: .Set("PT-3") })) is .Err(Error.Invalid { .. })
-        assert (try update_issue("ada", "PT-1", IssuePatch { parent: .Set("PT-1") })) is .Err(Error.Invalid { .. })
+        assert (try update_issue(Actor.of("ada"), "PT-1", IssuePatch { parent: .Set("PT-3") })) is .Err(Error.Invalid { .. })
+        assert (try update_issue(Actor.of("ada"), "PT-1", IssuePatch { parent: .Set("PT-1") })) is .Err(Error.Invalid { .. })
         delete_issue("PT-1")?
         assert get_issue("PT-2")?.issue.parent == .None
     }
@@ -101,7 +101,7 @@ test "links read correctly from both sides and block until finished" {
         assert get_issue("PT-2")?.relations[0].kind == "blocked_by"
         assert get_issue("PT-2")?.issue.blocked_by == 1
         assert (try add_relation("ada", "PT-1", "blocks", "PT-2")) is .Err(Error.Conflict { .. })
-        let _ = update_issue("ada", "PT-1", IssuePatch { status: .Set("done") })?
+        let _ = update_issue(Actor.of("ada"), "PT-1", IssuePatch { status: .Set("done") })?
         assert get_issue("PT-2")?.issue.blocked_by == 0
         delete_relation(get_issue("PT-1")?.relations[0].id)?
         assert get_issue("PT-2")?.relations.is_empty()
@@ -111,8 +111,8 @@ test "links read correctly from both sides and block until finished" {
 test "filters combine and search treats wildcards as text" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
-        let _ = create_issue("ada", NewIssue { title: "Reach 50% coverage", labels: ["Chore"] })?
-        let _ = create_issue("ada", NewIssue { title: "Reach 500 users", status: .Some("backlog") })?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "Reach 50% coverage", labels: ["Chore"] })?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "Reach 500 users", status: .Some("backlog") })?
         assert list_issues(IssueFilter { query: .Some("50%") })?.len() == 1
         assert list_issues(IssueFilter { query: .Some("users reach") })?.len() == 1
         assert list_issues(IssueFilter { query: .Some("pt-2") })?.len() == 1
@@ -140,8 +140,8 @@ test "bad values are refused with a reason" {
         assert (try quick("Two\nlines")) is .Err(Error.Invalid { .. })
         assert (try quick("Release\u{7f}Notes")) is .Err(Error.Invalid { .. })
         assert quick("Release~Notés")?.title == "Release~Notés"
-        assert (try update_issue("a", "PT-1", IssuePatch { due_date: .Set("2026-02-30") })) is .Err(Error.Invalid { .. })
-        assert (try update_issue("a", "PT-1", IssuePatch { estimate: .Set(-1) })) is .Err(Error.Invalid { .. })
+        assert (try update_issue(Actor.of("a"), "PT-1", IssuePatch { due_date: .Set("2026-02-30") })) is .Err(Error.Invalid { .. })
+        assert (try update_issue(Actor.of("a"), "PT-1", IssuePatch { estimate: .Set(-1) })) is .Err(Error.Invalid { .. })
         assert (try get_issue("PT-99")) is .Err(Error.NotFound { .. })
         assert (try get_issue("nonsense")) is .Err(Error.Invalid { .. })
         assert (try get_issue("PT-99999999999999999999")) is .Err(Error.NotFound { .. })
@@ -210,13 +210,13 @@ test "every MCP tool in the catalog runs" {
             ("unlink_issues", r#"{"relation_id":1}"#),
             ("delete_issue", r#"{"issue":"PT-2"}"#),
         ]
-        for c in calls { let _ = call_tool("claude", c.0, c.1)? }
+        for c in calls { let _ = call_tool(Actor.of("claude"), c.0, c.1)? }
         let catalog = tool_catalog()?
         for t in catalog.tools() {
             assert t.name == "view_image" || calls.any({ c => c.0 == t.name })
         }
         assert get_issue("PT-1")?.comments[0].author == "claude"
-        assert (try call_tool("claude", "list_issues", r#"{"asignee":"Grace"}"#)) is .Err(Error.Invalid { .. })
+        assert (try call_tool(Actor.of("claude"), "list_issues", r#"{"asignee":"Grace"}"#)) is .Err(Error.Invalid { .. })
     }
 }
 
@@ -225,8 +225,8 @@ test "MCP lists say when there are more issues" {
         migrate()?
         let _ = quick("A")?
         let _ = quick("B")?
-        assert call_tool("c", "list_issues", r#"{"limit":1}"#)?.contains(r#""more":true"#)
-        assert call_tool("c", "list_issues", r#"{"limit":2}"#)?.contains(r#""more":false"#)
+        assert call_tool(Actor.of("c"), "list_issues", r#"{"limit":1}"#)?.contains(r#""more":true"#)
+        assert call_tool(Actor.of("c"), "list_issues", r#"{"limit":2}"#)?.contains(r#""more":false"#)
     }
 }
 
@@ -286,7 +286,7 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
         assert trial.issues == 3
         assert trial.images == 1 && trial.left.len() == 2
         assert list_issues(IssueFilter {})?.is_empty()
-        assert sql"SELECT count(*) FROM images".scalar<i64>()? == 0 && list_statuses()?.len() == 6
+        assert sql"SELECT count(*) FROM images".scalar<i64>()? == 0 && list_statuses()?.len() == 7
 
         let done = import_linear(data, ["eng"], false)?
         assert done.issues == 2 && done.comments == 2 && done.links == 1 && done.deleted == 1 && done.images == 1 && done.left.len() == 2
@@ -315,10 +315,10 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
         assert top.children[0].identifier == "ENG-9"
         assert top.children[0].completed_at == .Some("2025-01-04T00:00:00.000Z")
         assert top.relations[0].kind == "blocks"
-        assert create_issue("ada", NewIssue { title: "New", team: .Some("ENG") })?.identifier == "ENG-10"
+        assert create_issue(Actor.of("ada"), NewIssue { title: "New", team: .Some("ENG") })?.identifier == "ENG-10"
 
         // Running again adds the other team and keeps edits made in ptrack.
-        let _ = update_issue("ada", "ENG-7", IssuePatch { title: .Set("Edited here") })?
+        let _ = update_issue(Actor.of("ada"), "ENG-7", IssuePatch { title: .Set("Edited here") })?
         let again = import_linear(data, [], false)?
         assert again.issues == 1 && again.already == 2 && again.comments == 0
         assert get_issue("ENG-7")?.issue.title == "Edited here"
@@ -329,8 +329,8 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
 test "a Linear import stops when an identifier is already taken" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
-        let _ = create_team("OPS", "Mine")?
-        let _ = create_issue("ada", NewIssue { title: "Mine", team: .Some("OPS") })?
+        let _ = create_team(Actor.of("ada"), "OPS", "Mine")?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "Mine", team: .Some("OPS") })?
         assert (try import_linear(read_linear()?, [], false)) is .Err(Error.Conflict { .. })
         assert list_issues(IssueFilter {})?.len() == 1
         assert (try import_linear(read_linear()?, ["NOPE"], false)) is .Err(Error.NotFound { .. })
@@ -516,24 +516,24 @@ test "statuses can be added, renamed, moved and deleted" {
         migrate()?
         let me = ada()?
         provide { Web([]) } {
-            assert status_keys()? == ["backlog", "todo", "in_progress", "in_review", "done", "canceled"]
+            assert status_keys()? == ["triage", "backlog", "todo", "in_progress", "in_review", "done", "canceled"]
             let made = send(me, .Post, "/api/statuses", r#"{"name":"Blocked","kind":"backlog"}"#)
             assert made.status == 201
             let blocked = made.json<Status>()?
-            assert blocked.key == "blocked" && list_statuses()?[1].name == "Blocked"
+            assert blocked.key == "blocked" && list_statuses()?[2].name == "Blocked"
             assert send(me, .Post, "/api/statuses", r#"{"name":"BLOCKED!","kind":"started"}"#).status == 409
             assert send(me, .Post, "/api/statuses", r#"{"name":"!!","kind":"started"}"#).status == 422
             assert send(me, .Post, "/api/statuses", r#"{"name":"QA","kind":"testing"}"#).status == 422
 
             // Issues take a status by key or by name, and follow a rename with their history.
             let _ = quick("Stuck")?
-            let _ = update_issue("ada", "PT-1", IssuePatch { status: .Set("Blocked") })?
+            let _ = update_issue(Actor.of("ada"), "PT-1", IssuePatch { status: .Set("Blocked") })?
             assert send(me, .Patch, "/api/statuses/${blocked.id}", r#"{"name":"On hold"}"#).json<Status>()?.key == "on_hold"
             let detail = get_issue("PT-1")?
             assert detail.issue.status == "on_hold"
             assert detail.activity[1].new_value == .Some("on_hold")
             assert list_issues(IssueFilter { status: ["on hold"] })?.len() == 1
-            assert (try update_issue("ada", "PT-1", IssuePatch { status: .Set("blocked") })) is .Err(Error.Invalid { .. })
+            assert (try update_issue(Actor.of("ada"), "PT-1", IssuePatch { status: .Set("blocked") })) is .Err(Error.Invalid { .. })
 
             // The kind decides whether an issue is finished.
             let _ = change_status(blocked.id, StatusPatch { kind: .Some("completed") })?
@@ -542,9 +542,9 @@ test "statuses can be added, renamed, moved and deleted" {
             assert get_issue("PT-1")?.issue.completed_at is .None
 
             let _ = change_status(blocked.id, StatusPatch { position: .Some(0) })?
-            assert status_keys()? == ["backlog", "todo", "on_hold", "in_progress", "in_review", "done", "canceled"]
+            assert status_keys()? == ["triage", "backlog", "todo", "on_hold", "in_progress", "in_review", "done", "canceled"]
             let _ = change_status(blocked.id, StatusPatch { position: .Some(9) })?
-            assert status_keys()?[4] == "on_hold"
+            assert status_keys()?[5] == "on_hold"
 
             // A status in use needs somewhere for its issues to go.
             let path = "/api/statuses/${blocked.id}"
@@ -557,11 +557,11 @@ test "statuses can be added, renamed, moved and deleted" {
             // There is always a way to start and finish.
             for s in list_statuses()? {
                 if s.key == "todo" || s.key == "done" {
-                    assert (try delete_status("ada", s.id, .Some("in_progress"))) is .Err(Error.Conflict { .. })
+                    assert (try delete_status(Actor.of("ada"), s.id, .Some("in_progress"))) is .Err(Error.Conflict { .. })
                     assert (try change_status(s.id, StatusPatch { kind: .Some("backlog") })) is .Err(Error.Conflict { .. })
                 }
             }
-            assert send(me, .Get, "/api/workspace", "").body_text()?.contains(r#""statuses":[{"id":1,"key":"backlog""#)
+            assert send(me, .Get, "/api/workspace", "").body_text()?.contains(r#""statuses":[{"id":7,"key":"triage""#)
         }
     }
 }
@@ -619,7 +619,7 @@ test "images nobody uses are removed after a week" {
         let used = add_image(PNG, .None)?
         let said = add_image(PNG, .None)?
         let lost = add_image(PNG, .None)?
-        let _ = create_issue("ada", NewIssue { title: "A", description: .Some("![](/images/$used)") })?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "A", description: .Some("![](/images/$used)") })?
         let _ = add_comment("ada", "PT-1", "![](/images/$said)")?
         sweep_images()?
         assert read_image(lost)?.mime == "image/png"
@@ -636,9 +636,9 @@ test "batch changes update, label and delete several issues atomically" {
         let me = ada()?
         let _ = create_named(.User, "Grace", .None)?
         let _ = create_named(.Project, "Launch", .None)?
-        let _ = create_issue("ada", NewIssue { title: "One", labels: ["Bug", "Feature"] })?
-        let _ = create_issue("ada", NewIssue { title: "Two", labels: ["Bug"] })?
-        let _ = create_issue("ada", NewIssue { title: "Three", labels: ["Chore"] })?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "One", labels: ["Bug", "Feature"] })?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "Two", labels: ["Bug"] })?
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "Three", labels: ["Chore"] })?
         provide { Web([]) } {
             let rev0 = revision()?
             assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1","pt-1","PT-2"],"changes":{"status":"done","priority":"high","assignee":"Grace","project":"Launch","estimate":5,"due_date":"2026-05-01"}}"#).status == 200
@@ -697,8 +697,8 @@ test "a project belongs to the teams it was added to and to those with issues in
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let me = ada()?
-        let _ = create_team("WEB", "Website")?
-        let _ = create_team("OPS", "Operations")?
+        let _ = create_team(Actor.of("ada"), "WEB", "Website")?
+        let _ = create_team(Actor.of("ada"), "OPS", "Operations")?
         provide { Web([]) } {
             let made = send(me, .Post, "/api/projects", r#"{"name":"Launch","teams":["web","WEB"]}"#)
             assert made.status == 201
@@ -707,7 +707,7 @@ test "a project belongs to the teams it was added to and to those with issues in
             assert send(me, .Post, "/api/projects", r#"{"name":"Alone"}"#).json<Project>()?.teams.is_empty()
 
             // An issue brings its team along, and takes it away again when it leaves.
-            let _ = create_issue("ada", NewIssue { title: "One", project: .Some("Launch") })?
+            let _ = create_issue(Actor.of("ada"), NewIssue { title: "One", project: .Some("Launch") })?
             assert teams_of("Launch")? == ["PT", "WEB"]
             assert teams_of("Alone")?.is_empty()
             let path = "/api/projects/${launch.id}"
@@ -715,7 +715,7 @@ test "a project belongs to the teams it was added to and to those with issues in
             assert refused.status == 409 && refused.body_text()?.contains("Personal still has issues")
             assert teams_of("Launch")? == ["PT", "WEB"]
             assert send(me, .Patch, path, r#"{"add_teams":["ops","OPS"],"remove_teams":["WEB"]}"#).json<Project>()?.teams == ["PT", "OPS"]
-            let _ = update_issue("ada", "PT-1", IssuePatch { project: .Clear })?
+            let _ = update_issue(Actor.of("ada"), "PT-1", IssuePatch { project: .Clear })?
             assert teams_of("Launch")? == ["OPS"]
 
             // A rename leaves the teams alone, and a failed change leaves everything alone.
@@ -746,7 +746,7 @@ test "views keep a team's filters and follow what they filter by" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let me = ada()?
-        let _ = create_team("WEB", "Website")?
+        let _ = create_team(Actor.of("ada"), "WEB", "Website")?
         let launch = create_project("Launch", .None, ["WEB"])?
         let grace = create_named(.User, "Grace", .None)?
         provide { Web([]) } {
@@ -773,10 +773,10 @@ test "views keep a team's filters and follow what they filter by" {
             // It follows renames, and the issues of a status that is deleted.
             let _ = change_project(launch.id, .Some("Lift-off"), [], [])?
             rename_named(.User, grace.id, "Grace H")?
-            let todo = list_statuses()?[1]
+            let todo = list_statuses()?[2]
             let _ = change_status(todo.id, StatusPatch { name: .Some("Ready") })?
-            let _ = create_issue("ada", NewIssue { title: "One", status: .Some("in_progress") })?
-            delete_status("ada", list_statuses()?[2].id, .Some("in_review"))?
+            let _ = create_issue(Actor.of("ada"), NewIssue { title: "One", status: .Some("in_progress") })?
+            delete_status(Actor.of("ada"), list_statuses()?[3].id, .Some("in_review"))?
             let now = view_by_id_in(next.id)?.filters
             assert now.status == ["ready", "in_review"] && now.project == .Some("Lift-off") && now.assignee == .Some("Grace H")
 
@@ -788,7 +788,7 @@ test "views keep a team's filters and follow what they filter by" {
             // Losing its only filter would make it show everything, so it goes instead.
             delete_issue("PT-1")?
             let _ = create_status("Checking", "started")?
-            for s in list_statuses()? { if s.key == "in_review" { delete_status("ada", s.id, .None)? } }
+            for s in list_statuses()? { if s.key == "in_review" { delete_status(Actor.of("ada"), s.id, .None)? } }
             assert send(me, .Patch, path, r#"{"name":"x"}"#).status == 404
             let kept = create_view(NewView { team: "WEB", name: "Launch", filters: ViewFilters { project: .Some("Lift-off") } })?
             assert send(me, .Delete, "/api/projects/${launch.id}", "").status == 200
@@ -802,6 +802,263 @@ test "views keep a team's filters and follow what they filter by" {
             assert create_view(NewView { team: "WEB", name: "All", filters: ViewFilters {} })?.id > last.id
             delete_team(list_teams()?[1].id)?
             assert list_views()?.is_empty()
+        }
+    }
+}
+
+/// Two people, of whom only Ada belongs to the team WEB, which uses triage.
+priv fn website() -> Team needs { sql.Db } fails { Error } {
+    let _ = create_named(.User, "Ada", .None)?
+    let _ = create_named(.User, "Grace", .None)?
+    let web = create_team(Actor.of("Ada"), "WEB", "Website")?
+    change_team(Actor.of("Ada"), web.id, TeamPatch { triage: .Some(true) })?
+}
+
+priv fn report(actor: Actor, title: str) -> Issue needs { sql.Db } fails { Error } {
+    create_issue(actor, NewIssue { title: title.clone(), team: .Some("WEB") })?
+}
+
+test "issues from outside a team wait in triage until a member takes them out" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let web = website()?
+        assert web.triage && web.members == ["Ada"]
+
+        // Asking for another status doesn't get an issue past the review.
+        let sent = create_issue(Actor.of("Grace"), NewIssue { title: "Broken link", team: .Some("WEB"), status: .Some("in_progress") })?
+        assert sent.identifier == "WEB-1" && sent.status == "triage" && sent.completed_at is .None
+        assert create_issue(Actor.of("Grace"), NewIssue { title: "Done?", team: .Some("WEB"), status: .Some("done") })?.completed_at is .None
+        assert (try create_issue(Actor.of("Grace"), NewIssue { title: "x", team: .Some("WEB"), status: .Some("nope") })) is .Err(Error.Invalid { .. })
+        assert report(Actor.of("Ada"), "Mine")?.status == "todo"
+        // A member can leave something for the others to look at.
+        assert create_issue(Actor.of("Ada"), NewIssue { title: "Look at this", team: .Some("WEB"), status: .Some("triage") })?.status == "triage"
+        // Triage in one team says nothing about another.
+        assert create_issue(Actor.of("Grace"), NewIssue { title: "Elsewhere" })?.status == "todo"
+        // A sub-issue lands in its parent's team, and is reviewed there too.
+        assert create_issue(Actor.of("Grace"), NewIssue { title: "Part", parent: .Some("WEB-3") })?.status == "triage"
+
+        // Lists leave it out unless they are asked for it.
+        assert [i.identifier.clone() for i in list_issues(IssueFilter { team: .Some("WEB") })?] == ["WEB-3"]
+        assert list_issues(IssueFilter { team: .Some("WEB"), include_triage: true })?.len() == 5
+        assert list_issues(IssueFilter { status: ["triage"] })?.len() == 4
+        assert get_issue("WEB-3")?.children.len() == 1 && list_teams()?[1].issues == 1
+        assert workspace("Ada")?.issues.len() == 6
+
+        // People from outside can add to it, but not accept or close it.
+        assert update_issue(Actor.of("Grace"), "WEB-1", IssuePatch { title: .Set("Broken link in the footer"), priority: .Set("high") })?.priority == "high"
+        for status in ["todo", "done", "canceled"] {
+            assert (try update_issue(Actor.of("Grace"), "WEB-1", IssuePatch { status: .Set(status.clone()) })) is .Err(Error.Forbidden { .. })
+        }
+        assert (try batch_issues(Actor.of("Grace"), IssueBatch { issues: ["PT-1", "WEB-1"], changes: .Some(IssuePatch { status: .Set("done") }) })) is .Err(Error.Forbidden { .. })
+        assert get_issue("PT-1")?.issue.status == "todo" && get_issue("WEB-1")?.issue.status == "triage"
+
+        assert update_issue(Actor.of("Ada"), "WEB-1", IssuePatch { status: .Set("todo") })?.status == "todo"
+        let log = get_issue("WEB-1")?.activity
+        assert log[log.len() - 1].actor == "Ada" && log[log.len() - 1].old_value == .Some("triage")
+        batch_issues(Actor.of("Ada"), IssueBatch { issues: ["WEB-2", "WEB-4"], changes: .Some(IssuePatch { status: .Set("canceled") }) })?
+        assert get_issue("WEB-2")?.issue.completed_at is .Some(_)
+        // Once it is accepted, everyone can work on it as before.
+        assert update_issue(Actor.of("Grace"), "WEB-1", IssuePatch { status: .Set("done") })?.status == "done"
+    }
+}
+
+test "a team without triage never has issues in it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let web = create_team(Actor.of("ada"), "WEB", "Website")?
+        assert !web.triage && report(Actor.of("Grace"), "Not yet")?.status == "todo"
+        assert (try create_issue(Actor.of("ada"), NewIssue { title: "x", team: .Some("WEB"), status: .Some("triage") })) is .Err(Error.Invalid { .. })
+        assert (try update_issue(Actor.of("ada"), "WEB-1", IssuePatch { status: .Set("triage") })) is .Err(Error.Invalid { .. })
+        provide { Web([]) } {
+            let path = "/api/teams/${web.id}"
+            assert send(me, .Patch, path, r#"{"triage":true}"#).json<Team>()?.triage
+            assert get_issue("WEB-1")?.issue.status == "todo"
+            assert report(Actor.of("Grace"), "Now")?.status == "triage"
+
+            // It can't be turned off while that would hide something.
+            let refused = send(me, .Patch, path, r#"{"name":"Web","triage":false}"#)
+            assert refused.status == 409 && refused.body_text()?.contains("1 issues in triage")
+            assert list_teams()?[1].name == "Website" && list_teams()?[1].triage
+            assert send(me, .Patch, "/api/issues/WEB-2", r#"{"status":"todo"}"#).status == 200
+            assert !send(me, .Patch, path, r#"{"triage":false}"#).json<Team>()?.triage
+            assert report(Actor.of("Grace"), "Later")?.status == "todo"
+        }
+    }
+}
+
+test "teams have members" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let grace = create_named(.User, "Grace", .None)?
+        let _ = create_named(.User, "Sam", .None)?
+        provide { Web([]) } {
+            let web = send(me, .Post, "/api/teams", r#"{"key":"WEB","name":"Website"}"#).json<Team>()?
+            assert web.members == ["ada"]
+            let path = "/api/teams/${web.id}"
+            assert send(me, .Patch, path, r#"{"add_members":["grace","Sam","Sam"]}"#).json<Team>()?.members == ["ada", "Grace", "Sam"]
+            let changed = send(me, .Patch, path, r#"{"name":"Web","remove_members":["SAM"]}"#).json<Team>()?
+            assert changed.name == "Web" && changed.members == ["ada", "Grace"]
+            assert send(me, .Patch, path, r#"{"name":"Other","add_members":["Nobody"]}"#).status == 404
+            assert send(me, .Patch, path, r#"{"name":" "}"#).status == 422
+            assert send(me, .Patch, path, r#"{"members":["Sam"]}"#).status == 422
+            assert send(me, .Patch, "/api/teams/99", r#"{"triage":true}"#).status == 404
+            assert list_teams()?[1] == changed
+            delete_named(.User, grace.id)?
+            assert list_teams()?[1].members == ["ada"]
+
+            // Someone has to be able to review.
+            assert send(me, .Patch, path, r#"{"triage":true}"#).status == 200
+            assert send(me, .Patch, path, r#"{"remove_members":["ada"]}"#).status == 409
+            assert send(me, .Patch, path, r#"{"add_members":["Sam"],"remove_members":["ada"]}"#).json<Team>()?.members == ["Sam"]
+            assert send(me, .Patch, path, r#"{"triage":false,"remove_members":["Sam"]}"#).json<Team>()?.members.is_empty()
+
+            // The team that every installation starts with has no members until someone needs them.
+            assert list_teams()?[0].members.is_empty()
+            assert send(me, .Patch, "/api/teams/1", r#"{"triage":true}"#).json<Team>()?.members == ["ada"]
+            assert quick("Mine")?.status == "todo"
+            // A team made by a program with nobody behind it has none either.
+            assert create_team(Actor.program("claude-code"), "BOT", "Bots")?.members.is_empty()
+        }
+    }
+}
+
+test "only people count as members, not names that look like theirs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let web = create_team(Actor.of("ada"), "WEB", "Website")?
+        let _ = change_team(Actor.of("ada"), web.id, TeamPatch { triage: .Some(true) })?
+        let _ = create_named(.User, "ada (Ops)", .None)?
+        // A key has the rights of its owner, whatever it is called.
+        for name in ["laptop", "via laptop", "Ops"] {
+            let by_key = key_caller(key_for(name, [], .None)?)?.actor()
+            assert by_key.name == "ada ($name)" && report(by_key, "By key")?.status == "todo"
+        }
+        assert report(Actor.of("ada (Ops)"), "Someone else")?.status == "triage"
+        // Programs can call themselves anything.
+        for name in ["ada", "ada (laptop)", "claude-code", ""] { assert report(Actor.program(name), "From a program")?.status == "triage" }
+        assert (try update_issue(Actor.program("ada"), "WEB-4", IssuePatch { status: .Set("todo") })) is .Err(Error.Forbidden { .. })
+    }
+}
+
+test "a review happens completely or not at all" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let web = create_team(Actor.of("ada"), "WEB", "Website")?
+        let _ = change_team(Actor.of("ada"), web.id, TeamPatch { triage: .Some(true) })?
+        for title in ["One", "Two", "Three", "Four"] { let _ = report(Actor.program("bot"), title)? }
+        let by = Actor.of("ada")
+
+        // Nothing leaves triage if the reason can't be saved.
+        let long = "x".repeat(200_001)
+        assert (try review_issues(by, Review { issues: ["WEB-1", "WEB-2"], status: "canceled", comment: .Some(long) })) is .Err(Error.Invalid { .. })
+        assert (try review_issues(Actor.program("bot"), Review { issues: ["WEB-1"], status: "todo" })) is .Err(Error.Forbidden { .. })
+        assert (try review_issues(by, Review { issues: ["WEB-1"], status: "gone", duplicate_of: .Some("WEB-2") })) is .Err(Error.Invalid { .. })
+        // Nor does it look as if a review happened when the issue would stay there.
+        assert (try review_issues(by, Review { issues: ["WEB-1"], status: "TRIAGE", comment: .Some("Hm") })) is .Err(Error.Invalid { .. })
+        assert get_issue("WEB-1")?.issue.status == "triage" && get_issue("WEB-1")?.relations.is_empty() && get_issue("WEB-1")?.comments.is_empty()
+
+        provide { Web([]) } {
+            let decide = "/api/issues/review"
+            assert send(me, .Post, decide, r#"{"issues":["WEB-1","WEB-2"," web-1 "],"status":"canceled","comment":"Not now"}"#).status == 200
+            for id in ["WEB-1", "WEB-2"] {
+                let i = get_issue(id)?
+                assert i.issue.status == "canceled" && i.comments.len() == 1 && i.comments[0].body == "Not now" && i.comments[0].author == "ada"
+            }
+            // Whoever decides first is right. That also holds for the other issues in the same review.
+            assert send(me, .Post, decide, r#"{"issues":["WEB-3","WEB-1"],"status":"todo","comment":""}"#).status == 409
+            assert get_issue("WEB-1")?.issue.status == "canceled" && get_issue("WEB-3")?.issue.status == "triage"
+        }
+
+        // A link the other way round says the opposite.
+        add_relation("ada", "WEB-4", "duplicate_of", "WEB-3")?
+        assert (try review_issues(by, Review { issues: ["WEB-3"], status: "canceled", duplicate_of: .Some("WEB-4") })) is .Err(Error.Conflict { .. })
+        assert get_issue("WEB-3")?.issue.status == "triage"
+        // The same link again is no reason to leave the issue open.
+        review_issues(by, Review { issues: ["WEB-4"], status: "canceled", duplicate_of: .Some(" web-3 ") })?
+        assert get_issue("WEB-4")?.issue.status == "canceled" && get_issue("WEB-4")?.relations.len() == 1
+        review_issues(by, Review { issues: ["WEB-3"], status: "canceled", duplicate_of: .Some("WEB-1") })?
+        assert get_issue("WEB-3")?.relations.any({ r => r.kind == "duplicate_of" && r.identifier == "WEB-1" })
+    }
+}
+
+test "the triage status can only be renamed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = website()?
+        let _ = report(Actor.of("Grace"), "Broken link")?
+        let triage = list_statuses()?[0]
+        assert triage.kind == "triage"
+        assert (try delete_status(Actor.of("Ada"), triage.id, .Some("todo"))) is .Err(Error.Conflict { .. })
+        assert (try change_status(triage.id, StatusPatch { kind: .Some("backlog") })) is .Err(Error.Conflict { .. })
+        assert (try change_status(list_statuses()?[1].id, StatusPatch { kind: .Some("triage") })) is .Err(Error.Invalid { .. })
+        assert (try create_status("Second", "triage")) is .Err(Error.Invalid { .. })
+        assert change_status(triage.id, StatusPatch { name: .Some("To review") })?.key == "to_review"
+        assert report(Actor.of("Grace"), "Another")?.status == "to_review" && list_issues(IssueFilter {})?.is_empty()
+    }
+}
+
+test "an older database gets members and triage without changing what is there" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations()[..7])?
+        run_in(sql"INSERT INTO users(name, color, uid) VALUES('Ada', '#c8553d', 'u1'), ('Grace', '#2f7f79', 'u2')")?
+        run_in(sql"INSERT INTO teams(key, name, uid) VALUES('WEB', 'Website', 't2')")?
+        // Someone may already use that name for a status of their own.
+        run_in(sql"INSERT INTO statuses(key, name, kind, position, uid) VALUES('triage', 'Triage', 'backlog', 1, 's1')")?
+        run_in(sql"INSERT INTO issues(team_id, number, title, description, status, priority, sort_order, created_at, updated_at, uid) VALUES(1, 1, 'Old', '', 'triage', 'none', 0, '2025', '2025', 'i1')")?
+        migrate()?
+        for t in list_teams()? { assert !t.triage && t.members == ["Ada", "Grace"] }
+        assert list_statuses()?[0].key == "triage_inbox" && list_statuses()?[0].kind == "triage"
+        assert list_issues(IssueFilter {})?[0].status == "triage"
+        let _ = create_named(.User, "Sam", .None)?
+        let _ = change_team(Actor.of("Ada"), 2, TeamPatch { triage: .Some(true) })?
+        assert report(Actor.of("Grace"), "Member")?.status == "todo" && report(Actor.of("Sam"), "New here")?.status == "triage_inbox"
+    }
+}
+
+test "the triage status gets a name that is free" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations()[..7])?
+        run_in(sql"INSERT INTO statuses(key, name, kind, position, uid) VALUES('triage', 'Triage', 'backlog', 1, 's1'), ('triage_inbox', 'Triage inbox', 'started', 5, 's2')")?
+        migrate()?
+        let made = list_statuses()?[0]
+        assert made.kind == "triage" && made.name == "Triage inbox 2" && made.key == status_key(made.name)
+    }
+}
+
+test "an imported status never becomes the triage status by its name" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        // Shortening this one to make room for "backlog" gives the same name again.
+        for name in ["Later", "${"a".repeat(72)} backlog"] {
+            let triage = change_status(list_statuses()?[0].id, StatusPatch { name: .Some(name.clone()) })?
+            let added: Vec<str> = []
+            let key = ensure_status_in(LinearState { name: name.clone(), kind: "backlog" }, mut added)?
+            assert key != triage.key && added.len() == 1 && added[0].len() <= MAX_NAME
+            assert list_statuses()?.any({ s => s.key == key && s.kind == "backlog" })
+        }
+    }
+}
+
+test "a Linear import keeps issues that wait in triage there" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = create_named(.User, "Ada", .None)?
+        let data = read_linear()?
+        for i in 0..data.issues.len() {
+            if data.issues[i].id == "i1" { data.issues[i].state = LinearState { name: "Inbox", kind: "triage" } }
+            // The same name with another meaning must not hide an issue.
+            if data.issues[i].id == "i4" { data.issues[i].state = LinearState { name: "Triage${"-".repeat(74)}", kind: "backlog" } }
+        }
+        let done = import_linear(data, [], false)?
+        assert get_issue("ENG-7")?.issue.status == "triage" && get_issue("OPS-1")?.issue.status == "triage_backlog"
+        assert done.statuses.any({ s => s.starts_with("Triage-") && s.ends_with("- backlog") && s.len() == MAX_NAME }) && !done.statuses.contains("Inbox")
+        for t in list_teams()? {
+            assert t.triage == (t.key == "ENG")
+            assert t.members == (if t.key == "PT" { [] } else { ["Ada", "Sam Lee"] })
         }
     }
 }

@@ -1,10 +1,14 @@
 /// The statuses issues move through. People can name them as they like, because a status's kind
 /// alone decides whether an issue is waiting, under way or finished.
 ///
+/// One more status, of the kind "triage", is ptrack's own: people can rename it, but not delete it
+/// or make another. See `triage.blood`.
+///
 /// Issues, history and agents refer to a status by its key, which is its name in lower case with
 /// underscores: "In review" is `in_review`.
 namespace ptrack
 
+/// The kinds that people can choose.
 pub const STATUS_KINDS: [str; 5] = ["backlog", "unstarted", "started", "completed", "canceled"]
 
 @derive(sql.Row, std.Json, Eq, Show)
@@ -21,7 +25,7 @@ pub struct StatusPatch {
 
 /// Every status, in the order work moves through them.
 pub fn list_statuses() -> Vec<Status> needs { sql.Db } fails { Error } {
-    sql"SELECT s.id, s.key, s.name, s.kind, (SELECT count(*) FROM issues i WHERE i.status = s.key) AS issues FROM statuses s ORDER BY CASE s.kind WHEN 'backlog' THEN 0 WHEN 'unstarted' THEN 1 WHEN 'started' THEN 2 WHEN 'completed' THEN 3 ELSE 4 END, s.position, s.id".query_as<Status>() catch { e => fail storage(e) }
+    sql"SELECT s.id, s.key, s.name, s.kind, (SELECT count(*) FROM issues i WHERE i.status = s.key) AS issues FROM statuses s ORDER BY CASE s.kind WHEN 'triage' THEN 0 WHEN 'backlog' THEN 1 WHEN 'unstarted' THEN 2 WHEN 'started' THEN 3 WHEN 'completed' THEN 4 ELSE 5 END, s.position, s.id".query_as<Status>() catch { e => fail storage(e) }
 }
 
 /// The key for a status name, or an empty string when nothing in the name can be used.
@@ -100,6 +104,7 @@ priv fn insert_status_in(name: str, kind: str) -> Status needs { sql.Db } fails 
 
 /// New issues, work in progress and finished work each need a status to go to.
 priv fn check_not_last_in(s: Status) needs { sql.Db } fails { Error } {
+    if s.kind == "triage" { fail Error.Conflict { message: "Teams with triage need the status \"${s.name}\". You can only rename it." } }
     if s.kind == "backlog" || s.kind == "canceled" { return }
     let kind = s.kind.clone()
     let same = sql"SELECT count(*) FROM statuses WHERE kind = $kind".scalar<i64>() catch { e => fail storage(e) }
@@ -160,7 +165,7 @@ priv fn change_status_in(id: i64, patch: StatusPatch) -> Status needs { sql.Db }
 }
 
 /// Deletes a status. If issues still have it, `move_to` says which status they get instead.
-pub fn delete_status(actor: str, id: i64, move_to: Option<str>) needs { sql.Db } fails { Error } {
+pub fn delete_status(actor: Actor, id: i64, move_to: Option<str>) needs { sql.Db } fails { Error } {
     let tx = begin()?
     errdefer rollback(tx)
     provide { sql.InTx(tx) } {

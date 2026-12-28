@@ -207,8 +207,16 @@ pub fn revision() -> i64 needs { sql.Db } fails { Error } {
 
 /// Oldest first, so that every client's default team is the one `team_id_in` picks.
 pub fn list_teams() -> Vec<Team> needs { sql.Db } fails { Error } {
-    sql"SELECT id, key, name, (SELECT count(*) FROM issues i WHERE i.team_id = teams.id) AS issues FROM teams ORDER BY id".query_as<Team>() catch { e => fail storage(e) }
+    let waiting = triage_status_in()?
+    let rows = sql"SELECT id, key, name, (SELECT count(*) FROM issues i WHERE i.team_id = teams.id AND i.status <> $waiting) AS issues, triage FROM teams ORDER BY id".query_as<TeamRow>() catch { e => fail storage(e) }
+    let pairs = sql"SELECT m.team_id AS team, u.name FROM team_members m JOIN users u ON u.id = m.user_id ORDER BY u.name".query_as<MemberRow>() catch { e => fail storage(e) }
+    [Team { id: r.id, key: r.key.clone(), name: r.name.clone(), issues: r.issues, triage: r.triage, members: [p.name.clone() for p in pairs if p.team == r.id] } for r in rows]
 }
+
+@derive(sql.Row)
+priv struct TeamRow { id: i64, key: str, name: str, issues: i64, triage: bool }
+@derive(sql.Row)
+priv struct MemberRow { team: i64, name: str }
 
 pub fn list_users() -> Vec<Named> needs { sql.Db } fails { Error } {
     sql"SELECT id, name, color, (SELECT count(*) FROM issues i WHERE i.assignee_id = users.id) AS issues FROM users ORDER BY name".query_as<Named>() catch { e => fail storage(e) }
@@ -252,6 +260,9 @@ pub fn list_issues(filter: IssueFilter) -> Vec<Issue> needs { sql.Db } fails { E
         let wanted: Vec<str> = []
         for s in filter.status { wanted.push(status_in(s)?) }
         parts.push(sql"i.status IN ${sql.list(wanted)}")
+    } else if !filter.include_triage {
+        let triage = triage_status_in()?
+        parts.push(sql"i.status <> $triage")
     }
     if filter.priority is .Some(p) {
         let value = one_of("priority", p, PRIORITIES)?
@@ -289,7 +300,7 @@ pub fn get_issue(identifier: str) -> IssueDetail needs { sql.Db } fails { Error 
     let activity = sql"SELECT id, actor, field, old_value, new_value, created_at FROM activity WHERE issue_id = $id ORDER BY id".query_as<Activity>() catch { e => fail storage(e) }
     let attachments = sql"SELECT id, title, subtitle, url FROM attachments WHERE issue_id = $id ORDER BY id".query_as<Attachment>() catch { e => fail storage(e) }
     let issue = issue_by_id_in(id)?
-    let children = list_issues(IssueFilter { parent: .Some(issue.identifier.clone()) })?
+    let children = list_issues(IssueFilter { parent: .Some(issue.identifier.clone()), include_triage: true })?
     IssueDetail { issue, children, relations, attachments, comments, activity }
 }
 
@@ -305,7 +316,7 @@ pub fn workspace(me: str) -> Workspace needs { sql.Db } fails { Error } {
         labels: list_labels()?,
         statuses: list_statuses()?,
         views: list_views()?,
-        issues: list_issues(IssueFilter {})?,
+        issues: list_issues(IssueFilter { include_triage: true })?,
     }
 }
 
@@ -328,7 +339,7 @@ priv fn rollback(tx: u64) needs { sql.Db } {
     let _ = (try sql.Db.rollback(tx)).ok()
 }
 
-pub fn create_issue(actor: str, input: NewIssue) -> Issue needs { sql.Db } fails { Error } {
+pub fn create_issue(actor: Actor, input: NewIssue) -> Issue needs { sql.Db } fails { Error } {
     let tx = begin()?
     errdefer rollback(tx)
     let made = provide { sql.InTx(tx) } { create_issue_in(actor, input)? }
@@ -336,10 +347,9 @@ pub fn create_issue(actor: str, input: NewIssue) -> Issue needs { sql.Db } fails
     made
 }
 
-priv fn create_issue_in(actor: str, input: NewIssue) -> Issue needs { sql.Db } fails { Error } {
+priv fn create_issue_in(actor: Actor, input: NewIssue) -> Issue needs { sql.Db } fails { Error } {
     let title = clean("A title", input.title, MAX_TITLE)?
     let description = clean_body("The description", input.description ?? "")?
-    let status = if input.status is .Some(s) { status_in(s)? } else { first_status_in()? }
     let priority = one_of("priority", input.priority ?? "none", PRIORITIES)?
     let assignee = optional_id_in("users", "person", input.assignee)?
     let project = optional_id_in("projects", "project", input.project)?
@@ -356,12 +366,13 @@ priv fn create_issue_in(actor: str, input: NewIssue) -> Issue needs { sql.Db } f
     } else {
         team = team_id_in(input.team)?
     }
+    let status = start_status_in(actor, team, input.status)?
     let number = sql"UPDATE teams SET next_number = next_number + 1 WHERE id = $team RETURNING next_number - 1 AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     let order = sql"SELECT COALESCE(MIN(sort_order), 0.0) - 1.0 FROM issues".scalar<f64>() catch { e => fail storage(e) }
     let finished = finishes_in(status)?
     let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, parent_id, estimate, due_date, sort_order, created_at, updated_at, completed_at, uid) VALUES($team, ${number.n}, $title, $description, $status, $priority, $assignee, $project, $parent, $estimate, $due, $order, ${sql.frag(NOW)}, ${sql.frag(NOW)}, CASE WHEN $finished THEN ${sql.frag(NOW)} END, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     set_labels_in(row.n, input.labels)?
-    log_in(row.n, actor, "created", .None, .None)?
+    log_in(row.n, actor.name, "created", .None, .None)?
     issue_by_id_in(row.n)?
 }
 
@@ -386,7 +397,7 @@ priv fn join(names: [str]) -> Option<str> {
     .Some(out)
 }
 
-pub fn update_issue(actor: str, identifier: str, patch: IssuePatch) -> Issue needs { sql.Db } fails { Error } {
+pub fn update_issue(actor: Actor, identifier: str, patch: IssuePatch) -> Issue needs { sql.Db } fails { Error } {
     let tx = begin()?
     errdefer rollback(tx)
     let out = provide { sql.InTx(tx) } { update_issue_in(actor, identifier, patch)? }
@@ -399,12 +410,13 @@ priv fn wanted_name(patch: std.FieldPatch<str>) -> Option<str> {
     if patch is .Set(name) && !name.trim().is_empty() { .Some(name.clone()) } else { .None }
 }
 
-priv fn update_issue_in(actor: str, identifier: str, patch: IssuePatch) -> Issue needs { sql.Db } fails { Error } {
+priv fn update_issue_in(actor: Actor, identifier: str, patch: IssuePatch) -> Issue needs { sql.Db } fails { Error } {
     let id = issue_id_in(identifier)?
     let before = issue_by_id_in(id)?
     apply_issue_patch_in(id, patch)?
     let after = issue_by_id_in(id)?
-    if log_changes_in(id, actor, before, after)? {
+    check_triage_in(actor, before, after)?
+    if log_changes_in(id, actor.name, before, after)? {
         run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
     }
     issue_by_id_in(id)?
@@ -485,7 +497,7 @@ priv fn apply_issue_patch_in(id: i64, patch: IssuePatch) needs { sql.Db } fails 
 }
 
 /// Applies the same change, label additions/removals or deletion to several issues in one transaction.
-pub fn batch_issues(actor: str, input: IssueBatch) needs { sql.Db } fails { Error } {
+pub fn batch_issues(actor: Actor, input: IssueBatch) needs { sql.Db } fails { Error } {
     if input.issues.is_empty() { fail invalid("Choose at least one issue.") }
     if input.delete && (input.changes is .Some(_) || !input.sort_orders.is_empty() || !input.add_labels.is_empty() || !input.remove_labels.is_empty()) {
         fail invalid("Can't delete issues and change them at the same time.")
@@ -544,7 +556,8 @@ pub fn batch_issues(actor: str, input: IssueBatch) needs { sql.Db } fails { Erro
                 }
                 if touched {
                     let after = issue_by_id_in(id)?
-                    if log_changes_in(id, actor, before, after)? {
+                    check_triage_in(actor, before, after)?
+                    if log_changes_in(id, actor.name, before, after)? {
                         run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
                     }
                 }
@@ -726,7 +739,8 @@ pub fn remove_attachment(actor: str, id: i64) needs { sql.Db } fails { Error } {
 
 // ---- Teams, people, projects and labels ----
 
-pub fn create_team(key: str, name: str) -> Team needs { sql.Db } fails { Error } {
+/// Whoever makes a team is its first member.
+pub fn create_team(actor: Actor, key: str, name: str) -> Team needs { sql.Db } fails { Error } {
     let code = std.text.ascii_upper_str(key.trim())
     if code.len() == 0 || code.len() > 6 { fail invalid("A team key is 1 to 6 letters, such as PT.") }
     for i in 0..code.len() {
@@ -736,18 +750,15 @@ pub fn create_team(key: str, name: str) -> Team needs { sql.Db } fails { Error }
     let tx = begin()?
     errdefer rollback(tx)
     let made = provide { sql.InTx(tx) } {
-        sql"INSERT INTO teams(key, name, uid) VALUES($code, $label, ${sql.frag(NEW_UID)}) RETURNING id, key, name, 0 AS issues".returning_one<Team>() catch {
+        let row = sql"INSERT INTO teams(key, name, uid) VALUES($code, $label, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch {
             sql.Error.UniqueViolation => fail Error.Conflict { message: "Another team already uses the key $code." }
             e => fail storage(e)
         }
+        if person_id_in(actor)? is .Some(person) { join_team_in(row.n, person)? }
+        team_by_id_in(row.n)?
     }
     commit(tx)?
     made
-}
-
-pub fn rename_team(id: i64, name: str) needs { sql.Db } fails { Error } {
-    let label = clean("A team name", name, MAX_NAME)?
-    write_one(sql"UPDATE teams SET name = $label WHERE id = $id", "That team no longer exists.")?
 }
 
 pub fn delete_team(id: i64) needs { sql.Db } fails { Error } {

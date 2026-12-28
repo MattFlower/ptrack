@@ -33,7 +33,7 @@ priv struct SessionInfo { me: Option<str>, logins: bool }
 
 priv const COOKIE: str = "ptrack_session"
 
-priv const ROUTES: [(http.Method, str); 49] = [
+priv const ROUTES: [(http.Method, str); 50] = [
     (.Get, "/"),
     (.Get, "/app.css"),
     (.Get, "/app.js"),
@@ -83,6 +83,7 @@ priv const ROUTES: [(http.Method, str); 49] = [
     (.Delete, "/api/views/{id}"),
     (.Delete, "/api/projects/{id}"),
     (.Get, "/project/{id}"),
+    (.Post, "/api/issues/review"),
 ]
 
 /// The most a request may carry, for the routes that take images. MCP sends them as base64.
@@ -232,7 +233,7 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
         2 => return page(PAGE_JS.clone(), "text/javascript; charset=utf-8"),
         21 => return page(FAVICON.clone(), "image/svg+xml"),
         22 => {
-            let me: Option<str> = if caller is .Nobody { .None } else { .Some(caller.actor()) }
+            let me: Option<str> = if caller is .Nobody { .None } else { .Some(caller.actor().name) }
             return http.Response.json(200, SessionInfo { me, logins: has_logins()? })
         }
         23 => {
@@ -254,16 +255,16 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
         }
     }
     match req.route_id() {
-        3 => http.Response.json(200, workspace(me)?),
+        3 => http.Response.json(200, workspace(me.name)?),
         4 => http.Response.json(200, Revision { revision: revision()? }),
         5 => http.Response.json(201, create_issue(me, body<NewIssue>(req)?)?),
         6 => http.Response.json(200, get_issue(text_param(req, 0))?),
         7 => http.Response.json(200, update_issue(me, text_param(req, 0), body<IssuePatch>(req)?)?),
         8 => { delete_issue(text_param(req, 0))?; done() }
-        9 => http.Response.json(201, add_comment(me, text_param(req, 0), body<CommentBody>(req)?.body)?),
+        9 => http.Response.json(201, add_comment(me.name, text_param(req, 0), body<CommentBody>(req)?.body)?),
         10 => {
             let link = body<RelationBody>(req)?
-            add_relation(me, text_param(req, 0), link.kind, link.issue)?
+            add_relation(me.name, text_param(req, 0), link.kind, link.issue)?
             done()
         }
         11 => { edit_comment(id_param(req, 0)?, body<CommentBody>(req)?.body)?; done() }
@@ -271,9 +272,9 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
         13 => { delete_relation(id_param(req, 0)?)?; done() }
         14 => {
             let team = body<TeamBody>(req)?
-            http.Response.json(201, create_team(team.key, team.name)?)
+            http.Response.json(201, create_team(me, team.key, team.name)?)
         }
-        15 => { rename_team(id_param(req, 0)?, body<NamedBody>(req)?.name)?; done() }
+        15 => http.Response.json(200, change_team(me, id_param(req, 0)?, body<TeamPatch>(req)?)?),
         16 => { delete_team(id_param(req, 0)?)?; done() }
         17 => {
             let input = body<NamedBody>(req)?
@@ -315,8 +316,9 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
             let kind = image.mime.clone()
             http.Response.bytes(200, move image.data).with_content_type(kind)
         }
-        36 => { remove_attachment(me, id_param(req, 0)?)?; done() }
+        36 => { remove_attachment(me.name, id_param(req, 0)?)?; done() }
         37 => { batch_issues(me, body<IssueBatch>(req)?)?; done() }
+        49 => { review_issues(me, body<Review>(req)?)?; done() }
         42 => {
             let input = body<ProjectBody>(req)?
             http.Response.json(201, create_project(input.name, input.color, input.teams)?)
