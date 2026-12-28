@@ -180,8 +180,11 @@ test "bad values are refused with a reason" {
         let _ = quick("A")?
         assert (try quick("   ")) is .Err(Error.Invalid { .. })
         assert (try quick("Two\nlines")) is .Err(Error.Invalid { .. })
-        assert (try quick("Release\u{7f}Notes")) is .Err(Error.Invalid { .. })
-        assert quick("Release~Notés")?.title == "Release~Notés"
+        for bad in ["Release\u{7f}Notes", "Release\u{80}Notes", "Release\u{85}Notes", "Release\u{9f}Notes"] {
+            assert (try quick(bad)) is .Err(Error.Invalid { .. })
+        }
+        // Next to the characters above, or written with some of the same bytes.
+        for good in ["Release~Notés", "Release\u{a0}Notes", "£5 at 20°", "Àß"] { assert quick(good)?.title == good }
         assert (try update_issue(Actor.of("a"), "PT-1", IssuePatch { due_date: .Set("2026-02-30") })) is .Err(Error.Invalid { .. })
         assert (try update_issue(Actor.of("a"), "PT-1", IssuePatch { estimate: .Set(-1) })) is .Err(Error.Invalid { .. })
         assert (try get_issue("PT-99")) is .Err(Error.NotFound { .. })
@@ -380,7 +383,7 @@ test "a Linear import stores no control characters in names and titles" {
             if data.users[i].id == "u2" { data.users[i].name = "Zoë\u{1}Lee" }
         }
         data.users.push(LinearUser { id: "u3", name: "", display_name: "\u{1}" })
-        data.projects[0].name = "Lau\u{7f}nch"
+        data.projects[0].name = "Lau\u{85}nch"
         for i in 0..data.labels.len() {
             if data.labels[i].id == "l1" { data.labels[i].name = "Release\u{7f}Notes" }
             // Label lists are read with this one between the names.
@@ -857,6 +860,7 @@ test "views keep a team's filters and follow what they filter by" {
             assert send(me, .Post, "/api/views", r#"{"team":"NOPE","name":"x","filters":{}}"#).status == 404
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":" ","filters":{}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"Ne\u007fxt","filters":{}}"#).status == 422
+            assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"Release\u0085Notes","filters":{}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"x","filters":{"project":"Launch","no_project":true}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"x","filters":{"assignee":"Grace","unassigned":true}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"x","filters":{"status":["nope"]}}"#).status == 422
