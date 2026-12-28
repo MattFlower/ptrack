@@ -72,7 +72,7 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 | Attachments, such as pull requests | attachments on the issue; a file kept at Linear becomes a link in the description |
 | Statuses | the same names; ptrack adds the ones it doesn't have, and the dry run lists them |
 | Issues in triage | stay in triage, which is turned on for their team |
-| Members of a team | not copied; everyone becomes a member of the teams that the import adds |
+| Members of a team | not copied; everyone becomes a member of the teams that the import adds, and of a team that gets issues in triage but has no members |
 | Estimates | rounded to whole numbers |
 | Archived issues | copied like the rest |
 | Cycles, initiatives, milestones, project descriptions, documents, history, deleted issues | not copied |
@@ -114,7 +114,7 @@ All issues and All projects, above the teams, show every team together. Add team
 - A member opens it and presses `1` to accept it, `2` to decline it with an optional comment, or `3` to close it as a duplicate of another issue. Several can be selected and accepted or declined at once. Any other status takes it out of triage as well. Only members can do that; others can still comment on it and edit it.
 - Issues from members start as usual. A member who creates one on the Triage page leaves it there for the others.
 
-Triage is off until you turn it on, and can't be turned off while issues wait in it. A team that uses it always keeps at least one member. If two members review the same issue, the first decision stands. Being a member makes no other difference. Whoever adds a team is its first member, and people you add later aren't in any team yet.
+Triage is off until you turn it on, and can't be turned off while issues wait in it. A team that uses it always keeps at least one member. If two members review the same issue, the first decision stands. Only members can rename a team that uses triage, choose its members or turn its triage off. If none of them has a login, everyone can. Being a member makes no other difference. Whoever adds a team is its first member, and people you add later aren't in any team yet.
 
 **Statuses.** Add, rename, reorder and delete them under Set up. Each one has a kind: backlog, not started, started, completed or canceled. The kind decides whether an issue counts as finished, so you can call them whatever you like. The status Triage is built in, and can only be renamed. New issues get the first "not started" status.
 
@@ -128,7 +128,7 @@ Logins are made on the computer that runs ptrack, never in the browser, so nobod
 ptrack user add NAME         # also: password NAME, remove NAME, list
 ```
 
-Everyone with a login can see and change everything, except that only a team's members can take issues out of its triage. Five wrong passwords in a row lock a login for a minute. A browser stays signed in for 30 days, and changing your password signs out your other browsers.
+Everyone with a login can see and change everything, except that only its members can take issues out of a team's triage or change a team that uses it. Five wrong passwords in a row lock a login for a minute. A browser stays signed in for 30 days, and changing your password signs out your other browsers.
 
 For programs and agents, click your name in the browser and create an API key. It works on issues as you, and its changes show up as `Your Name (key name)`. Choose whether it may do everything or only some things, such as create issues, and in which teams. No key can create other keys or change passwords. ptrack stores only hashes, so copy a key when you make it. You can revoke it at any time.
 
