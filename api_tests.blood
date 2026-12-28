@@ -483,7 +483,12 @@ test "programs see triage the way Linear shows it" {
 
             let accept = "mutation { issueUpdate(id: \"WEB-2\", input: {stateId: \"Todo\"}) { success } }"
             let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: ["Grace"], remove_members: ["ada"] })?
-            assert answer(key, accept, "").contains("FORBIDDEN")
+            assert answer(key, accept, "").contains("Only members of Website can take it out")
+            // A key without Read isn't told whose issue it is, or where it waits.
+            for scope in ["issues:create", "write"] {
+                let said = answer(key_for(scope, [scope.clone()], .None)?, accept, "")
+                assert said.contains("FORBIDDEN") && !said.contains("Website") && !said.contains("triage")
+            }
             let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: ["ada"] })?
             assert answer(key, accept, "").contains("true") && get_issue("WEB-2")?.issue.status == "todo"
             // Only the statuses of teams with triage include it.
