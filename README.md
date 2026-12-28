@@ -72,7 +72,7 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 | Attachments, such as pull requests | attachments on the issue; a file kept at Linear becomes a link in the description |
 | Statuses | the same names; ptrack adds the ones it doesn't have, and the dry run lists them |
 | Issues in triage | stay in triage, which is turned on for their team |
-| Members of a team | not copied; everyone becomes a member of the teams that the import adds, and of a team that gets issues in triage but has no members |
+| Members of a team | not copied; everyone becomes a member of the teams that the import adds, and of teams it covers that have imported issues in triage but no members |
 | Estimates | rounded to whole numbers |
 | Archived issues | copied like the rest |
 | Cycles, initiatives, milestones, project descriptions, documents, history, deleted issues | not copied |

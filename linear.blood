@@ -496,7 +496,6 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     let known = imported_in()?
     let last_team = sql"SELECT COALESCE(MAX(id), 0) FROM teams".scalar<i64>() catch { e => fail storage(e) }
     let fresh: Set<str> = Set.new()
-    let reviewing: Set<i64> = Set.new()
     let clashes: Vec<str> = []
 
     for i in data.issues {
@@ -509,10 +508,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         if used > 0 { clashes.push("${team.key}-$number"); continue }
 
         let status = ensure_status_in(i.state, mut out.statuses)?
-        if i.state.kind == "triage" {
-            run_in(sql"UPDATE teams SET triage = 1 WHERE id = $team_id")?
-            reviewing.insert(team_id)
-        }
+        if i.state.kind == "triage" { run_in(sql"UPDATE teams SET triage = 1 WHERE id = $team_id")? }
         let text = (i.description ?? "").clone()
         if attached.get_cloned(i.id) is .Some(list) { text = "${text.trim()}\n\n**Links from Linear**\n\n$list".trim() }
         let id = insert_linear_issue_in(i, team_id, number, status, text, people, projects)?
@@ -575,8 +571,14 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     }
     // Linear's lists of members aren't read, so everyone belongs to the teams that are new here.
     run_in(sql"INSERT OR IGNORE INTO team_members(team_id, user_id) SELECT t.id, u.id FROM teams t CROSS JOIN users u WHERE t.id > $last_team")?
-    // The same goes for an older team that has nobody to review what is now in its triage.
-    for team in reviewing.items_view() {
+    // The same goes for an older team that has nobody to review what this run or an earlier one put
+    // in its triage, if this run covers that team. Where Linear has those issues by now doesn't matter.
+    let triage = triage_status_in()?
+    let waiting = sql"SELECT DISTINCT t.id, t.key, t.uid FROM imports m JOIN issues i ON i.id = m.issue_id JOIN teams t ON t.id = i.team_id WHERE i.status = $triage".query_as<WaitingRow>() catch { e => fail storage(e) }
+    for t in waiting {
+        // A team that an import added has its id at Linear, where its key may have changed.
+        if !data.teams.any({ l => teams.contains(l.id) && (l.key == t.key || l.id.lower() == t.uid) }) { continue }
+        let team = t.id
         let members = sql"SELECT count(*) FROM team_members WHERE team_id = $team".scalar<i64>() catch { e => fail storage(e) }
         if members == 0 { run_in(sql"INSERT INTO team_members(team_id, user_id) SELECT $team, id FROM users")? }
     }
@@ -588,6 +590,10 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
 
 @derive(sql.Row)
 priv struct ImportRow { source: str, issue_id: i64 }
+
+/// A team with imported issues in triage.
+@derive(sql.Row)
+priv struct WaitingRow { id: i64, key: str, uid: str }
 
 priv fn ensure_team_in(team: LinearTeam) -> i64 needs { sql.Db } fails { Error } {
     let key = team.key.clone()
