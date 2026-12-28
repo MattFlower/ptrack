@@ -467,16 +467,33 @@ priv fn wanted_teams(data: LinearData, only: [str]) -> Map<str, LinearTeam> fail
     teams
 }
 
-priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: Map<str, str>) -> ImportSummary needs { sql.Db } fails { Error } {
-    let out = ImportSummary { images: copies.len() }
-    // Two people can share a name in Linear but not in ptrack.
+/// The name each person gets in ptrack, by their Linear id. Two people can share a name in Linear
+/// but not in ptrack, so the first one keeps it and the others get one that nobody has in Linear.
+priv fn name_people(users: [LinearUser]) -> Map<str, str> {
     let people: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
-    for u in data.users {
+    for u in users {
         let name = tidy(u.name, MAX_NAME, tidy(u.display_name, MAX_NAME, "Unnamed"))
-        if !taken.insert(std.text.ascii_lower_str(name)) { name = tidy("${u.name} (${u.display_name})", MAX_NAME, u.display_name) }
+        if taken.insert(std.text.ascii_lower_str(name)) { people.insert(u.id.clone(), name) }
+    }
+    for u in users {
+        if people.contains(u.id) { continue }
+        let base = "${u.name} (${u.display_name})"
+        let name = tidy(base, MAX_NAME, u.display_name)
+        let tries: i64 = 1
+        while !taken.insert(std.text.ascii_lower_str(name)) {
+            tries += 1
+            let ending = " $tries"
+            name = "${tidy(base, MAX_NAME - ending.len(), u.display_name)}$ending"
+        }
         people.insert(u.id.clone(), name)
     }
+    people
+}
+
+priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: Map<str, str>) -> ImportSummary needs { sql.Db } fails { Error } {
+    let out = ImportSummary { images: copies.len() }
+    let people = name_people(data.users)
     let projects: Map<str, LinearProject> = Map.new()
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()

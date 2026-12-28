@@ -422,6 +422,49 @@ test "a Linear import stores no control characters in names and titles" {
     }
 }
 
+test "a Linear import keeps people apart whose names look the same" {
+    let long = "a".repeat(MAX_NAME)
+    let users = [
+        LinearUser { id: "u1", name: "Sam Lee", display_name: "samuel" },
+        LinearUser { id: "u2", name: "Sam Lee", display_name: "sam" },
+        LinearUser { id: "u3", name: "Sam Lee (sam)", display_name: "other" },
+        // The database ignores case when it compares names.
+        LinearUser { id: "u4", name: "SAM LEE", display_name: "Sam" },
+        LinearUser { id: "u5", name: "sam lee (SAM) 2", display_name: "last" },
+        // Shortening these gives the same name again.
+        LinearUser { id: "u6", name: long.clone(), display_name: "one" },
+        LinearUser { id: "u7", name: long.clone(), display_name: "two" },
+        LinearUser { id: "u8", name: "${long}b", display_name: "three" },
+    ]
+    let people = name_people(users)
+    let names: Vec<str> = []
+    for u in users { names.push(people.get_cloned(u.id) ?? "") }
+    assert names == [
+        "Sam Lee", "Sam Lee (sam) 3", "Sam Lee (sam)", "SAM LEE (Sam) 4", "sam lee (SAM) 2",
+        long, "${"a".repeat(MAX_NAME - 2)} 2", "${"a".repeat(MAX_NAME - 2)} 3",
+    ]
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        // Somebody who made a login with their name in Linear gets their own issues.
+        let login = create_named(.User, "Sam Lee (sam)", .None)?.id
+        let data = read_linear()?
+        data.users = users.to_vec()
+        for i in 0..data.issues.len() {
+            let person = if data.issues[i].id == "i1" { "u2" } else { "u3" }
+            data.issues[i].assignee = .Some(LinearRef { id: person.clone() })
+            data.issues[i].creator = .Some(LinearRef { id: person })
+        }
+        for i in 0..data.comments.len() { if data.comments[i].user is .Some(_) { data.comments[i].user = .Some(LinearRef { id: "u3" }) } }
+        let _ = import_linear(data, ["ENG"], false)?
+        let (top, child) = (get_issue("ENG-7")?, get_issue("ENG-9")?)
+        assert top.issue.assignee == .Some("Sam Lee (sam) 3") && top.activity[0].actor == "Sam Lee (sam) 3"
+        assert child.issue.assignee == .Some("Sam Lee (sam)") && child.activity[0].actor == "Sam Lee (sam)"
+        assert top.comments[0].author == "Sam Lee (sam)"
+        assert sql"SELECT assignee_id FROM issues WHERE number = 9".scalar<i64>()? == login
+    }
+}
+
 test "a Linear import stops when an identifier is already taken" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
