@@ -105,7 +105,8 @@ priv fn clean(what: str, value: str, max: u64) -> str fails { Error } {
     if text.is_empty() { fail invalid("$what can't be empty.") }
     if text.len() > max { fail invalid("$what is too long (the limit is $max bytes).") }
     for i in 0..text.len() {
-        if text.byte(i) < 32 { fail invalid("$what can't contain line breaks or control characters.") }
+        let b = text.byte(i)
+        if b < 32 || b == 127 { fail invalid("$what can't contain line breaks or control characters.") }
     }
     text
 }
