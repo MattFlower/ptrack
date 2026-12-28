@@ -1088,8 +1088,7 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
         "commentUpdate" => {
             let row = a.find_comment(id)?.id
             if given(input, "body") is .Some(_) {
-                let text = clean_comment(given_text(input, "body") ?? "")?
-                run_in(sql"UPDATE comments SET body = $text, updated_at = ${sql.frag(NOW)} WHERE id = $row")?
+                set_comment_in(row, clean_comment(given_text(input, "body") ?? "")?)?
             }
             made = a.comments_where(sql"c.id = $row")?
         }

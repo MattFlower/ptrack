@@ -273,6 +273,29 @@ test "keys without Read don't see texts that others wrote" {
     }
 }
 
+test "updating a comment through the API with the same text is no edit" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let _ = quick("First")?
+        let _ = add_comment("ada", "PT-1", "One")?
+        let (wrote, edited) = ("2025-01-01T00:00:00.000Z", "2025-02-01T00:00:00.000Z")
+        run_in(sql"UPDATE comments SET created_at = $wrote, updated_at = $wrote")?
+        let note = sql"SELECT uid FROM comments".scalar<str>()?
+        let key = key_for("bot", [], .None)?
+        provide { Web([]) } {
+            let same = answer(key, "mutation { commentUpdate(id: \"$note\", input: {body: \"One\"}) { success comment { body updatedAt editedAt } } }", "")
+            assert same == "{\"data\":{\"commentUpdate\":{\"success\":true,\"comment\":{\"body\":\"One\",\"updatedAt\":\"$wrote\",\"editedAt\":null}}}}"
+            let change = "mutation { commentUpdate(id: \"$note\", input: {body: \"Two\"}) { comment { body editedAt } } }"
+            let changed = answer(key, change, "")
+            assert changed.contains(r#""body":"Two""#) && !changed.contains(r#""editedAt":null"#)
+            // The answer may get lost, and then the same request comes again later.
+            run_in(sql"UPDATE comments SET updated_at = $edited")?
+            assert answer(key, change, "").contains("\"editedAt\":\"$edited\"")
+        }
+    }
+}
+
 test "API requests may hold text in any language, also in triple quotes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
