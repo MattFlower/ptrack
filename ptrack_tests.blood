@@ -546,7 +546,7 @@ test "a Linear import keeps people apart whose names look the same" {
         LinearUser { id: "u7", name: long.clone(), display_name: "two" },
         LinearUser { id: "u8", name: "${long}b", display_name: "three" },
     ]
-    let people = name_people(users, [])
+    let people = name_people(users, [], [])
     let names: Vec<str> = []
     for u in users { names.push(people.get_cloned(u.id) ?? "") }
     assert names == [
@@ -561,7 +561,7 @@ test "a Linear import keeps people apart whose names look the same" {
         KnownPerson { source: "u3", name: "SAM LEE", user_id: .None },
         KnownPerson { source: "u2", name: "Sam Lee (samuel)", user_id: .None },
     ]
-    let later = name_people(users[..4], known)
+    let later = name_people(users[..4], known, [])
     assert [later.get(u.id)? for u in users[..4]] == ["Sam Lee (samuel) 2", "Sam Lee (samuel)", "Sam Lee (sam)", "sam lee"]
 
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
@@ -612,6 +612,14 @@ priv fn worker(number: i64) -> str needs { sql.Db } fails { Error } {
     name
 }
 
+/// Makes earlier imports look like those of older versions, which didn't store who people became, and
+/// then upgrades the database.
+priv fn upgrade() needs { sql.Db } fails { Error, sql.Error } {
+    for table in ["import_people", "import_assigned"] { run_in(sql"DROP TABLE ${sql.ident(table)}")? }
+    run_in(sql"DELETE FROM schema_migrations WHERE version > 8")?
+    migrate()?
+}
+
 test "importing again finds the same people, whatever order Linear lists them in" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
@@ -639,7 +647,7 @@ test "the first import after an upgrade finds people by the issues they already 
             let sample = read_linear()?
             let _ = import_linear(staffed(sample, [("u1", "Sam"), ("u2", "Sam"), ("u3", "Sam")], [(1, "u1"), (2, "u2"), (3, "u3")]), [], false)?
             // Earlier versions didn't store who is who, and could make one person out of two.
-            run_in(sql"DELETE FROM import_people")?
+            upgrade()?
             if merged {
                 run_in(sql"UPDATE issues SET assignee_id = (SELECT id FROM users WHERE name = 'Sam (sam)') WHERE number = 3")?
                 run_in(sql"UPDATE activity SET actor = 'Sam (sam)' WHERE actor = 'Sam (sam) 2'")?
@@ -664,7 +672,7 @@ test "an import after an upgrade isn't misled by names and issues that changed s
             let sample = read_linear()?
             let people: Vec<(str, str)> = [("u1", "Ada"), ("u2", "Bea"), ("u3", "Cal")]
             let _ = import_linear(staffed(sample, people, [(1, "u1"), (2, "u2")]), [], false)?
-            run_in(sql"DELETE FROM import_people")?
+            upgrade()?
             let bea = sql"SELECT id FROM users WHERE name = 'Bea'".scalar<i64>()?
             let next = staffed(sample, people, [(1, "u1"), (2, "u2"), (3, "u2"), (4, "u3")])
             if change == "both assigned at once" {
@@ -693,7 +701,7 @@ test "an import after an upgrade doesn't make one person out of two" {
         let sample = read_linear()?
         let people: Vec<(str, str)> = [("u2", "Sam"), ("u1", "Sam")]
         let _ = import_linear(staffed(sample, [("u1", "Sam")], [(1, "u1")]), [], false)?
-        run_in(sql"DELETE FROM import_people")?
+        upgrade()?
         // Without ENG-1, which this key for Linear doesn't see, nothing tells that "Sam" is the first one.
         let _ = import_linear(staffed(sample, people, [(2, "u2")]), [], false)?
         let _ = import_linear(staffed(sample, people, [(1, "u1"), (2, "u2"), (3, "u1"), (4, "u2")]), [], false)?
@@ -798,6 +806,52 @@ test "importing again follows people who were renamed, and forgets those who wer
         delete_named(Actor.of("ada"), .User, sam)?
         let _ = import_linear(staffed(sample, people, [(5, "u1"), (6, "u3")]), [], false)?
         assert [worker(5)?, worker(6)?] == ["Sammy", "Samuel (sam)"]
+    }
+}
+
+test "an import never gives a name it makes up to somebody who is in ptrack already" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        // Nobody in Linear is called what the second Sam would get. Bea really has that name there.
+        for name in ["SAM (Sam)", "Sam (sam) 2", "bea"] { let _ = create_named(.User, name, .None)? }
+        let people: Vec<(str, str)> = [("u1", "Sam"), ("u2", "Sam"), ("u3", "Bea")]
+        let first = staffed(sample, people, [(1, "u1"), (2, "u2")])
+        first.issues[0].assignee = .Some(LinearRef { id: "u3" })
+        first.comments.push(LinearComment { body: "Hi", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }), user: .Some(LinearRef { id: "u2" }) })
+        let _ = import_linear(first, [], false)?
+        let shown = get_issue("ENG-1")?
+        assert shown.issue.assignee == .Some("bea") && shown.activity[0].actor == "Sam"
+        assert shown.comments[0].author == "Sam (sam) 3" && worker(2)? == "Sam (sam) 3"
+
+        // Somebody else can have a name by now that an earlier import made up.
+        let _ = update_issue(Actor.of("ada"), "ENG-2", IssuePatch { assignee: .Set("bea") })?
+        rename_named(.User, sql"SELECT id FROM users WHERE name = 'Sam (sam) 3'".scalar<i64>()?, "Samuel")?
+        let _ = create_named(.User, "Sam (sam) 3", .None)?
+        let _ = import_linear(staffed(sample, [("u4", "Sam"), ("u2", "Sam"), ("u1", "Sam")], [(3, "u2"), (4, "u1"), (5, "u4")]), [], false)?
+        assert [worker(3)?, worker(4)?, worker(5)?] == ["Samuel", "Sam", "Sam (sam) 4"]
+    }
+}
+
+test "the first import after an upgrade still finds people by the names that an import made up" {
+    for change in ["in Linear", "in ptrack"] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let sample = read_linear()?
+            let _ = import_linear(staffed(sample, [("u1", "Sam"), ("u2", "Sam"), ("u4", "Ada")], [(1, "u1"), (2, "u2"), (5, "u4")]), [], false)?
+            // Working on imported issues doesn't make this one somebody from Linear.
+            let _ = create_named(.User, "Sam (sam) 2", .None)?
+            for name in ["Sam (sam) 2", "Sam"] { let _ = update_issue(Actor.of("ada"), "ENG-1", IssuePatch { assignee: .Set(name.clone()) })? }
+            if change == "in ptrack" { let _ = update_issue(Actor.of("ada"), "ENG-2", IssuePatch { assignee: .Set("Sam (sam) 2") })? }
+            upgrade()?
+            // No import made up this name.
+            rename_named(.User, sql"SELECT id FROM users WHERE name = 'Ada'".scalar<i64>()?, "Sam (sam) 3")?
+            // ENG-2 changed, so it no longer tells which of them is "Sam (sam)".
+            let next = staffed(sample, [("u1", "Sam"), ("u2", "Sam"), ("u3", "Sam")], [(1, "u1"), (2, "u2"), (3, "u2"), (4, "u3")])
+            if change == "in Linear" { next.issues[1].updated_at = "2025-03-01T00:00:00.000Z" }
+            let _ = import_linear(next, [], false)?
+            assert [worker(3)?, worker(4)?] == ["Sam (sam)", "Sam (sam) 4"]
+        }
     }
 }
 
