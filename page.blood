@@ -1386,7 +1386,8 @@ function menu(placeholder, options, { multi = false, nums = false, keys = false,
   }
   input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); at = (at + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % (list.length || 1); draw() }
-    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); choose(list[at]) }
+    // Held down, Enter would go on to pick from the list that opens next.
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (!e.repeat) choose(list[at]) }
     if ((nums || keys) && !multi && !input.value && !e.metaKey && !e.ctrlKey && !e.altKey) {
       const hit = hitBy(options, e)
       if (hit) { e.preventDefault(); choose(hit) }
@@ -1521,10 +1522,11 @@ const MARKS = [
   { key: 'M', text: 'Duplicate of', kind: 'duplicate_of', choose: chooseLinked },
 ]
 const marksFor = (t) => MARKS.filter((m) => t.length === 1 || !m.alone)
-const markOptions = (t, marks = marksFor(t)) => marks.map((m) => ({ text: m.text + '…', num: m.key, run: () => m.choose(t, m) }))
+const markOptions = (t) => marksFor(t).map((m) => ({ text: m.text + '…', num: m.key, run: () => m.choose(t, m) }))
 const subject = (t) => t.length === 1 ? t[0].identifier : t.length + ' issues'
 const chooseMark = (t) => menu('Mark ' + subject(t) + ' as…', markOptions(t), { keys: true })
-const chooseLink = (i) => menu('How are they linked?', markOptions([i], MARKS.filter((m) => m.kind)), { keys: true })
+/** For the panel, in the words it uses for links. These can be typed, so no letter picks one by itself. */
+const chooseLink = (i) => menu('How are they linked?', ['blocks', 'blocked_by', 'related', 'duplicate_of'].map((kind) => ({ text: RELATION[kind], run: () => chooseLinked([i], MARKS.find((m) => m.kind === kind)) })))
 /** Each hint names the parent that an issue has now, because picking it moves it away from there. */
 function chooseChild([i], m) {
   // An issue can't become a sub-issue of one that is part of it. Imported parents can form a loop.
@@ -1774,7 +1776,7 @@ function openCtx(e, clicked) {
         subAt = (subAt + (e.key === 'ArrowDown' ? 1 : -1) + filtered.length) % (filtered.length || 1)
         drawSub()
       } else if (e.key === 'Enter' && !e.isComposing) {
-        e.preventDefault(); e.stopPropagation(); pickOpt(filtered[subAt])
+        e.preventDefault(); e.stopPropagation(); if (!e.repeat) pickOpt(filtered[subAt])
       } else if (e.key === 'ArrowLeft' && !input.value) {
         e.preventDefault(); e.stopPropagation(); closeSub(); menuEl.focus()
       } else if (e.key === 'Escape') {
