@@ -505,6 +505,27 @@ test "a Linear import stores no control characters in names and titles" {
     }
 }
 
+test "a Linear import refuses a team key that could add lines to its messages" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        data.teams = [LinearTeam { id: "t1", key: "ENG", name: "Engi\nneering" }, LinearTeam { id: "t2", key: "OPS", name: "Ops" }]
+        for key in ["ENG\n  1 images", "\nENG", "ENG\r", "E\u{1b}NG", "ENG\u{85}", "E\u{2028}NG"] {
+            data.teams[0].key = key.clone()
+            let refused = (try import_linear(data, [], false)).err()
+            assert refused == .Some(Error.Invalid { message: "The key of the Linear team \"Engi neering\" contains a line break or control character. Nothing was imported. Change the key in Linear, or name the other teams with --team." })
+        }
+        assert list_teams()?.len() == 1
+        assert sql"SELECT count(*) FROM images".scalar<i64>()? == 0
+        // It doesn't matter for an import that leaves the team out.
+        assert import_linear(data, ["OPS"], false)?.issues == 1
+        // Digits and long keys are kept, although `create_team` refuses them.
+        data.teams[0].key = "WEB2APPS"
+        assert import_linear(data, [], false)?.issues > 0
+        assert get_issue("WEB2APPS-7")?.issue.team == "WEB2APPS"
+    }
+}
+
 test "a Linear import stores attachment addresses that programs can send back" {
     assert plain_address("https://example.org/a b?q=é%20#x") == "https://example.org/a b?q=é%20#x"
     assert plain_address("https://example.org/release\u{85}notes") == "https://example.org/release%C2%85notes"

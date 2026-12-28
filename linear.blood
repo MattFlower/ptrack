@@ -498,12 +498,19 @@ pub fn import_linear(data: LinearData, only: [str], dry_run: bool) -> ImportSumm
     out
 }
 
+/// The teams to import, by their Linear id. The import's messages and summary name issues and teams by
+/// key, so a key that could add lines to them is refused.
 priv fn wanted_teams(data: LinearData, only: [str]) -> Map<str, LinearTeam> fails { Error } {
     let teams: Map<str, LinearTeam> = Map.new()
     for t in data.teams {
         let wanted = only.len() == 0
         for key in only { if std.text.ascii_upper_str(key) == t.key { wanted = true } }
-        if wanted { teams.insert(t.id.clone(), t.clone()) }
+        if !wanted { continue }
+        // `create_team` also refuses digits and long keys, but issues of teams with those work.
+        for c in t.key.chars() {
+            if is_control(c) { fail invalid("The key of the Linear team \"${tidy(t.name, MAX_NAME, t.key)}\" contains a line break or control character. Nothing was imported. Change the key in Linear, or name the other teams with --team.") }
+        }
+        teams.insert(t.id.clone(), t.clone())
     }
     for key in only {
         if !data.teams.any({ t => t.key == std.text.ascii_upper_str(key) }) { fail not_found("Linear has no team with the key \"$key\" that this API key can see.") }
