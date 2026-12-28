@@ -160,6 +160,9 @@ pub struct NewIssue {
 @std.Json(deny_unknown_fields)
 pub struct IssuePatch {
     pub title: std.FieldPatch<str> = .Unchanged
+    /// The title that the new one was meant to replace. If the issue has another one by now, the change
+    /// is refused.
+    pub title_from: Option<str> = .None
     pub description: std.FieldPatch<str> = .Unchanged
     /// The text that the new description was written from. If the issue has another one by now, the
     /// change is refused.

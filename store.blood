@@ -428,6 +428,10 @@ priv fn apply_issue_patch_in(id: i64, patch: IssuePatch) needs { sql.Db } fails 
     match patch.title {
         .Set(value) => {
             let title = clean("A title", value, MAX_TITLE)?
+            if patch.title_from is .Some(from) {
+                let now = sql"SELECT title FROM issues WHERE id = $id".scalar<str>() catch { e => fail storage(e) }
+                check_text(now, from, title)?
+            }
             run_in(sql"UPDATE issues SET title = $title WHERE id = $id")?
         }
         .Clear => fail invalid("A title can't be empty."),
