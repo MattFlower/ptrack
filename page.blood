@@ -191,7 +191,7 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 
 #panel { width: min(560px, 48vw); flex: none; overflow: auto; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 20px 28px; }
 /* Turned off while the next issue loads. It only fades when that takes long enough to notice. */
-#panel > [inert] { opacity: .5; transition: opacity .2s .15s; }
+#panel [inert] { opacity: .5; transition: opacity .2s .15s; }
 .phead { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .title { width: 100%; border: 1px solid transparent; background: none; font-size: 20px; font-weight: 650; line-height: 1.3; padding: 4px 6px; margin-left: -7px; min-height: 0; resize: none; overflow: hidden; }
 .title:hover { border-color: var(--rule); }
@@ -1151,6 +1151,8 @@ function renderFilters() {
  * There is none when a filter hides that issue meanwhile.
  */
 const settled = () => opening && (!cursor || cursor === opening.id) ? opening.from : cursor
+/** Whether another issue than the one in the panel is loading, so that the panel is turned off. */
+const leaving = () => opening && (!detail || opening.id !== detail.issue.identifier)
 /** Draws again, but keeps the focus on a link that was just used, so that Enter can try it again. */
 function redraw() {
   const was = document.activeElement, box = [$('panel'), $('issues')].find((b) => b.contains(was))
@@ -1181,7 +1183,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
     toast(failed.message)
     if (push && cursor === id && !selected.size) cursor = anchor = detail ? detail.issue.identifier : mine.from
     // This took the place of an issue that the address still names, so that one loads after all.
-    if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else redraw()
+    if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else { if (detail) turnOn(); redraw() }
     return
   }
   detail = { ...loaded, asked, opened: mine }
@@ -1227,18 +1229,36 @@ function route(first, keep = false) {
   if (m) openIssue(name, { push: false, keep })
 }
 
+/** What had the focus in the panel when it was turned off. */
+let held = null
+/** How to turn something off. A browser that can't do that hides it instead. */
+const OFF = 'inert' in HTMLElement.prototype ? 'inert' : 'hidden'
+/** Everything in the panel except Close, which also keeps the next issue from opening. */
+const usable = () => $('panel').querySelectorAll(':scope > :not(.phead), .phead > :not(.close)')
+function turnOff() {
+  if (!held && $('panel').contains(document.activeElement)) held = document.activeElement
+  for (const el of usable()) el[OFF] = true
+}
+/** Turns the panel on again when the next issue didn't load, with the focus where it was if nothing else has it. */
+function turnOn() {
+  for (const el of usable()) el[OFF] = false
+  if (held && document.activeElement === document.body) held.focus({ preventScroll: true })
+}
+
 /** Rebuilding the panel would drop text being typed, so drafts are kept and focus is restored. */
 function renderPanel() {
   const panel = $('panel')
-  // An issue that was left stays in view until the next one has loaded, or the panel would flicker.
-  // Nothing in it can be used by then. That takes the focus away, which would save a title being typed.
+  // An issue that is being left stays in view until the next one has loaded, or the panel would flicker.
+  // It can't be used by then, because the next one is easily taken to be open already. If that one doesn't
+  // load, an issue that is still open is turned on again, so this keeps what is being typed there.
+  // After Back it isn't open any more, and losing the focus must not save a title being typed.
   // The panel itself still takes clicks, or they would reach the list that it covers on a narrow screen.
-  // A browser that can't turn things off closes the panel instead.
-  if (!detail && opening && 'inert' in panel) {
-    delete drafts.title
-    for (const kid of panel.children) kid.inert = true
+  if (leaving()) {
+    if (!detail) delete drafts.title
+    turnOff()
     return
   }
+  held = null
   panel.hidden = !detail
   if (!detail) { panel.replaceChildren(); panel.dataset.id = ''; return }
   const i = detail.issue, same = panel.dataset.id === i.identifier
@@ -1251,7 +1271,7 @@ function renderPanel() {
   const none = (text) => h('span.faint', null, text)
   panel.replaceChildren(...[
     h('div.phead', null, h('span.id', null, i.identifier), i.parent && h('button.count', { onclick: () => openIssue(i.parent) }, 'part of ' + i.parent), h('div.gap'),
-      h('button.btn', { onclick: () => copy(i.identifier) }, 'Copy ID'), h('button.btn.danger', { onclick: () => remove(i) }, 'Delete'), h('button.btn', { onclick: dismiss, 'aria-label': 'Close issue' }, 'Close')),
+      h('button.btn', { onclick: () => copy(i.identifier) }, 'Copy ID'), h('button.btn.danger', { onclick: () => remove(i) }, 'Delete'), h('button.btn.close', { onclick: dismiss, 'aria-label': 'Close issue' }, 'Close')),
     inTriage(i) && reviewBox(i),
     titleBox(i),
     h('dl.props', null,
@@ -2199,7 +2219,13 @@ addEventListener('keydown', (e) => {
     a: () => t.length && chooseAssignee(t), l: () => t.length && chooseLabels(t),
     1: () => canReview(t) && accept(t), 2: () => canReview(t) && decline(t), 3: () => t.length === 1 && canReview(t) && declineAsDuplicate(t),
   }
-  if (e.key === 'Enter' && cursor && issue(cursor) && !e.target.closest('button, a, [role=button]')) { e.preventDefault(); openIssue(cursor, { from: settled() }); return }
+  if (e.key === 'Enter' && cursor && issue(cursor) && !e.target.closest('button, a, [role=button]')) {
+    e.preventDefault()
+    // A link in the panel loses the focus once its issue is loading. Enter again must not go back to the open one.
+    const again = held && e.target === document.body && detail && cursor === detail.issue.identifier
+    if (!again) openIssue(cursor, { from: settled() })
+    return
+  }
   const run = keys[e.key]
   if (run) { e.preventDefault(); run() }
 })
