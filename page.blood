@@ -326,7 +326,8 @@ let ws = null, detail = null, cursor = null, anchor = null, rangeBase = null, dr
 let opening = null
 /**
  * Counts the requests for an open issue. `detail.asked` is the number of the one that it answers, and
- * `detail.opened` stays the same until the issue is opened again.
+ * `detail.opened` stays the same until the answer to opening the issue again shows. `detail.failed` is the
+ * number of a refresh that failed, or 0. If that was asked later than what shows, the next poll asks again.
  */
 let asks = 0
 const selected = new Set()
@@ -380,7 +381,7 @@ async function api(method, path, body) {
   const data = await res.json().catch(() => ({}))
   // The session ran out, or was ended somewhere else.
   if (res.status === 401 && ws && path !== 'password') { location.reload(); throw new Error('Sign in again.') }
-  if (!res.ok) throw new Error(data.error || 'Something went wrong.')
+  if (!res.ok) throw Object.assign(new Error(data?.error || 'Something went wrong.'), { status: res.status })
   return data
 }
 
@@ -398,13 +399,22 @@ async function refresh() {
   else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
   if (detail) {
     const id = detail.issue.identifier, opened = detail.opened, asked = ++asks
-    const now = await api('GET', 'issues/' + id).catch(() => null)
+    detail.failed = 0
+    let now, gone = false
+    try { now = await api('GET', 'issues/' + id) } catch (e) { gone = e.status === 404 }
     // Meanwhile it may have been closed, or another issue opened. If what shows was asked for later than
     // this, by opening it again or by another refresh, then this answer is out of date.
     if (detail && detail.issue.identifier === id && detail.asked < asked) {
       // It was already being opened again when this was asked, so only a new answer can be relied on.
       if (detail.opened !== opened) return refresh()
-      if (now) detail = { ...now, asked, opened }; else closeIssue()
+      if (now) detail = { ...now, asked, opened, failed: detail.failed }
+      // Only a deleted issue closes. Any other failure may be over soon.
+      else if (!gone) detail.failed = Math.max(detail.failed, asked)
+      else {
+        // If it is being opened again, an answer from before it was deleted must not bring it back.
+        if (opening && opening.id === id) opening = null
+        closeIssue()
+      }
     }
   }
   render()
@@ -1194,7 +1204,9 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
     if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else { if (detail) turnOn(); redraw() }
     return
   }
-  detail = { ...loaded, asked, opened: mine }
+  const again = detail && detail.issue.identifier === loaded.issue.identifier
+  // If a refresh that was asked later already shows this issue, then this answer is out of date.
+  if (!again || detail.asked < asked) detail = { ...loaded, asked, opened: mine, failed: again ? detail.failed : 0 }
   if (!selected.size) { cursor = detail.issue.identifier; anchor = cursor }
   if (push && location.pathname !== '/issue/' + detail.issue.identifier) history.pushState({ at: pathOf(place) }, '', '/issue/' + detail.issue.identifier)
   render(); $('panel').scrollTop = 0
@@ -2307,7 +2319,7 @@ async function check() {
     const now = await api('GET', 'revision')
     // Somebody else signed in from another tab, and must not find what was being typed here.
     if (now.login !== login) location.reload()
-    else if (now.revision !== ws.revision) await refresh()
+    else if (now.revision !== ws.revision || (detail && detail.failed > detail.asked)) await refresh()
   } catch {}
 }
 const poll = () => { if (!document.hidden && !dragging) check() }
