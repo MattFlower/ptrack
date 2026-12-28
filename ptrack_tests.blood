@@ -180,11 +180,11 @@ test "bad values are refused with a reason" {
         let _ = quick("A")?
         assert (try quick("   ")) is .Err(Error.Invalid { .. })
         assert (try quick("Two\nlines")) is .Err(Error.Invalid { .. })
-        for bad in ["Release\u{7f}Notes", "Release\u{80}Notes", "Release\u{85}Notes", "Release\u{9f}Notes"] {
+        for bad in ["Release\u{7f}Notes", "Release\u{80}Notes", "Release\u{85}Notes", "Release\u{9f}Notes", "Release\u{2028}Notes", "Release\u{2029}Notes"] {
             assert (try quick(bad)) is .Err(Error.Invalid { .. })
         }
         // Next to the characters above, or written with some of the same bytes.
-        for good in ["Release~Notés", "Release\u{a0}Notes", "£5 at 20°", "Àß"] { assert quick(good)?.title == good }
+        for good in ["Release~Notés", "Release\u{a0}Notes", "£5 at 20°", "Àß", "“Release‧Notes” – draft…"] { assert quick(good)?.title == good }
         assert (try update_issue(Actor.of("a"), "PT-1", IssuePatch { due_date: .Set("2026-02-30") })) is .Err(Error.Invalid { .. })
         assert (try update_issue(Actor.of("a"), "PT-1", IssuePatch { estimate: .Set(-1) })) is .Err(Error.Invalid { .. })
         assert (try get_issue("PT-99")) is .Err(Error.NotFound { .. })
@@ -400,7 +400,7 @@ test "a Linear import stores no control characters in names and titles" {
             }
         }
         data.attachments[0].title = "PR\u{1b}1"
-        data.attachments[0].subtitle = .Some("Mer\u{7f}ged")
+        data.attachments[0].subtitle = .Some("Mer\u{2028}ged")
         for i in 0..data.comments.len() {
             if data.comments[i].bot_actor is .Some(_) { data.comments[i].bot_actor = .Some(LinearName { name: .Some("Git\u{7f}Hub") }) }
         }
@@ -861,6 +861,7 @@ test "views keep a team's filters and follow what they filter by" {
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":" ","filters":{}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"Ne\u007fxt","filters":{}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"Release\u0085Notes","filters":{}}"#).status == 422
+            assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"Release\u2028Notes","filters":{}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"x","filters":{"project":"Launch","no_project":true}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"x","filters":{"assignee":"Grace","unassigned":true}}"#).status == 422
             assert send(me, .Post, "/api/views", r#"{"team":"PT","name":"x","filters":{"status":["nope"]}}"#).status == 422
