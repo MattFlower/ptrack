@@ -1,7 +1,7 @@
 /// The MCP server: the tracker as tools for coding agents, over stdin and stdout.
 namespace ptrack
 
-priv const INSTRUCTIONS: str = "ptrack is the user's local issue tracker. Issues are named by identifier, such as PT-12. People, projects and labels are named by name. Call get_workspace to see which teams, people, projects and labels exist. get_workspace also lists the statuses, which people can rename. Give an issue a status of kind started when you start on it and one of kind completed when it is finished, and leave a comment saying what changed. Text can show images as ![name](/images/ID); look at one with view_image."
+priv const INSTRUCTIONS: str = "ptrack is the user's local issue tracker. Issues are named by identifier, such as PT-12. People, projects and labels are named by name. Call get_workspace to see which teams, people, projects and labels exist. get_workspace also lists the statuses, which people can rename. Give an issue a status of kind started when you start on it and one of kind completed when it is finished, and leave a comment saying what changed. Leave an issue whose status is of kind triage alone until a member of its team has accepted it by giving it another status. Text can show images as ![name](/images/ID); look at one with view_image."
 
 priv const ISSUE_FIELDS: str = r#""description":{"type":["string","null"],"description":"Markdown."},"status":{"type":"string","description":"Key of a status from get_workspace, such as todo, in_progress or done."},"priority":{"type":"string","enum":["none","urgent","high","medium","low"]},"assignee":{"type":["string","null"],"description":"Name of an existing person."},"project":{"type":["string","null"],"description":"Name of an existing project."},"parent":{"type":["string","null"],"description":"Identifier of the parent issue."},"labels":{"type":"array","items":{"type":"string"},"description":"Names of existing labels. Replaces the whole set."},"estimate":{"type":["integer","null"],"minimum":0,"maximum":1000},"due_date":{"type":["string","null"],"description":"YYYY-MM-DD.","format":"date"}"#
 
@@ -74,10 +74,10 @@ pub fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
     let named = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#
     let issue = r#"{"type":"object","properties":{"issue":{"type":"string","description":"Identifier, such as PT-12."}},"required":["issue"],"additionalProperties":false}"#
     mcp.Catalog.new(tools: [
-        tool("get_workspace", "List the teams, people, projects with their teams, labels and statuses that exist, with issue counts, and the allowed priorities.", r#"{"type":"object","properties":{},"additionalProperties":false}"#, true, false)?,
-        tool("list_issues", "Find issues. Every filter is optional and they combine with AND. Results leave out descriptions; use get_issue for those.", r#"{"type":"object","properties":{"query":{"type":"string","description":"Words that must all appear in the title, description or identifier."},"team":{"type":"string","description":"Team key, such as PT."},"status":{"type":"array","items":{"type":"string"},"description":"Keys of statuses from get_workspace."},"priority":{"type":"string","enum":["none","urgent","high","medium","low"]},"assignee":{"type":"string"},"unassigned":{"type":"boolean"},"project":{"type":"string"},"label":{"type":"string"},"parent":{"type":"string","description":"List the sub-issues of this issue."},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"additionalProperties":false}"#, true, false)?,
+        tool("get_workspace", "List the teams with their members, people, projects with their teams, labels and statuses that exist, with issue counts, and the allowed priorities.", r#"{"type":"object","properties":{},"additionalProperties":false}"#, true, false)?,
+        tool("list_issues", "Find issues. Every filter is optional and they combine with AND. Results leave out descriptions; use get_issue for those. They also leave out issues in triage, which nobody has accepted yet, unless you ask for them.", r#"{"type":"object","properties":{"query":{"type":"string","description":"Words that must all appear in the title, description or identifier."},"team":{"type":"string","description":"Team key, such as PT."},"status":{"type":"array","items":{"type":"string"},"description":"Keys of statuses from get_workspace."},"priority":{"type":"string","enum":["none","urgent","high","medium","low"]},"assignee":{"type":"string"},"unassigned":{"type":"boolean"},"project":{"type":"string"},"label":{"type":"string"},"parent":{"type":"string","description":"List the sub-issues of this issue."},"include_triage":{"type":"boolean","description":"Also list issues in triage, for example to see if something was already reported."},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"additionalProperties":false}"#, true, false)?,
         tool("get_issue", "Read one issue with its description, sub-issues, links, comments and history.", issue, true, false)?,
-        tool("create_issue", "Create an issue. Only the title is required. The status starts as the first unstarted one, and the team defaults to the parent's team or the first one.", "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"team\":{\"type\":\"string\",\"description\":\"Team key, such as PT.\"},$ISSUE_FIELDS},\"required\":[\"title\"],\"additionalProperties\":false}", false, false)?,
+        tool("create_issue", "Create an issue. Only the title is required. The status starts as the first unstarted one, and the team defaults to the parent's team or the first one. If the team uses triage and you aren't working for one of its members, the issue waits in triage instead, whatever status you give it.", "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"team\":{\"type\":\"string\",\"description\":\"Team key, such as PT.\"},$ISSUE_FIELDS},\"required\":[\"title\"],\"additionalProperties\":false}", false, false)?,
         tool("update_issue", "Change fields of an issue. Fields left out of changes stay as they are, and null clears one.", "{\"type\":\"object\",\"properties\":{\"issue\":{\"type\":\"string\",\"description\":\"Identifier, such as PT-12.\"},\"changes\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},$ISSUE_FIELDS},\"additionalProperties\":false}},\"required\":[\"issue\",\"changes\"],\"additionalProperties\":false}", false, false)?,
         tool("delete_issue", "Permanently delete an issue with its comments and history. To drop work but keep the record, set its status to canceled instead.", issue, false, true)?,
         tool("add_comment", "Comment on an issue in Markdown.", r#"{"type":"object","properties":{"issue":{"type":"string","description":"Identifier, such as PT-12."},"body":{"type":"string"}},"required":["issue","body"],"additionalProperties":false}"#, false, false)?,
@@ -98,7 +98,7 @@ priv fn args<T: std.Json>(raw: str) -> T fails { Error } {
 }
 
 /// Runs one tool and returns its result as JSON text. `view_image` is in `show_image` instead.
-pub fn call_tool(actor: str, name: str, raw: str) -> str needs { sql.Db, std.sys.Random } fails { Error } {
+pub fn call_tool(actor: Actor, name: str, raw: str) -> str needs { sql.Db, std.sys.Random } fails { Error } {
     match name {
         "get_workspace" => {
             let _ = args<NoArgs>(raw)?
@@ -137,11 +137,11 @@ pub fn call_tool(actor: str, name: str, raw: str) -> str needs { sql.Db, std.sys
         }
         "add_comment" => {
             let a = args<CommentArgs>(raw)?
-            std.json.encode(add_comment(actor, a.issue, a.body)?)
+            std.json.encode(add_comment(actor.name, a.issue, a.body)?)
         }
         "link_issues" => {
             let a = args<LinkArgs>(raw)?
-            add_relation(actor, a.issue, a.relation, a.other)?
+            add_relation(actor.name, a.issue, a.relation, a.other)?
             "{\"linked\":true}"
         }
         "unlink_issues" => {
@@ -150,7 +150,7 @@ pub fn call_tool(actor: str, name: str, raw: str) -> str needs { sql.Db, std.sys
         }
         "create_team" => {
             let a = args<TeamArgs>(raw)?
-            std.json.encode(create_team(a.key, a.name)?)
+            std.json.encode(create_team(actor, a.key, a.name)?)
         }
         "create_project" => {
             let a = args<ProjectArgs>(raw)?
@@ -219,7 +219,7 @@ priv fn check_tool(access: Access, name: str) fails { Error } {
     access.need(tool_scope(name))?
 }
 
-priv fn run_call(actor: str, access: Access, call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db, std.sys.Random } {
+priv fn run_call(actor: Actor, access: Access, call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db, std.sys.Random } {
     if (try check_tool(access, call.name)).err() is .Some(e) { return mcp.Tool.Result.error(e.message()) }
     if call.name == "view_image" {
         return match try show_image(call.arguments_raw) {
@@ -233,7 +233,8 @@ priv fn run_call(actor: str, access: Access, call: mcp.Tool.Call) -> mcp.Tool.Re
     }
 }
 
-/// Serves MCP until the client closes stdin. Changes are credited to the client's own name.
+/// Serves MCP until the client closes stdin. Changes are credited to the client's own name, which
+/// gives it nobody's rights.
 pub fn serve_mcp() needs { sql.Db, std.sys.Random, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
     let session = new_session()?
     let runner = mcp.stdio.Runner.new()
@@ -244,7 +245,7 @@ pub fn serve_mcp() needs { sql.Db, std.sys.Random, std.sys.Stdio } fails { mcp.E
             .Initialized { client, .. } => actor = client.name.clone(),
             .CallTool(call) => {
                 let who = match call.meta.client_info { .Some(info) => info.name.clone(), .None => actor.clone() }
-                let _ = session.reply_tool(call.id, run_call(who, everything, call))
+                let _ = session.reply_tool(call.id, run_call(Actor.program(who), everything, call))
             }
             _ => (),
         }
@@ -257,7 +258,7 @@ priv struct McpMethod { method: str = "" }
 /// Answers one MCP message sent over HTTP, or `.None` when it needs no answer. Nothing is kept
 /// between requests: a client that uses the older handshake gets a session that has already been
 /// through it.
-pub fn answer_mcp(actor: str, access: Access, message: [u8], version: str) -> Option<Vec<u8>> needs { sql.Db, std.sys.Random } fails { mcp.Error } {
+pub fn answer_mcp(actor: Actor, access: Access, message: [u8], version: str) -> Option<Vec<u8>> needs { sql.Db, std.sys.Random } fails { mcp.Error } {
     let session = new_session()?
     let method = (std.json.decode_bytes<McpMethod>(message) ?? McpMethod {}).method
     let modern = mcp.Version.parse(version) is .Some(v) && v.era() is .Modern

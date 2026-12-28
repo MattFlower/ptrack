@@ -194,8 +194,30 @@ CREATE TABLE view_statuses(
 );
 "#
 
-pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([
+// Who belongs to which team, and the status for issues that wait for a review. Until now everyone
+// worked in every team, so everyone starts as a member of all of them.
+priv const SCHEMA_V8: str = r#"
+ALTER TABLE teams ADD COLUMN triage INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE team_members(
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY(team_id, user_id)
+);
+INSERT INTO team_members(team_id, user_id) SELECT t.id, u.id FROM teams t CROSS JOIN users u;
+"#
+
+/// Statuses that people already have keep their names and their issues. This one gets the first free
+/// name of "Triage", "Triage inbox", "Triage inbox 2" and so on.
+priv fn schema_v8() -> str {
+    let out = SCHEMA_V8.clone()
+    let name = "CASE n WHEN 0 THEN 'Triage' WHEN 1 THEN 'Triage inbox' ELSE 'Triage inbox ' || n END"
+    let names = "SELECT n, $name AS name FROM (SELECT 0 AS n UNION ALL SELECT row_number() OVER (ORDER BY id) FROM statuses)"
+    out.push("INSERT INTO statuses(key, name, kind, position, uid) SELECT replace(lower(name), ' ', '_'), name, 'triage', 0, $NEW_UID FROM ($names) WHERE replace(lower(name), ' ', '_') NOT IN (SELECT key FROM statuses) ORDER BY n LIMIT 1;\n")
+    out
+}
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [
         sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
         sql.Migration { version: 2, name: "imports", up: SCHEMA_V2 },
         sql.Migration { version: 3, name: "logins", up: SCHEMA_V3 },
@@ -203,5 +225,10 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
         sql.Migration { version: 5, name: "images", up: SCHEMA_V5 },
         sql.Migration { version: 6, name: "api", up: schema_v6() },
         sql.Migration { version: 7, name: "team areas", up: SCHEMA_V7 },
-    ])?
+        sql.Migration { version: 8, name: "triage", up: schema_v8() },
+    ]
+}
+
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(migrations())?
 }

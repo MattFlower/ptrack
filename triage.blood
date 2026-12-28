@@ -1,0 +1,157 @@
+/// Who belongs to a team, and triage: where issues from everybody else wait for a review.
+///
+/// A team can turn triage on. An issue that someone from outside then creates in it gets the
+/// triage status, whatever status they asked for, and stays out of the lists of issues until a
+/// member gives it another one.
+///
+/// All teams share one triage status, the only one of its kind. A team that has triage turned off
+/// never has issues in it, because nothing would show them.
+namespace ptrack
+
+/// Changes to a team. Members go by name, and the ones that aren't mentioned stay as they are, so
+/// that people who change them at the same time don't undo each other's work.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct TeamPatch {
+    pub name: Option<str> = .None
+    pub triage: Option<bool> = .None
+    pub add_members: Vec<str> = []
+    pub remove_members: Vec<str> = []
+}
+
+pub fn change_team(actor: Actor, id: i64, patch: TeamPatch) -> Team needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    let out = provide { sql.InTx(tx) } {
+        let _ = team_by_id_in(id)?
+        if patch.name is .Some(raw) {
+            let label = clean("A team name", raw, MAX_NAME)?
+            run_in(sql"UPDATE teams SET name = $label WHERE id = $id")?
+        }
+        for name in patch.add_members { join_team_in(id, named_id_in("users", "person", name)?)? }
+        for name in patch.remove_members {
+            let person = named_id_in("users", "person", name)?
+            run_in(sql"DELETE FROM team_members WHERE team_id = $id AND user_id = $person")?
+        }
+        if patch.triage is .Some(on) { set_triage_in(actor, id, on)? }
+        let after = team_by_id_in(id)?
+        if after.triage && after.members.is_empty() && !patch.remove_members.is_empty() {
+            fail Error.Conflict { message: "${after.name} uses triage, so someone has to be able to review. Add another member first." }
+        }
+        after
+    }
+    commit(tx)?
+    out
+}
+
+priv fn team_by_id_in(id: i64) -> Team needs { sql.Db } fails { Error } {
+    for t in list_teams()? { if t.id == id { return t.clone() } }
+    fail not_found("That team no longer exists.")
+}
+
+priv fn join_team_in(team: i64, person: i64) needs { sql.Db } fails { Error } {
+    run_in(sql"INSERT OR IGNORE INTO team_members(team_id, user_id) VALUES($team, $person)")?
+}
+
+priv fn set_triage_in(actor: Actor, team: i64, on: bool) needs { sql.Db } fails { Error } {
+    if on {
+        // Someone has to be able to review what arrives.
+        let members = sql"SELECT count(*) FROM team_members WHERE team_id = $team".scalar<i64>() catch { e => fail storage(e) }
+        if members == 0 && person_id_in(actor)? is .Some(person) { join_team_in(team, person)? }
+    } else {
+        let triage = triage_status_in()?
+        let waiting = sql"SELECT count(*) FROM issues WHERE team_id = $team AND status = $triage".scalar<i64>() catch { e => fail storage(e) }
+        if waiting > 0 { fail Error.Conflict { message: "This team still has $waiting issues in triage. Review them first." } }
+    }
+    run_in(sql"UPDATE teams SET triage = $on WHERE id = $team")?
+}
+
+priv fn person_id_in(actor: Actor) -> Option<i64> needs { sql.Db } fails { Error } {
+    let .Some(name) = actor.person.clone() else { return .None }
+    sql"SELECT id FROM users WHERE name = $name".scalar_opt<i64>() catch { e => fail storage(e) }
+}
+
+priv fn is_member_in(actor: Actor, team: i64) -> bool needs { sql.Db } fails { Error } {
+    let .Some(person) = person_id_in(actor)? else { return false }
+    let n = sql"SELECT count(*) FROM team_members WHERE team_id = $team AND user_id = $person".scalar<i64>() catch { e => fail storage(e) }
+    n > 0
+}
+
+priv fn triage_status_in() -> str needs { sql.Db } fails { Error } {
+    sql"SELECT key FROM statuses WHERE kind = 'triage'".scalar<str>() catch { e => fail storage(e) }
+}
+
+/// What matters about a team when an issue comes in. Unlike `list_teams` this counts nothing.
+@derive(sql.Row)
+priv struct IntakeRow { id: i64, name: str, triage: bool }
+
+/// The status of a new issue, given the one its creator asked for.
+priv fn start_status_in(actor: Actor, team: i64, wanted: Option<str>) -> str needs { sql.Db } fails { Error } {
+    let status = if wanted is .Some(s) { status_in(s)? } else { first_status_in()? }
+    let t = sql"SELECT id, name, triage FROM teams WHERE id = $team".query_one<IntakeRow>() catch { e => fail storage(e) }
+    let triage = triage_status_in()?
+    if t.triage && !is_member_in(actor, team)? { return triage }
+    if !t.triage && status == triage { fail no_triage(t) }
+    status
+}
+
+/// Refuses a change that would skip the review of an issue, or leave it where nobody sees it.
+priv fn check_triage_in(actor: Actor, before: Issue, after: Issue) needs { sql.Db } fails { Error } {
+    if before.status == after.status { return }
+    let triage = triage_status_in()?
+    if before.status != triage && after.status != triage { return }
+    let key = after.team.clone()
+    let t = sql"SELECT id, name, triage FROM teams WHERE key = $key".query_one<IntakeRow>() catch { e => fail storage(e) }
+    if after.status == triage && !t.triage { fail no_triage(t) }
+    if before.status == triage && !is_member_in(actor, t.id)? {
+        fail Error.Forbidden { message: "${after.identifier} is in triage. Only members of ${t.name} can take it out." }
+    }
+}
+
+/// What a member decides about issues that wait in triage.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Review {
+    pub issues: Vec<str>
+    /// The status they get instead.
+    pub status: str
+    pub comment: Option<str> = .None
+    pub duplicate_of: Option<str> = .None
+}
+
+/// Applies a decision completely or not at all. If someone else already decided about one of the
+/// issues, that stands and this fails.
+pub fn review_issues(actor: Actor, input: Review) needs { sql.Db } fails { Error } {
+    if input.issues.is_empty() { fail invalid("Choose at least one issue.") }
+    let tx = begin()?
+    errdefer rollback(tx)
+    provide { sql.InTx(tx) } {
+        let triage = triage_status_in()?
+        let status = status_in(input.status)?
+        if status == triage { fail invalid("Choose the status that the issues get after triage.") }
+        let seen: Set<i64> = Set.new()
+        for given in input.issues {
+            let id = issue_id_in(given)?
+            if seen.contains(id) { continue }
+            seen.insert(id)
+            let i = issue_by_id_in(id)?
+            if i.status != triage { fail Error.Conflict { message: "${i.identifier} isn't in triage any more. Someone may have reviewed it already." } }
+            let _ = update_issue_in(actor, i.identifier, IssuePatch { status: .Set(status.clone()) })?
+            if input.duplicate_of is .Some(other) { mark_duplicate_in(actor, i.identifier, issue_by_id_in(issue_id_in(other)?)?.identifier)? }
+            if input.comment is .Some(text) && !text.trim().is_empty() { let _ = add_comment_in(actor.name, i.identifier, text)? }
+        }
+    }
+    commit(tx)?
+}
+
+/// Links an issue to the one it repeats, unless it already is.
+priv fn mark_duplicate_in(actor: Actor, issue: str, other: str) needs { sql.Db } fails { Error } {
+    for r in get_issue(issue)?.relations {
+        if r.identifier != other { continue }
+        if r.kind == "duplicate_of" { return }
+        if r.kind == "duplicated_by" { fail Error.Conflict { message: "$other is already marked as a duplicate of $issue. Remove that link first." } }
+    }
+    add_relation_in(actor.name, issue, "duplicate_of", other)?
+}
+
+priv fn no_triage(t: IntakeRow) -> Error { invalid("${t.name} doesn't use triage.") }

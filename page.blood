@@ -80,6 +80,7 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .nav svg { width: 15px; height: 15px; flex: none; color: var(--soft); }
 .nav span:not(.who) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav .arr { flex: none; color: var(--soft); font-size: 12px; }
+.nav .n { flex: none; margin-left: auto; color: var(--soft); font-size: 12px; font-weight: 600; }
 .sub .nav { padding-left: 24px; }
 .who.team-mark { width: 20px; height: 20px; font-size: 9px; }
 #head { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; min-height: 31px; }
@@ -158,6 +159,9 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .track.backlog::before { background: none; border-top: 2px dotted var(--soft); height: 0; }
 .track.backlog b { display: none; }
 .track.unstarted { --at: 1px; --hue: var(--soft); }
+.track.triage { --at: 9px; --hue: var(--amber); }
+.track.triage::before, .track.triage i { display: none; }
+.track.triage b { width: 10px; height: 10px; top: 1px; background: none; border: 2px solid var(--hue); }
 .track.completed { --at: 19px; --hue: var(--teal); }
 .track.canceled { --at: 9px; --hue: var(--soft); }
 .track.canceled b { width: 2px; height: 12px; top: 0; left: 12px; border-radius: 1px; transform: rotate(35deg); }
@@ -195,6 +199,8 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .prop { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; min-height: 30px; padding: 3px 8px; border-radius: 6px; }
 .prop:hover { background: var(--teal-wash); }
 .faint { color: var(--soft); }
+.review { margin: 4px 0 10px; padding: 10px 12px; border: 1px solid var(--amber); border-radius: 8px; }
+.review p { margin: 0; }
 .md { overflow-wrap: anywhere; }
 .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
 .md h1, .md h2, .md h3 { font-size: 16px; margin: 16px 0 6px; }
@@ -238,6 +244,8 @@ dialog.menu input { width: 100%; border: 0; border-bottom: 1px solid var(--rule)
 .form .big { font-size: 17px; font-weight: 600; }
 .picks { display: flex; flex-wrap: wrap; gap: 6px; }
 .picks .btn { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; font-size: 13px; }
+.picks .btn:disabled { cursor: default; border-style: dashed; }
+.form p { margin: 0; }
 kbd { font: 11px var(--mono); border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4px; padding: 1px 6px; }
 .keys { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 24px; }
 .keys div { display: flex; justify-content: space-between; }
@@ -246,6 +254,7 @@ dialog.setup { width: min(720px, calc(100vw - 24px)); }
 .manage .wide { grid-column: 1 / -1; }
 .manage select { padding: 2px 6px; font-size: 13px; }
 .x:disabled { visibility: hidden; }
+.manage .folk { min-width: 84px; }
 .manage h3 { margin: 0 0 6px; font-size: 13px; }
 .manage form { display: flex; gap: 6px; margin-top: 6px; } .manage form input { min-width: 0; flex: 1; padding: 4px 8px; }
 .manage form input.key { flex: 0 0 62px; }
@@ -408,6 +417,7 @@ const IC = {
   project: ['M8 2 13.5 5v6L8 14 2.5 11V5Z', 'M2.5 5 8 8l5.5-3', 'M8 8v6'],
   estimate: ['M8 2.8 13.5 13h-11Z'],
   home: ['M2.5 7.3 8 2.6l5.5 4.7v6.2h-11Z', 'M6.4 13.5v-4h3.2v4'],
+  triage: ['M2.5 9.5 4.4 3h7.2l1.9 6.5V13h-11Z', 'M2.5 9.5h3.2l1 1.7h2.6l1-1.7h3.2'],
   issues: ['M2.5 2.5h7.5V10H2.5Z', 'M6 12.8v.7h7.5V6h-.7'],
   views: ['M8 2.8 14 6 8 9.2 2 6Z', 'M2 9.8 8 13l6-3.2'],
   side: ['M2.5 3.5h11v9h-11Z', 'M6.3 3.5v9'],
@@ -422,6 +432,14 @@ const statusOf = (key) => ws.statuses.find((s) => s.key === key) || { key, name:
 const nameOf = (key) => statusOf(key).name
 const ends = (s) => s.kind === 'completed' || s.kind === 'canceled'
 const finished = (i) => ends(statusOf(i.status))
+/** Issues from outside a team wait in triage until a member reviews them. They aren't among its issues before that. */
+const isTriage = (s) => s.kind === 'triage'
+const inTriage = (i) => isTriage(statusOf(i.status))
+const isMember = (team) => teamOf(team).members.includes(ws.me)
+/** Whether this person's new issues in a team are reviewed first. The server decides the same way. */
+const isReviewed = (team) => teamOf(team).triage && !isMember(team)
+/** Where work starts, for a new issue or for one that is accepted. */
+const firstStatus = () => ws.statuses.find((s) => s.kind === 'unstarted')
 /** Started statuses share the track evenly, so work visibly moves along it. */
 function track(key) {
   const s = statusOf(key), el = h('span.track.' + s.kind, { title: s.name, role: 'img', 'aria-label': s.name }, h('i'), h('b'))
@@ -567,7 +585,7 @@ for (const kind of ['dragover', 'drop']) addEventListener(kind, (e) => { if (e.d
 
 // ---- Places: all issues, all projects, and an area for each team ----
 
-const TEAM_PAGES = { home: 'Home', issues: 'Issues', projects: 'Projects', views: 'Views' }
+const TEAM_PAGES = { home: 'Home', triage: 'Triage', issues: 'Issues', projects: 'Projects', views: 'Views' }
 /** The parts of a team's issues, and the kinds of status each one shows. */
 const TABS = { active: ['Active', ['unstarted', 'started']], backlog: ['Backlog', ['backlog']], all: ['All issues', null] }
 const teamOf = (key) => ws.teams.find((t) => t.key === key)
@@ -575,12 +593,15 @@ const viewOf = (id) => ws.views.find((v) => v.id === id)
 const projectOf = (uid) => ws.projects.find((p) => p.uid === uid)
 function exists(p) {
   if (p.team && !teamOf(p.team)) return false
+  if (p.page === 'triage') return teamOf(p.team).triage
   if (p.page === 'view') return (viewOf(p.id) || {}).team === p.team
   if (p.page === 'project') { const project = projectOf(p.id); return !!project && (!p.team || project.teams.includes(p.team)) }
   return true
 }
 /** Whether the page is a list of issues that can be filtered, rather than something about a team. */
-const listing = () => ['issues', 'view', 'project'].includes(place.page)
+const listing = () => ['issues', 'view', 'project', 'triage'].includes(place.page)
+/** Triage has one status, so it is always a list. */
+const boarded = () => view.board && place.page !== 'triage'
 const issuesOf = (team) => team ? { page: 'issues', team, tab: 'all' } : { page: 'issues' }
 
 function pathOf(p) {
@@ -604,14 +625,15 @@ function placeAt(path) {
  * Opens a page. `how` says in which way the address changes; without it, it stays and so does an
  * issue that is open, with what is being typed there. Every team keeps filters of
  * its own, so that those of one never hide issues in another. A view starts with the ones it saved,
- * and a project with none.
+ * and a project or triage with none.
  */
 function go(next, how = 'pushState') {
   closeCtx()
   if (next.team && !teamOf(next.team)) { toast('There is no team ' + next.team + '.'); next = { page: 'issues' } }
+  else if (next.page === 'triage' && !exists(next)) { toast(teamOf(next.team).name + " doesn't use triage."); next = issuesOf(next.team) }
   else if (!exists(next)) { toast(next.team ? teamOf(next.team).name + ' has no such ' + next.page + '.' : 'That project no longer exists.'); next = { page: next.page + 's', team: next.team } }
   if (view.scope !== 'own') view.scopes[view.scope] = Object.fromEntries(Object.keys(BLANK).map((k) => [k, view[k]]))
-  view.scope = next.page === 'view' || next.page === 'project' ? 'own' : next.team || ''
+  view.scope = ['view', 'project', 'triage'].includes(next.page) ? 'own' : next.team || ''
   Object.assign(view, BLANK, next.page === 'view' ? fromSaved(viewOf(next.id).filters) : view.scopes[view.scope])
   if (next.team) view.open[next.team] = true
   place = next; drawer = false; query = ''
@@ -645,9 +667,9 @@ function renderSide() {
   const side = $('side'), top = side.scrollTop, focused = side.contains(document.activeElement) ? document.activeElement.dataset.nav : null
   side.hidden = narrow.matches ? !drawer : !view.side
   $('side-toggle').setAttribute('aria-expanded', String(!side.hidden))
-  const item = (text, icon, p) => {
+  const item = (text, icon, p, n) => {
     const here = place.team === p.team && ({ view: 'views', project: 'projects' }[place.page] || place.page) === p.page
-    return h('a.nav', { ...to(p), 'data-nav': pathOf(p), 'aria-current': here && 'page' }, svg(IC[icon]), h('span', null, text))
+    return h('a.nav', { ...to(p), 'data-nav': pathOf(p), 'aria-current': here && 'page' }, svg(IC[icon]), h('span', null, text), n > 0 && h('span.n', { title: n + ' to review' }, String(n)))
   }
   side.replaceChildren(item('All issues', 'issues', { page: 'issues' }), item('All projects', 'project', { page: 'projects' }),
     h('h2', null, 'Teams', h('button.add', { title: 'Add or change teams', 'aria-label': 'Add or change teams', onclick: manage }, '+')),
@@ -655,7 +677,7 @@ function renderSide() {
       const open = !!view.open[t.key]
       return h('div', null,
         h('button.nav', { 'data-nav': 'team ' + t.key, 'aria-expanded': String(open), title: t.name, onclick: () => { view.open[t.key] = !open; save(); render() } }, teamMark(t), h('span', null, t.name), h('span.arr', { 'aria-hidden': 'true' }, open ? '▾' : '▸')),
-        open && h('div.sub', { role: 'group', 'aria-label': t.name }, item('Home', 'home', { page: 'home', team: t.key }), item('Issues', 'issues', issuesOf(t.key)), item('Projects', 'project', { page: 'projects', team: t.key }), item('Views', 'views', { page: 'views', team: t.key })))
+        open && h('div.sub', { role: 'group', 'aria-label': t.name }, item('Home', 'home', { page: 'home', team: t.key }), t.triage && item('Triage', 'triage', { page: 'triage', team: t.key }, ws.issues.filter((i) => i.team === t.key && inTriage(i)).length), item('Issues', 'issues', issuesOf(t.key)), item('Projects', 'project', { page: 'projects', team: t.key }), item('Views', 'views', { page: 'views', team: t.key })))
     }))
   side.scrollTop = top
   const back = focused && side.querySelector('[data-nav="' + focused + '"]')
@@ -687,11 +709,11 @@ function renderHead() {
 
 /** A team's front page: how much there is to do, what is under way and what changed last. */
 function homePage(t) {
-  const mine = ws.issues.filter((i) => i.team === t.key), going = mine.filter((i) => statusOf(i.status).kind === 'started')
+  const all = ws.issues.filter((i) => i.team === t.key), mine = all.filter((i) => !inTriage(i)), going = mine.filter((i) => statusOf(i.status).kind === 'started')
   const recent = [...mine].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 8), projects = ws.projects.filter((p) => p.teams.includes(t.key))
   const line = (i) => h('div.item', null, h('button.go', { onclick: () => openIssue(i.identifier) }, track(i.status), h('span.id', null, i.identifier), h('span.name', null, i.title)), h('span.count', null, ago(i.updated_at)), who(i.assignee))
   const tile = (tab) => { const [name, kinds] = TABS[tab]; return h('a', to({ page: 'issues', team: t.key, tab }), h('strong', null, String(mine.filter((i) => !kinds || kinds.includes(statusOf(i.status).kind)).length)), name) }
-  return h('div.page', null, h('div.tiles', null, Object.keys(TABS).map(tile)),
+  return h('div.page', null, h('div.tiles', null, t.triage && h('a', to({ page: 'triage', team: t.key }), h('strong', null, String(all.length - mine.length)), 'Triage'), Object.keys(TABS).map(tile)),
     going.length > 0 && [h('h2', null, 'Under way'), going.map(line)],
     projects.length > 0 && [h('h2', null, 'Projects'), projects.map((p) => projectLine(p, t))],
     h('h2', null, 'Recently changed'), recent.length ? recent.map(line) : h('p.faint', null, 'This team has no issues yet.'))
@@ -705,7 +727,7 @@ function projectsPage(t) {
 }
 /** A project, how far along it is, and its teams. The link opens its issues, in one team or in all. */
 function projectLine(p, t) {
-  const all = ws.issues.filter((i) => i.project === p.name), done = all.filter(finished).length
+  const all = ws.issues.filter((i) => i.project === p.name && !inTriage(i)), done = all.filter(finished).length
   return h('div.item', null, h('a.go', to({ page: 'project', team: t && t.key, id: p.uid }), h('span.dot', { color: p.color }), h('span.name', null, p.name)),
     h('button.btn', { title: 'Choose the teams of ' + p.name, onclick: () => chooseTeams(p) }, p.teams.map((k) => teamOf(k).name).join(', ') || h('span.faint', null, 'No team')),
     h('progress', { max: all.length || 1, value: done, 'aria-label': 'Finished issues in ' + p.name }), h('span.count.done', null, all.length ? done + ' of ' + all.length + ' finished' : 'No issues'))
@@ -776,7 +798,7 @@ function viewsPage(t) {
   if (!list.length) return h('div.empty', null, h('p', null, 'A view keeps a set of filters for ' + t.name + ' under a name. Everyone who uses ptrack can open it.'), h('button.btn.main', { onclick: () => newView(t) }, 'New view'))
   return h('div.page', null, list.map((v) => h('div.item', null,
     h('a.go', to({ page: 'view', team: t.key, id: v.id }), svg(IC.views), h('span.name', null, v.name), h('span.count', null, describe(v.filters))),
-    h('span.count', null, String(ws.issues.filter((i) => i.team === t.key && fits(i, fromSaved(v.filters))).length)),
+    h('span.count', null, String(ws.issues.filter((i) => i.team === t.key && (!inTriage(i) || v.filters.status.includes(i.status)) && fits(i, fromSaved(v.filters))).length)),
     h('button.x', { onclick: () => renameView(v) }, 'Rename'), h('button.x', { onclick: () => deleteView(v) }, 'Delete'))))
 }
 
@@ -786,16 +808,20 @@ const fits = (i, f) => (!f.status.length || f.status.includes(i.status)) &&
   (!f.project || (f.project === NONE ? !i.project : i.project === f.project)) &&
   (!f.assignee || (f.assignee === NONE ? !i.assignee : i.assignee === f.assignee)) &&
   (!f.label || i.labels.includes(f.label)) && (!f.priority || i.priority === f.priority)
-/** The statuses that the tab and the filters leave. */
+/**
+ * The statuses that the page, its tab and the filters leave. Issues in triage have a page of their
+ * own. Elsewhere they only show up when somebody searches, or asks for their status.
+ */
 function shownStatuses() {
   const kinds = place.page === 'issues' && place.team ? TABS[place.tab][1] : null
-  return ws.statuses.filter((s) => (!kinds || kinds.includes(s.kind)) && (!view.status.length || view.status.includes(s.key)))
+  const wanted = (s) => place.page === 'triage' ? isTriage(s) : !isTriage(s) || view.status.includes(s.key) || (!!query.trim() && !boarded())
+  return ws.statuses.filter((s) => wanted(s) && (!kinds || kinds.includes(s.kind)) && (!view.status.length || view.status.includes(s.key)))
 }
 function visible() {
   if (!listing()) return []
   const words = query.toLowerCase().split(/\s+/).filter(Boolean), team = place.team || view.team, keys = new Set(shownStatuses().map((s) => s.key))
   const project = place.page === 'project' && projectOf(place.id).name
-  const all = place.team || project || view.show === 'all' || view.board || words.length || view.status.length
+  const all = place.team || project || view.show === 'all' || boarded() || words.length || view.status.length
   const found = ws.issues.filter((i) =>
     (all || !finished(i)) && keys.has(i.status) && (!team || i.team === team) && (!project || i.project === project) && fits(i, view) &&
     words.every((w) => (i.identifier + ' ' + i.title + ' ' + i.description).toLowerCase().includes(w)))
@@ -809,7 +835,7 @@ function visible() {
 const groups = () => {
   const all = visible()
   // The list starts with the work that is furthest along; the board runs left to right.
-  const some = shownStatuses(), order = view.board ? some : [...some.filter((s) => !ends(s)).reverse(), ...some.filter(ends)]
+  const some = shownStatuses(), order = boarded() ? some : [...some.filter((s) => !ends(s)).reverse(), ...some.filter(ends)]
   return order.map((s) => [s.key, all.filter((i) => i.status === s.key)])
 }
 const shown = () => groups().flatMap(([, list]) => list)
@@ -959,9 +985,9 @@ function render() {
   if (rangeBase) for (const id of [...rangeBase]) if (!visibleIds.has(id)) rangeBase.delete(id)
   if (cursor && !visibleIds.has(cursor)) cursor = null
   if (anchor && !visibleIds.has(anchor)) anchor = null
-  box.className = view.board && listing() ? 'board' : ''
+  box.className = boarded() && listing() ? 'board' : ''
   if (!listing()) box.replaceChildren({ home: homePage, projects: projectsPage, views: viewsPage }[place.page](place.team && teamOf(place.team)))
-  else if (view.board) box.replaceChildren(...all.map(([s, list]) => {
+  else if (boarded()) box.replaceChildren(...all.map(([s, list]) => {
     const lane = h('section.lane', { 'aria-label': nameOf(s) }, heading(s, list), h('div', null, list.map(card)))
     dropZone(lane, s, list)
     return lane
@@ -1014,6 +1040,7 @@ function renderSelBar() {
     h('span.sel-n', null, list.length + ' selected'),
     h('button.x', { type: 'button', title: 'Clear selection (Esc)', 'aria-label': 'Clear selection', onclick: clearSelection }, '×'),
     h('span.sel-sep'),
+    ...(canReview(list) ? [btn('Accept', 'Accept (1)', accept), btn('Decline', 'Decline (2)', decline), h('span.sel-sep')] : []),
     btn('Status', 'Status (S)', chooseStatus),
     btn('Priority', 'Priority (P)', choosePriority),
     btn('Assignee', 'Assignee (A)', chooseAssignee),
@@ -1027,14 +1054,17 @@ function renderSelBar() {
 }
 function emptyState() {
   const t = place.team && teamOf(place.team), start = h('button.btn.main', { onclick: () => compose() }, 'New issue')
-  if (!ws.issues.length) return h('div.empty', null, h('p', null, 'Nothing tracked yet. Write down the first thing you need to do.'), start)
+  if (place.page === 'triage' && !ws.issues.some((i) => i.team === t.key && inTriage(i))) return h('div.empty', null, h('p', null, 'Nothing to review. Issues that people outside ' + t.name + ' create arrive here first.'))
+  if (place.page === 'triage') return h('div.empty', null, h('p', null, 'No issues here match.'), h('button.btn', { onclick: clearFilters }, 'Show everything in triage'))
+  const tracked = ws.issues.filter((i) => !inTriage(i))
+  if (!tracked.length) return h('div.empty', null, h('p', null, 'Nothing tracked yet. Write down the first thing you need to do.'), start)
   const p = place.page === 'project' && projectOf(place.id)
-  if ((t || p) && !ws.issues.some((i) => (!t || i.team === t.key) && (!p || i.project === p.name))) return h('div.empty', null, h('p', null, p && t ? t.name + ' has no issues in ' + p.name + ' yet.' : (p || t).name + ' has no issues yet.'), start)
+  if ((t || p) && !tracked.some((i) => (!t || i.team === t.key) && (!p || i.project === p.name))) return h('div.empty', null, h('p', null, p && t ? t.name + ' has no issues in ' + p.name + ' yet.' : (p || t).name + ' has no issues yet.'), start)
   if (t || p) return h('div.empty', null, h('p', null, 'No issues here match.'), h('button.btn', { onclick: clearFilters }, 'Show all issues of ' + (p || t).name))
   return h('div.empty', null, h('p', null, 'No issues match. Finished issues are hidden unless you show them.'), h('button.btn', { onclick: clearFilters }, 'Show everything'))
 }
 function clearFilters() {
-  if (place.page !== 'project') { const all = issuesOf(place.team); if (pathOf(all) !== pathOf(place)) go(all) }
+  if (place.page !== 'project' && place.page !== 'triage') { const all = issuesOf(place.team); if (pathOf(all) !== pathOf(place)) go(all) }
   Object.assign(view, BLANK, place.team ? {} : { show: 'all' }); query = ''
   if ($('search')) $('search').value = ''
   save(); render()
@@ -1056,13 +1086,14 @@ function renderBar() {
     h('button.btn', { onclick: manage }, 'Set up'),
     h('button.btn', { onclick: account, title: 'Your account and API keys' }, ws.me),
     h('button.btn.main', { onclick: () => compose(), title: 'New issue (C)' }, 'New issue'))
-  $('seg').hidden = !listing()
+  $('seg').hidden = !listing() || place.page === 'triage'
   $('seg').replaceChildren(...[['List', false], ['Board', true]].map(([name, on]) => h('button', { 'aria-pressed': String(view.board === on), onclick: () => setBoard(on) }, name)))
 }
 function setBoard(on) { view.board = on; save(); render() }
 
 function chooseStatuses() {
-  menu('Show which statuses? Then press Escape', ws.statuses.map((s) => ({ text: s.name, key: s.key, icon: track(s.key), on: view.status.includes(s.key) })), {
+  const used = (s) => !isTriage(s) || view.status.includes(s.key) || ws.teams.some((t) => t.triage && (!place.team || t.key === place.team))
+  menu('Show which statuses? Then press Escape', ws.statuses.filter(used).map((s) => ({ text: s.name, key: s.key, icon: track(s.key), on: view.status.includes(s.key) })), {
     multi: true, done: (all) => { view.status = all.filter((o) => o.on).map((o) => o.key); save(); renderFilters.force = true; render() },
   })
 }
@@ -1082,12 +1113,12 @@ function renderFilters() {
   const n = visible().length
   $('filters').replaceChildren(
     !place.team && ws.teams.length > 1 ? menu('team', 'Any team', ws.teams.map((t) => [t.key, t.name])) : '',
-    h('button.btn' + (view.status.length ? '.on' : ''), { onclick: chooseStatuses }, view.status.length > 1 ? view.status.length + ' statuses' : view.status.length ? nameOf(view.status[0]) : 'Any status'),
+    place.page === 'triage' ? '' : h('button.btn' + (view.status.length ? '.on' : ''), { onclick: chooseStatuses }, view.status.length > 1 ? view.status.length + ' statuses' : view.status.length ? nameOf(view.status[0]) : 'Any status'),
     place.page === 'project' ? '' : menu('project', 'Any project', [[NONE, 'No project'], ...names(ws.projects)]),
     menu('assignee', 'Anyone', [[NONE, 'Unassigned'], ...names(ws.users)]),
     menu('label', 'Any label', names(ws.labels)),
     menu('priority', 'Any priority', Object.entries(PRIORITY)),
-    view.board || place.team || place.page === 'project' || view.status.length ? '' : plain('show', 'Which issues', [['active', 'Unfinished only'], ['all', 'Include finished']]),
+    boarded() || place.team || place.page === 'project' || view.status.length ? '' : plain('show', 'Which issues', [['active', 'Unfinished only'], ['all', 'Include finished']]),
     plain('sort', 'Order', [['manual', 'My order'], ['priority', 'By priority'], ['updated', 'Recently changed'], ['due', 'By due date']]),
     h('span.count', null, n === 1 ? '1 issue' : n + ' issues'))
 }
@@ -1138,6 +1169,7 @@ function renderPanel() {
   panel.replaceChildren(...[
     h('div.phead', null, h('span.id', null, i.identifier), i.parent && h('button.count', { onclick: () => openIssue(i.parent) }, 'part of ' + i.parent), h('div.gap'),
       h('button.btn', { onclick: () => copy(i.identifier) }, 'Copy ID'), h('button.btn.danger', { onclick: () => remove(i) }, 'Delete'), h('button.btn', { onclick: () => closeIssue(), 'aria-label': 'Close issue' }, 'Close')),
+    inTriage(i) && reviewBox(i),
     titleBox(i),
     h('dl.props', null,
       prop('Status', [track(i.status), nameOf(i.status)], chooseStatus), prop('Priority', [prio(i.priority), PRIORITY[i.priority]], choosePriority),
@@ -1158,6 +1190,14 @@ function renderPanel() {
   }
   panel.scrollTop = same ? top : 0
   panel.querySelectorAll('textarea.title').forEach(grow)
+}
+/** What happens to an issue in triage is up to the team's members. Everybody else sees that it waits. */
+function reviewBox(i) {
+  const name = teamOf(i.team).name, made = detail.activity.find((a) => a.field === 'created')
+  if (!isMember(i.team)) return h('div.review', null, h('p', null, 'This waits in triage until a member of ' + name + ' reviews it.'))
+  const btn = (text, key, fn, cls = '') => h('button.btn' + cls, { title: text + ' (' + key + ')', onclick: () => fn([i]) }, text)
+  return h('div.review', null, h('p', null, (made && made.actor ? made.actor + ' sent this to ' : 'This was sent to ') + name + '. Accept it to add it to the team’s issues.'),
+    h('div.actions', null, btn('Accept', '1', accept, '.main'), btn('Decline', '2', decline), btn('Duplicate of…', '3', declineAsDuplicate)))
 }
 function grow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 2 + 'px' }
 function titleBox(i) {
@@ -1319,10 +1359,46 @@ function apply(t, changes) {
 }
 const suffix = (t) => Array.isArray(t) && t.length > 1 ? ' (' + t.length + ' issues)' : ''
 
+/** Only teams with triage can have issues in it. It comes last, so that it doesn't move the numbers of the others. */
+const statusesFor = (list) => [...ws.statuses.filter((s) => !isTriage(s)), ...(list.every((i) => teamOf(i.team).triage) ? ws.statuses.filter(isTriage) : [])]
 const chooseStatus = (t) => {
   const cur = shared(t, (i) => i.status)
-  menu('Set status' + suffix(t), ws.statuses.map((s, n) => ({ text: s.name, icon: track(s.key), on: cur === s.key, num: n < 9 ? String(n + 1) : '', run: () => apply(t, { status: s.key }) })), { nums: true })
+  menu('Set status' + suffix(t), statusesFor(asList(t)).map((s, n) => ({ text: s.name, icon: track(s.key), on: cur === s.key, num: n < 9 ? String(n + 1) : '', run: () => apply(t, { status: s.key }) })), { nums: true })
 }
+
+// ---- Triage: what a member does with an issue that waits ----
+
+const canReview = (list) => list.length > 0 && list.every((i) => inTriage(i) && isMember(i.team))
+/** A review happens completely or not at all, and fails if someone else was quicker. */
+const review = (list, status, more) => act(() => api('POST', 'issues/review', { issues: list.map((i) => i.identifier), status: status.key, ...more }))
+const accept = (list) => review(list, firstStatus())
+/** The status for issues that nobody will work on, or nothing if this ptrack has no such status. */
+function canceledStatus() {
+  const s = ws.statuses.find((x) => x.kind === 'canceled')
+  if (!s) toast('There is no canceled status. Add one under Set up, or delete the issue.')
+  return s
+}
+function decline(list) {
+  const s = canceledStatus(), many = list.length > 1
+  if (!s) return
+  const text = h('textarea', { placeholder: 'Say why, in a comment (optional)', 'aria-label': 'Why', rows: 3, onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); form.requestSubmit() } } })
+  let busy = false
+  const form = h('form.form', { onsubmit: async (e) => {
+    e.preventDefault()
+    if (busy) return
+    busy = true
+    // The text stays until it is saved.
+    if (await review(list, s, { comment: text.value })) el.close()
+    busy = false
+  } }, h('p.faint', null, 'This gives ' + (many ? 'them' : 'it') + ' the status ' + s.name + '.'), text, h('div.actions', null, h('button.btn.main', null, 'Decline'), h('button.btn', { type: 'button', onclick: () => el.close() }, 'Cancel')))
+  const el = dialog('', h('h2', null, 'Decline ' + (many ? list.length + ' issues' : list[0].identifier)), form)
+  text.focus()
+}
+function declineAsDuplicate([i]) {
+  const s = canceledStatus()
+  if (s) menu(i.identifier + ' is a duplicate of…', issueOptions(i, (id) => review([i], s, { duplicate_of: id })))
+}
+
 const choosePriority = (t) => {
   const cur = shared(t, (i) => i.priority)
   menu('Set priority' + suffix(t), Object.entries(PRIORITY).map(([v, text], n) => ({ text, icon: prio(v), on: cur === v, num: String(n), run: () => apply(t, { priority: v }) })), { nums: true })
@@ -1438,11 +1514,17 @@ function openCtx(e, clicked) {
   })
 
   const items = [
+    ...(canReview(getTargets()) ? [
+      { label: 'Accept', icon: IC.triage, shortcut: '1', run: () => accept(getTargets()) },
+      { label: 'Decline', icon: IC.del, shortcut: '2', run: () => decline(getTargets()) },
+      ...(multi ? [] : [{ label: 'Duplicate of…', icon: IC.copy, shortcut: '3', run: () => declineAsDuplicate(getTargets()) }]),
+      { sep: true },
+    ] : []),
     { key: 's', label: 'Status', icon: IC.status, shortcut: 'S', sub: () => ({
       placeholder: 'Change status…', nums: true,
       options: () => {
         const list = getTargets(), cur = shared(list, (i) => i.status)
-        return ws.statuses.map((s, n) => ({ text: s.name, icon: track(s.key), mark: cur === s.key ? '✓' : '', num: n < 9 ? String(n + 1) : '', run: () => apply(list, { status: s.key }) }))
+        return statusesFor(list).map((s, n) => ({ text: s.name, icon: track(s.key), mark: cur === s.key ? '✓' : '', num: n < 9 ? String(n + 1) : '', run: () => apply(list, { status: s.key }) }))
       },
     }) },
     { key: 'p', label: 'Priority', icon: IC.priority, shortcut: 'P', sub: () => ({
@@ -1520,9 +1602,9 @@ function openCtx(e, clicked) {
       },
     }) },
     { sep: true },
-    { label: multi ? 'Copy ' + targetIds.length + ' IDs' : 'Copy ID', icon: IC.copy, run: () => copyIds(getTargets()) },
+    { label: multi ? 'Copy ' + targetIds.length + ' IDs' : 'Copy ID', icon: IC.copy, does: 'copy', run: () => copyIds(getTargets()) },
     { sep: true },
-    { label: multi ? 'Delete ' + targetIds.length + ' issues' : 'Delete', icon: IC.del, shortcut: '⌘⌫', danger: true, run: () => remove(getTargets()) },
+    { label: multi ? 'Delete ' + targetIds.length + ' issues' : 'Delete', icon: IC.del, does: 'delete', shortcut: '⌘⌫', danger: true, run: () => remove(getTargets()) },
   ]
 
   const menuEl = h('div.ctx', { role: 'menu', tabindex: -1 })
@@ -1689,8 +1771,8 @@ function openCtx(e, clicked) {
       if (!targetIds.length) { closeCtx(); return }
       if (headEl) headEl.textContent = targetIds.length + ' selected'
       for (const a of actItems) {
-        if (a.item.icon === IC.copy) a.el.querySelector('.ctx-lbl').textContent = targetIds.length > 1 ? 'Copy ' + targetIds.length + ' IDs' : 'Copy ID'
-        if (a.item.icon === IC.del) a.el.querySelector('.ctx-lbl').textContent = targetIds.length > 1 ? 'Delete ' + targetIds.length + ' issues' : 'Delete'
+        if (a.item.does === 'copy') a.el.querySelector('.ctx-lbl').textContent = targetIds.length > 1 ? 'Copy ' + targetIds.length + ' IDs' : 'Copy ID'
+        if (a.item.does === 'delete') a.el.querySelector('.ctx-lbl').textContent = targetIds.length > 1 ? 'Delete ' + targetIds.length + ' issues' : 'Delete'
       }
       if (redrawSub) redrawSub()
     },
@@ -1711,17 +1793,23 @@ function compose(start = {}) {
   // A new issue fits the list it is made from, or it would be hidden there.
   const f = listing() ? view : BLANK, own = (key) => (f[key] && f[key] !== NONE ? f[key] : null)
   const inside = place.page === 'project' && projectOf(place.id)
-  const usual = ws.statuses.find((s) => s.kind === 'unstarted'), some = listing() ? shownStatuses() : []
+  const usual = firstStatus(), some = listing() ? shownStatuses() : []
   const d = Object.assign({ team: place.team || f.team || (inside && inside.teams[0]) || ws.teams[0].key, status: (some.includes(usual) || !some.length ? usual : some[0]).key, priority: f.priority || 'none', assignee: own('assignee'), project: inside ? inside.name : own('project'), labels: f.label ? [f.label] : [], parent: null, estimate: null, due_date: null }, start)
   d.set = (changes) => { Object.assign(d, changes); draw() }
+  const note = h('p.faint')
   const title = h('input.big', { placeholder: 'What needs doing?', 'aria-label': 'Title', maxlength: 500, required: true })
   const text = h('textarea', { placeholder: 'Details, in Markdown', 'aria-label': 'Description', rows: 5, onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); form.requestSubmit() } } })
   const picks = h('div.picks')
   const btn = (kids, fn) => h('button.btn', { type: 'button', onclick: () => fn(d) }, kids)
   function draw() {
+    const t = teamOf(d.team), wait = isReviewed(d.team)
+    if (isTriage(statusOf(d.status)) && !t.triage) d.status = usual.key
+    note.hidden = !wait
+    note.textContent = 'You aren’t a member of ' + t.name + ', so its members review this first.'
     picks.replaceChildren(
       ws.teams.length > 1 ? btn(d.team, () => menu('Choose a team', ws.teams.map((t) => ({ text: t.name, hint: t.key, on: t.key === d.team, run: () => d.set({ team: t.key }) })))) : '',
-      btn([track(d.status), nameOf(d.status)], chooseStatus), btn([prio(d.priority), PRIORITY[d.priority]], choosePriority), btn([who(d.assignee), d.assignee || 'Assignee'], chooseAssignee),
+      wait ? h('button.btn', { type: 'button', disabled: true }, ws.statuses.filter(isTriage).map((s) => [track(s.key), s.name])) : btn([track(d.status), nameOf(d.status)], chooseStatus),
+      btn([prio(d.priority), PRIORITY[d.priority]], choosePriority), btn([who(d.assignee), d.assignee || 'Assignee'], chooseAssignee),
       btn(d.labels.length ? d.labels.map(tag) : 'Labels', chooseLabels), btn(d.project || 'Project', chooseProject), btn(d.parent ? 'Part of ' + d.parent : 'Parent', chooseParent),
       btn(d.estimate === null ? 'Estimate' : d.estimate + ' points', chooseEstimate), btn(d.due_date || 'Due date', chooseDue))
   }
@@ -1734,11 +1822,22 @@ function compose(start = {}) {
     let made
     const ok = await act(async () => { made = await api('POST', 'issues', { ...fields, title: title.value, description: text.value }) })
     busy = false
-    if (ok) { el.close(); cursor = made.identifier; render(); toast('Created ' + made.identifier) }
-  } }, title, text, picks, h('div.actions', null, h('button.btn.main', null, 'Create issue'), h('button.btn', { type: 'button', onclick: () => el.close() }, 'Cancel'), takeImages(text)))
+    if (ok) { el.close(); cursor = made.identifier; render(); toast('Created ' + made.identifier + (inTriage(made) ? ', which now waits in triage' : '')) }
+  } }, title, text, picks, note, h('div.actions', null, h('button.btn.main', null, 'Create issue'), h('button.btn', { type: 'button', onclick: () => el.close() }, 'Cancel'), takeImages(text)))
   draw()
   const el = dialog('', h('h2', null, d.parent ? 'New sub-issue of ' + d.parent : 'New issue'), form)
   title.focus()
+}
+
+function chooseMembers(t, change) {
+  menu('Members of ' + t.name + ', then press Escape', ws.users.map((u) => ({ text: u.name, icon: who(u.name), on: t.members.includes(u.name) })), {
+    multi: true,
+    done: (all) => {
+      const changed = (on) => all.filter((o) => o.on === on && t.members.includes(o.text) !== on).map((o) => o.text)
+      const add_members = changed(true), remove_members = changed(false)
+      if (add_members.length || remove_members.length) change(() => api('PATCH', 'teams/' + t.id, { add_members, remove_members }))
+    },
+  })
 }
 
 function manage() {
@@ -1750,8 +1849,11 @@ function manage() {
     const views = (x) => ws.views.filter((v) => keyed ? v.team === x.key : v.filters[field] === x.name).length
     const input = h('input', { placeholder: 'Add a ' + name.toLowerCase(), 'aria-label': name + ' name', required: true, maxlength: 80 })
     const key = keyed && h('input.key', { placeholder: 'KEY', 'aria-label': 'Team key', required: true, maxlength: 6, pattern: '[A-Za-z]{1,6}', title: '1 to 6 letters' })
-    return h('section', null, h('h3', null, { Team: 'Teams', Person: 'People', Project: 'Projects', Label: 'Labels' }[name]),
+    return h('section' + (keyed ? '.wide' : ''), null, h('h3', null, { Team: 'Teams', Person: 'People', Project: 'Projects', Label: 'Labels' }[name]),
+      keyed && h('p.faint', null, 'With triage, issues from people who aren’t members of the team wait until a member accepts them.'),
       list.map((x) => h('div.link', null, x.color ? h('span.tag', { color: x.color }, x.name) : h('span', null, x.key + ' ' + x.name), h('span.count', null, String(x.issues)), h('div.gap'),
+        keyed && [h('label.tick', null, h('input', { type: 'checkbox', checked: x.triage, 'aria-label': 'Triage in ' + x.name, onchange: (e) => change(() => api('PATCH', path + '/' + x.id, { triage: e.target.checked })) }), 'Triage'),
+          h('button.x.folk', { title: x.members.join(', '), 'aria-label': 'Choose the members of ' + x.name, onclick: () => chooseMembers(x, change) }, x.members.length === 1 ? '1 member' : x.members.length + ' members')],
         h('button.x', { onclick: () => { const to = prompt('Rename ' + x.name + ' to:', x.name); if (to && to !== x.name) change(() => api('PATCH', path + '/' + x.id, { name: to })) } }, 'Rename'),
         h('button.x', { onclick: () => { if (confirm('Delete ' + x.name + '?' + (x.issues && x.color ? ' It will be removed from ' + x.issues + ' issue(s).' : '') + (keyed ? (views(x) ? ' Its ' + views(x) + ' saved view(s) will be deleted too.' : '') : losing(views(x))))) change(() => api('DELETE', path + '/' + x.id)) } }, 'Delete'))),
       h('form', { onsubmit: (e) => { e.preventDefault(); change(() => api('POST', path, keyed ? { key: key.value, name: input.value } : { name: input.value })) } }, key, input, h('button.btn', null, 'Add')))
@@ -1764,13 +1866,16 @@ function manage() {
     const drop = (s, to) => change(() => api('DELETE', 'statuses/' + s.id + (to ? '?move_to=' + encodeURIComponent(to) : '')))
     const line = (s) => {
       const same = ws.statuses.filter((x) => x.kind === s.kind), n = same.indexOf(s)
+      const rename = h('button.x', { onclick: () => { const to = prompt('Rename ' + s.name + ' to:', s.name); if (to && to !== s.name) set(s, { name: to }) } }, 'Rename')
+      // Every ptrack has exactly one of these, for the teams that use triage.
+      if (isTriage(s)) return h('div.link', null, track(s.key), h('span', null, s.name), h('span.count', null, String(s.issues)), h('div.gap'), h('span.count', null, 'For teams with triage'), rename)
       return h('div.link', null, track(s.key), h('span', null, s.name), h('span.count', null, String(s.issues)), h('div.gap'),
         kinds(s.kind, { 'aria-label': 'Kind of ' + s.name, onchange: (e) => set(s, { kind: e.target.value }) }),
         h('button.x', { disabled: n === 0, 'aria-label': 'Move ' + s.name + ' up', title: 'Move up', onclick: () => set(s, { position: n - 1 }) }, '↑'),
         h('button.x', { disabled: n === same.length - 1, 'aria-label': 'Move ' + s.name + ' down', title: 'Move down', onclick: () => set(s, { position: n + 1 }) }, '↓'),
-        h('button.x', { onclick: () => { const to = prompt('Rename ' + s.name + ' to:', s.name); if (to && to !== s.name) set(s, { name: to }) } }, 'Rename'),
+        rename,
         h('button.x', { onclick: () => {
-          if (s.issues) menu('Move its ' + s.issues + ' issue(s) to…', ws.statuses.filter((x) => x.key !== s.key).map((x) => ({ text: x.name, icon: track(x.key), run: () => drop(s, x.key) })))
+          if (s.issues) menu('Move its ' + s.issues + ' issue(s) to…', ws.statuses.filter((x) => x.key !== s.key && !isTriage(x)).map((x) => ({ text: x.name, icon: track(x.key), run: () => drop(s, x.key) })))
           else if (confirm('Delete ' + s.name + '?' + losing(ws.views.filter((v) => v.filters.status.join() === s.key).length))) drop(s)
         } }, 'Delete'))
     }
@@ -1867,6 +1972,7 @@ const KEYS = [
   ['Enter', 'Open issue'], ['Esc', 'Clear selection / Close'],
   ['S', 'Status'], ['P', 'Priority'],
   ['A', 'Assignee'], ['L', 'Labels'],
+  ['1 / 2', 'Accept / decline in triage'], ['3', 'Duplicate in triage'],
   ['⇧P', 'Project'], ['⇧D', 'Due date'],
   ['⇧E', 'Estimate'], ['⌘⌫', 'Delete'],
   ['B', 'Switch list and board'], ['⌘K / Ctrl K', 'Commands'],
@@ -1876,6 +1982,7 @@ const help = () => dialog('', h('h2', null, 'Keyboard shortcuts'), h('div.keys',
 function commands() {
   const list = targets(), multi = list.length > 1, whoText = multi ? list.length + ' issues' : list.length === 1 ? list[0].identifier : ''
   const on = list.length ? [
+    ...(canReview(list) ? [['Accept ', accept, '1'], ['Decline ', decline, '2'], ...(multi ? [] : [['Mark as a duplicate: ', declineAsDuplicate, '3']])] : []),
     ['Set status of ', chooseStatus, 'S'], ['Set priority of ', choosePriority, 'P'],
     ['Assign ', chooseAssignee, 'A'], ['Label ', chooseLabels, 'L'],
     ['Set project of ', chooseProject, '⇧P'], ['Set due date of ', chooseDue, '⇧D'],
@@ -1885,8 +1992,9 @@ function commands() {
     ['Delete ', remove, '⌘⌫'],
   ].map(([t, fn, hint]) => ({ text: t + whoText, hint, run: () => fn(list) })) : []
   const selCmds = selected.size ? [{ text: 'Clear selection', hint: 'Esc', run: clearSelection }] : []
-  menu('Type a command or find an issue', [...on, ...selCmds, { text: 'New issue', hint: 'C', run: () => compose() }, { text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }, { text: 'Clear filters and show everything', run: clearFilters },
+  menu('Type a command or find an issue', [...on, ...selCmds, { text: 'New issue', hint: 'C', run: () => compose() }, ...(place.page === 'triage' ? [] : [{ text: view.board ? 'Show as list' : 'Show as board', hint: 'B', run: () => setBoard(!view.board) }]), { text: 'Clear filters and show everything', run: clearFilters },
     { text: 'Go to all issues', run: () => go({ page: 'issues' }) }, { text: 'Go to all projects', run: () => go({ page: 'projects' }) }, ...ws.teams.map((t) => ({ text: 'Go to ' + t.name, hint: t.key, icon: teamMark(t), run: () => go(issuesOf(t.key)) })),
+    ...ws.teams.filter((t) => t.triage).map((t) => ({ text: 'Go to triage of ' + t.name, hint: t.key, icon: teamMark(t), run: () => go({ page: 'triage', team: t.key }) })),
     { text: 'Set up teams, statuses, people, projects and labels', run: manage }, { text: 'Your account and API keys', run: account }, { text: 'Sign out', run: signOut }, { text: 'Keyboard shortcuts', hint: '?', run: help },
     ...ws.issues.map((o) => ({ text: o.identifier + ' ' + o.title, icon: track(o.status), run: () => openIssue(o.identifier) }))])
 }
@@ -1937,9 +2045,10 @@ addEventListener('keydown', (e) => {
     c: () => compose(), '/': () => $('search').focus(),
     j: () => move(1), ArrowDown: () => move(1), k: () => move(-1), ArrowUp: () => move(-1),
     x: () => { const id = cursor || (list[0] && list[0].identifier); if (id) toggleSelect(id, false) },
-    b: () => setBoard(!view.board), '?': help,
+    b: () => place.page !== 'triage' && setBoard(!view.board), '?': help,
     s: () => t.length && chooseStatus(t), p: () => t.length && choosePriority(t),
     a: () => t.length && chooseAssignee(t), l: () => t.length && chooseLabels(t),
+    1: () => canReview(t) && accept(t), 2: () => canReview(t) && decline(t), 3: () => t.length === 1 && canReview(t) && declineAsDuplicate(t),
   }
   if (e.key === 'Enter' && cursor && issue(cursor) && !e.target.closest('button, a, [role=button]')) { e.preventDefault(); openIssue(cursor); return }
   const run = keys[e.key]

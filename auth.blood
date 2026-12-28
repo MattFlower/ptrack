@@ -304,11 +304,11 @@ pub fn revoke_key(caller: Caller, id: i64) needs { sql.Db } fails { Error } {
     if change_in(sql"DELETE FROM api_keys WHERE id = $id AND account_id = $account")? == 0 { fail not_found("That key no longer exists.") }
 }
 
-/// The name that goes on comments and history.
-pub fn Caller.actor(c: Caller) -> str {
+/// An API key acts for the person it belongs to.
+pub fn Caller.actor(c: Caller) -> Actor {
     match c {
-        .Nobody => "",
-        .Person { name, .. } => name.clone(),
-        .Key { name, key_name, .. } => "$name ($key_name)",
+        .Nobody => Actor.program(""),
+        .Person { name, .. } => Actor.of(name),
+        .Key { name, key_name, .. } => Actor { name: "$name ($key_name)", person: .Some(name.clone()) },
     }
 }

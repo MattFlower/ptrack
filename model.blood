@@ -9,7 +9,7 @@ pub enum Error {
     Conflict { message: str }
     /// The caller isn't signed in, or may not do this.
     Denied { message: str }
-    /// The API key isn't allowed to do this.
+    /// The caller is known, but isn't allowed to do this.
     Forbidden { message: str }
     Storage { message: str }
 }
@@ -63,6 +63,20 @@ pub struct Comment {
     pub updated_at: str
 }
 
+/// Who does something. The name goes on comments and history, and may be anything that a program
+/// calls itself. Only `person` says whose rights it has.
+@derive(Eq, Show)
+pub struct Actor {
+    pub name: str
+    pub person: Option<str>
+}
+
+/// A person, under their own name.
+pub fn Actor.of(name: str) -> Actor { Actor { name: name.clone(), person: .Some(name.clone()) } }
+
+/// A program with nobody behind it.
+pub fn Actor.program(name: str) -> Actor { Actor { name: name.clone(), person: .None } }
+
 /// A change to one field of an issue.
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct Activity {
@@ -98,8 +112,9 @@ pub struct IssueDetail {
     pub activity: Vec<Activity>
 }
 
-@derive(sql.Row, std.Json, Eq, Show)
-pub struct Team { pub id: i64, pub key: str, pub name: str, pub issues: i64 }
+/// A team and the names of its members. With `triage`, issues from other people wait for a review.
+@derive(std.Json, Eq, Show)
+pub struct Team { pub id: i64, pub key: str, pub name: str, pub issues: i64, pub triage: bool, pub members: Vec<str> }
 
 /// A project and the keys of its teams: those it was added to and those with issues in it. The
 /// page uses `uid` in addresses, because `id` may go to another project after this one is deleted.
@@ -181,5 +196,7 @@ pub struct IssueFilter {
     pub project: Option<str> = .None
     pub label: Option<str> = .None
     pub parent: Option<str> = .None
+    /// Also list issues in triage. Without this, only a filter by their status finds them.
+    pub include_triage: bool = false
     pub limit: Option<i64> = .None
 }

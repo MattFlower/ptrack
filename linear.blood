@@ -217,16 +217,26 @@ pub struct ImportSummary {
     pub statuses: Vec<str> = []
 }
 
-/// Finds the status with the same name as Linear's, or adds it.
+/// Finds the status with the same name as Linear's, or adds it. Triage is the same thing in both,
+/// whatever it is called.
 priv fn ensure_status_in(state: LinearState, mut added: Vec<str>) -> str needs { sql.Db } fails { Error } {
+    let triage = triage_status_in()?
+    if state.kind == "triage" { return triage }
     let kind = match state.kind {
-        "triage" | "backlog" => "backlog",
+        "backlog" => "backlog",
         "canceled" | "duplicate" => "canceled",
         "started" | "completed" => state.kind.clone(),
         _ => "unstarted",
     }
     let name = tidy(state.name, MAX_NAME, kind)
     if status_key(name).is_empty() { name = kind.clone() }
+    let base = name.clone()
+    let tries: i64 = 0
+    while status_key(name) == triage {
+        tries += 1
+        let ending = if tries == 1 { " $kind" } else { " $kind $tries" }
+        name = "${tidy(base, MAX_NAME - ending.len(), kind)}$ending"
+    }
     let key = status_key(name)
     for s in list_statuses()? { if s.key == key { return key } }
     let made = insert_status_in(name, kind)?
@@ -472,6 +482,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
 
     // Linear id to ptrack id, for issues made now and by earlier runs.
     let known = imported_in()?
+    let last_team = sql"SELECT COALESCE(MAX(id), 0) FROM teams".scalar<i64>() catch { e => fail storage(e) }
     let fresh: Set<str> = Set.new()
     let clashes: Vec<str> = []
 
@@ -485,6 +496,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         if used > 0 { clashes.push("${team.key}-$number"); continue }
 
         let status = ensure_status_in(i.state, mut out.statuses)?
+        if i.state.kind == "triage" { run_in(sql"UPDATE teams SET triage = 1 WHERE id = $team_id")? }
         let text = (i.description ?? "").clone()
         if attached.get_cloned(i.id) is .Some(list) { text = "${text.trim()}\n\n**Links from Linear**\n\n$list".trim() }
         let id = insert_linear_issue_in(i, team_id, number, status, text, people, projects)?
@@ -545,6 +557,8 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         run_in(sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at, uid) VALUES($id, $author, $body, $created, $edited, ${sql.frag(NEW_UID)})")?
         out.comments += 1
     }
+    // Linear's lists of members aren't read, so everyone belongs to the teams that are new here.
+    run_in(sql"INSERT OR IGNORE INTO team_members(team_id, user_id) SELECT t.id, u.id FROM teams t CROSS JOIN users u WHERE t.id > $last_team")?
     // This comes last, when every issue that a text may mention exists.
     rewrite_texts_in(copies)?
     run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?

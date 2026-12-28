@@ -14,7 +14,7 @@ priv const MAX_METADATA: u64 = 50_000
 priv const PRIORITY_LABELS: [str; 5] = ["No priority", "Urgent", "High", "Medium", "Low"]
 
 @derive(sql.Row)
-priv struct TeamRec { id: i64, uid: str, key: str, name: str, issues: i64 }
+priv struct TeamRec { id: i64, uid: str, key: str, name: str, triage: bool, issues: i64 }
 @derive(sql.Row)
 priv struct NamedRec { id: i64, uid: str, name: str, color: str }
 @derive(sql.Row)
@@ -191,7 +191,7 @@ priv fn Api.run(mut a: Api, mutation: bool, plans: [Plan], mut at: str) -> std.j
 
 /// Reads the short lists that nearly every answer needs.
 priv fn Api.load_in(mut a: Api) needs { sql.Db } fails { Error } {
-    let teams = sql"SELECT id, uid, key, name, (SELECT count(*) FROM issues i WHERE i.team_id = teams.id) AS issues FROM teams ORDER BY id".query_as<TeamRec>() catch { e => fail storage(e) }
+    let teams = sql"SELECT id, uid, key, name, triage, (SELECT count(*) FROM issues i WHERE i.team_id = teams.id) AS issues FROM teams ORDER BY id".query_as<TeamRec>() catch { e => fail storage(e) }
     a.teams = []
     for t in teams { if a.access.teams is .None || (a.access.teams ?? []).contains(t.id) { a.teams.push(t.clone()) } }
     a.users = sql"SELECT id, uid, name, color FROM users ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
@@ -201,12 +201,14 @@ priv fn Api.load_in(mut a: Api) needs { sql.Db } fails { Error } {
     a.states = []
     let order = list_statuses()?
     for t in a.teams {
+        // Triage comes first, at -1, so that a team can start using it without moving the others.
         for i in 0..order.len() {
+            if order[i].kind == "triage" && !t.triage { continue }
             for s in ids {
                 if s.id != order[i].id { continue }
                 let h = std.enc.hex_str(std.crypto.sha256("${t.uid}/${s.uid}"))
                 let uid = "${h[..8]}-${h[8..12]}-5${h[13..16]}-a${h[17..20]}-${h[20..32]}"
-                a.states.push(StateRec { uid, team: t.id, key: s.key.clone(), name: s.name.clone(), kind: s.kind.clone(), place: i.to_i64(), rank: "${sortable(t.id)}/${kind_rank(s.kind)}/${sortable(s.position)}/${sortable(s.id)}" })
+                a.states.push(StateRec { uid, team: t.id, key: s.key.clone(), name: s.name.clone(), kind: s.kind.clone(), place: i.to_i64() - 1, rank: "${sortable(t.id)}/${kind_rank(s.kind)}/${sortable(s.position)}/${sortable(s.id)}" })
             }
         }
     }
@@ -254,8 +256,9 @@ priv fn Node.date(n: Node, changed: bool) -> Option<str> {
 /// A number that sorts correctly as text.
 priv fn sortable(n: i64) -> str { "${1_000_000_000_000 + n}" }
 
-/// The order of the kinds of statuses in `list_statuses`.
-priv fn kind_rank(kind: str) -> u64 { match kind { "backlog" => 0, "unstarted" => 1, "started" => 2, "completed" => 3, _ => 4 } }
+/// The order of the kinds of statuses in `list_statuses`, as text. Programs keep cursors that these
+/// are part of, so they can't change. "-" sorts before every digit.
+priv fn kind_rank(kind: str) -> str { match kind { "triage" => "-", "backlog" => "0", "unstarted" => "1", "started" => "2", "completed" => "3", _ => "4" } }
 
 /// Where something without dates belongs in a list. It depends on nothing else in the list.
 priv fn Node.place(n: Node) -> str {
@@ -362,6 +365,7 @@ priv fn decimal(x: f64) -> std.json.Value { std.json.decode<std.json.Value>(std.
 
 priv fn state_color(kind: str) -> str {
     match kind {
+        "triage" => "#c07a16",
         "backlog" => "#8a7a5c",
         "unstarted" => "#9a958c",
         "started" => "#b7892b",
@@ -402,6 +406,7 @@ priv fn Api.scalar(mut a: Api, node: Node, name: str) -> std.json.Value needs { 
             "key" => text_value(it.key),
             "name" | "displayName" => text_value(it.name),
             "issueCount" => number(it.issues),
+            "triageEnabled" => .Bool { value: it.triage },
             _ => .Null,
         },
         .State { it } => match name {
@@ -556,7 +561,8 @@ priv fn Api.issue_node(mut a: Api, id: i64) -> Option<Node> needs { sql.Db } fai
 priv fn Api.one(mut a: Api, node: Node, name: str) -> Option<Node> needs { sql.Db } fails { Error } {
     match node {
         .Team { it } => {
-            for s in a.states { if s.team == it.id && s.kind == "unstarted" { return .Some(.State { it: s.clone() }) } }
+            let kind = if name == "triageIssueState" { "triage" } else { "unstarted" }
+            for s in a.states { if s.team == it.id && s.kind == kind { return .Some(.State { it: s.clone() }) } }
             .None
         }
         .User { .. } => .Some(.Organization),
@@ -598,7 +604,7 @@ priv fn Api.many(mut a: Api, node: Node, name: str) -> Vec<Node> needs { sql.Db 
         .Team { it } => match name {
             "states" => a.state_nodes(.Some(it.id)),
             "labels" => a.label_nodes(),
-            "members" => a.user_nodes(),
+            "members" => a.member_nodes(it.id)?,
             _ => { let id = it.id; a.issues_where(sql"i.team_id = $id")? }
         },
         .State { it } => { let (team, key) = (it.team, it.key.clone()); a.issues_where(sql"i.team_id = $team AND i.status = $key")? }
@@ -640,6 +646,11 @@ priv fn Api.state_nodes(a: Api, team: Option<i64>) -> Vec<Node> {
 }
 priv fn Api.label_nodes(a: Api) -> Vec<Node> { [Node.Label { it: l.clone() } for l in a.labels] }
 priv fn Api.user_nodes(a: Api) -> Vec<Node> { [Node.User { it: u.clone() } for u in a.users] }
+priv fn Api.member_nodes(mut a: Api, team: i64) -> Vec<Node> needs { sql.Db } fails { Error } {
+    a.spend(5)?
+    let rows = sql"SELECT user_id AS n FROM team_members WHERE team_id = $team".query_as<NumberRow>() catch { e => fail storage(e) }
+    [Node.User { it: u.clone() } for u in a.users if rows.any({ r => r.n == u.id })]
+}
 
 // ---- Reading issues and what hangs on them ----
 
@@ -999,11 +1010,12 @@ priv fn newest_in(table: str) -> i64 needs { sql.Db } fails { Error } {
     sql"SELECT max(id) FROM ${sql.ident(table)}".scalar<i64>() catch { e => fail storage(e) }
 }
 
-/// The name that goes on what this request writes.
-priv fn Api.author(a: Api, input: std.json.Value) -> str fails { Error } {
+/// Who this request writes as. A name in `createAsUser` is only what the program says, so it has
+/// nobody's rights.
+priv fn Api.author(a: Api, input: std.json.Value) -> Actor fails { Error } {
     match given_text(input, "createAsUser") {
-        .Some(name) => "${clean("createAsUser", name, MAX_NAME)?} (via ${a.key_name})",
-        .None => "${a.me} (${a.key_name})",
+        .Some(name) => Actor.program("${clean("createAsUser", name, MAX_NAME)?} (via ${a.key_name})"),
+        .None => Actor { name: "${a.me} (${a.key_name})", person: .Some(a.me.clone()) },
     }
 }
 
@@ -1055,7 +1067,7 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
         "commentCreate" => {
             let it = a.find_issue(given_text(input, "issueId") ?? fail invalid("\"issueId\" is missing. ptrack has comments on issues only."))?
             let uid = own_id(input)?
-            let row = add_comment_in(a.author(input)?, a.identifier(it), given_text(input, "body") ?? "")?.id
+            let row = add_comment_in(a.author(input)?.name, a.identifier(it), given_text(input, "body") ?? "")?.id
             set_uid_in("comments", row, uid)?
             made = a.comments_where(sql"c.id = $row")?
         }
@@ -1080,12 +1092,12 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
             let it = a.find_attachment(id)?
             let metadata = if given(input, "metadata") is .Some(v) && v is .Object { .. } { std.text.show(v) } else { it.metadata.clone() }
             let subtitle = if given(input, "subtitle") is .Some(_) { given_text(input, "subtitle") } else { it.subtitle.clone() }
-            let row = attach_in(it.issue_id, a.author(.Null)?, it.url, given_text(input, "title"), subtitle, metadata, false)?.0
+            let row = attach_in(it.issue_id, a.author(.Null)?.name, it.url, given_text(input, "title"), subtitle, metadata, false)?.0
             made = a.attachments_where(sql"a.id = $row")?
         }
         "attachmentDelete" => {
             let it = a.find_attachment(id)?
-            remove_attachment_in(it.id, a.author(.Null)?)?
+            remove_attachment_in(it.id, a.author(.Null)?.name)?
             gone = it.uid.clone()
         }
         "issueRelationCreate" => {
@@ -1093,7 +1105,7 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
             let to = a.find_issue(given_text(input, "relatedIssueId") ?? "")?
             let kind = given_text(input, "type") ?? ""
             let uid = own_id(input)?
-            add_relation_in(a.author(.Null)?, a.identifier(from), if kind == "duplicate" { "duplicate_of" } else { kind }, a.identifier(to))?
+            add_relation_in(a.author(.Null)?.name, a.identifier(from), if kind == "duplicate" { "duplicate_of" } else { kind }, a.identifier(to))?
             let row = newest_in("relations")?
             set_uid_in("relations", row, uid)?
             made = a.relations_where(sql"r.id = $row")?
@@ -1182,7 +1194,7 @@ priv fn Api.attach_in(mut a: Api, input: std.json.Value, keep: bool) -> Node nee
     let metadata = std.text.show(given(input, "metadata") ?? std.json.object().finish())
     if metadata == "null" { metadata = "{}" }
     let uid = own_id(input)?
-    let (row, fresh) = attach_in(it.id, a.author(input)?, given_text(input, "url") ?? "", given_text(input, "title"), given_text(input, "subtitle"), metadata, keep)?
+    let (row, fresh) = attach_in(it.id, a.author(input)?.name, given_text(input, "url") ?? "", given_text(input, "title"), given_text(input, "subtitle"), metadata, keep)?
     // The id of an attachment never changes, not even when a program sends it again with another.
     if fresh { set_uid_in("attachments", row, uid)? }
     for n in a.attachments_where(sql"a.id = $row")? { return n.clone() }
