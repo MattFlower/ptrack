@@ -575,12 +575,18 @@ function waiting(text) {
   toast('An image is still uploading. Try again in a moment.')
   return true
 }
-/** Lets a text box take images that are pasted or dropped, and returns a button to pick some. */
-function takeImages(box) {
-  // Drawing the panel again replaces the box, so find the one on screen now.
-  const now = () => box.isConnected || !box.dataset.field ? box : $('panel').querySelector('[data-field="' + box.dataset.field + '"]')
+/** Lets a text box take images that are pasted or dropped, and returns a button to pick some. In the panel the text is that of `draft`. */
+function takeImages(box, draft) {
+  const mine = drafts
+  // Drawing the panel again replaces the box, so find the one on screen now. There is none while another issue shows.
+  const now = () => box.isConnected || !box.dataset.field ? box : drafts === mine ? $('panel').querySelector('[data-field="' + box.dataset.field + '"]') : null
   const put = (el, text, from, to, select) => { el.setRangeText(text, from, to, select); el.dispatchEvent(new Event('input')) }
-  const swap = (mark, text) => { const el = now(), at = el ? el.value.indexOf(mark) : -1; if (at >= 0) put(el, text, at, at + mark.length, 'preserve') }
+  const swap = (mark, text) => {
+    const el = now(), at = el ? el.value.indexOf(mark) : -1
+    if (at >= 0) put(el, text, at, at + mark.length, 'preserve')
+    // Its issue isn't open any more, but the text is kept for when it is.
+    else if (draft) draft.text = draft.text.replace(mark, () => text)
+  }
   const add = async (file) => {
     if (!IMAGE_TYPES.includes(file.type)) { toast('ptrack can show PNG, JPEG, GIF and WebP images.'); return }
     if (file.size > 20971520) { toast(file.name + ' is too big. The limit is 20 MB.'); return }
@@ -1245,6 +1251,23 @@ function turnOn() {
   if (held && document.activeElement === document.body) held.focus({ preventScroll: true })
 }
 
+/**
+ * The drafts of every issue that was open, until ptrack is loaded again. They are found by when it was created
+ * too, because a team that is deleted and added again starts over with the same identifiers.
+ */
+const kept = {}
+/**
+ * The drafts of an issue that opens: what was typed there before and neither saved nor cancelled. Each one
+ * has its `text` and what that was `from`, so an editor in which nothing was changed is closed by now.
+ * A title is only a string. It is saved when it loses the focus, so one that wasn't is dropped.
+ */
+function draftsOf(i) {
+  const all = kept[i.identifier + ' ' + i.created_at] ??= {}
+  delete all.title
+  for (const [key, draft] of Object.entries(all)) if (draft.text === draft.from) delete all[key]
+  return all
+}
+
 /** Rebuilding the panel would drop text being typed, so drafts are kept and focus is restored. */
 function renderPanel() {
   const panel = $('panel')
@@ -1262,7 +1285,7 @@ function renderPanel() {
   panel.hidden = !detail
   if (!detail) { panel.replaceChildren(); panel.dataset.id = ''; return }
   const i = detail.issue, same = panel.dataset.id === i.identifier
-  if (!same) drafts = {}
+  if (!same) drafts = draftsOf(i)
   const active = document.activeElement, field = same && panel.contains(active) ? active.dataset.field : null
   const range = field && [active.selectionStart, active.selectionEnd], top = panel.scrollTop
   panel.dataset.id = i.identifier
@@ -1313,16 +1336,24 @@ function titleBox(i) {
     oninput: (e) => { drafts.title = e.target.value; grow(e.target) }, onblur: (e) => { if (e.target.isConnected && drafts.title !== undefined) commit(e.target) },
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur() } if (e.key === 'Escape') { e.stopPropagation(); delete drafts.title; e.target.value = i.title; e.target.blur() } } })
 }
-function editor(key, start, label, onsave, oncancel) {
-  const box = h('textarea', { 'data-field': key, 'aria-label': label, rows: 6, value: drafts[key] ?? start, oninput: (e) => { drafts[key] = e.target.value },
+/** Edits the draft `key`. `start` is the text as it is now, which can be newer than the one the draft is from. */
+function editor(key, start, label, onsave) {
+  // Another issue may be open by the time this is saved, with drafts of its own.
+  const mine = drafts, draft = mine[key]
+  const box = h('textarea', { 'data-field': key, 'aria-label': label, rows: 6, value: draft.text, oninput: (e) => { draft.text = e.target.value },
     onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
-  const submit = async () => { const text = box.value; if (waiting(text)) return; if (await onsave(text)) { delete drafts[key]; render() } }
-  const cancel = () => { delete drafts[key]; oncancel ? oncancel() : render() }
-  return h('div', null, box, h('div.actions', null, h('button.btn.main', { onclick: submit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel'), takeImages(box), h('span.count', null, 'Markdown works here')))
+  const submit = async () => {
+    const text = box.value
+    if (waiting(text)) return
+    if (start !== draft.from && !confirm('Somebody changed this text after you started. Replace it with yours?')) return
+    if (await onsave(text)) { delete mine[key]; render() }
+  }
+  const cancel = () => { delete mine[key]; render() }
+  return h('div', null, box, h('div.actions', null, h('button.btn.main', { onclick: submit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel'), takeImages(box, draft), h('span.count', null, 'Markdown works here')))
 }
 function description(i) {
   if (drafts.description !== undefined) return editor('description', i.description, 'Description', (text) => patch(i.identifier, { description: text }))
-  const edit = () => { drafts.description = i.description; render(); $('panel').querySelector('[data-field=description]').focus() }
+  const edit = () => { drafts.description = { from: i.description, text: i.description }; render(); $('panel').querySelector('[data-field=description]').focus() }
   return h('div.desc', { tabindex: 0, role: 'button', 'aria-label': 'Edit description', onclick: (e) => { if (!e.target.closest('a') && !String(getSelection())) edit() }, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) { e.preventDefault(); edit() } } },
     i.description ? markdown(i.description) : h('span.faint', null, 'Add a description'))
 }
@@ -1338,7 +1369,7 @@ function note(c) {
   const key = 'comment' + c.id
   if (drafts[key] !== undefined) return editor(key, c.body, 'Edit comment', (text) => act(() => api('PATCH', 'comments/' + c.id, { body: text })))
   return h('article.note', null, h('header', null, h('strong', null, c.author), ago(c.created_at), c.updated_at !== c.created_at && 'edited', h('div.gap'),
-    h('button.x', { onclick: () => { drafts[key] = c.body; render(); $('panel').querySelector('[data-field=' + key + ']').focus() } }, 'Edit'),
+    h('button.x', { onclick: () => { drafts[key] = { from: c.body, text: c.body }; render(); $('panel').querySelector('[data-field=' + key + ']').focus() } }, 'Edit'),
     h('button.x', { onclick: () => { if (confirm('Delete this comment?')) act(() => api('DELETE', 'comments/' + c.id)) } }, 'Delete')), markdown(c.body))
 }
 function sentence(a) {
@@ -1353,14 +1384,15 @@ function sentence(a) {
   return a.old_value === null ? 'set the ' + name + ' to ' + say(a.new_value) : 'changed the ' + name + ' from ' + say(a.old_value) + ' to ' + say(a.new_value)
 }
 function commentBox(i) {
-  const box = h('textarea', { 'data-field': 'new', placeholder: 'Write a comment', 'aria-label': 'Write a comment', value: drafts.new ?? '', oninput: (e) => { drafts.new = e.target.value },
+  const draft = drafts.new ??= { from: '', text: '' }
+  const box = h('textarea', { 'data-field': 'new', placeholder: 'Write a comment', 'aria-label': 'Write a comment', value: draft.text, oninput: (e) => { draft.text = e.target.value },
     onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send() } } })
   const send = async () => {
     const text = box.value
     if (!text.trim() || waiting(text)) return
-    if (await act(async () => { await api('POST', 'issues/' + i.identifier + '/comments', { body: text }); delete drafts.new; box.value = '' })) $('panel').scrollTop = $('panel').scrollHeight
+    if (await act(async () => { await api('POST', 'issues/' + i.identifier + '/comments', { body: text }); draft.text = box.value = '' })) $('panel').scrollTop = $('panel').scrollHeight
   }
-  return h('div', null, box, h('div.actions', null, h('button.btn', { onclick: send }, 'Comment'), takeImages(box)))
+  return h('div', null, box, h('div.actions', null, h('button.btn', { onclick: send }, 'Comment'), takeImages(box, draft)))
 }
 async function copy(text, said) { try { await navigator.clipboard.writeText(text); toast(said || 'Copied ' + text) } catch { toast("The browser didn't allow copying.") } }
 function copyIds(t) {
