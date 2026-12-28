@@ -211,14 +211,14 @@ pub fn revision() -> i64 needs { sql.Db } fails { Error } {
 pub fn list_teams() -> Vec<Team> needs { sql.Db } fails { Error } {
     let waiting = triage_status_in()?
     let rows = sql"SELECT id, key, name, (SELECT count(*) FROM issues i WHERE i.team_id = teams.id AND i.status <> $waiting) AS issues, triage FROM teams ORDER BY id".query_as<TeamRow>() catch { e => fail storage(e) }
-    let pairs = sql"SELECT m.team_id AS team, u.name FROM team_members m JOIN users u ON u.id = m.user_id ORDER BY u.name".query_as<MemberRow>() catch { e => fail storage(e) }
-    [Team { id: r.id, key: r.key.clone(), name: r.name.clone(), issues: r.issues, triage: r.triage, members: [p.name.clone() for p in pairs if p.team == r.id] } for r in rows]
+    let pairs = sql"SELECT m.team_id AS team, u.name, a.id IS NOT NULL AS login FROM team_members m JOIN users u ON u.id = m.user_id LEFT JOIN accounts a ON a.user_id = u.id ORDER BY u.name".query_as<MemberRow>() catch { e => fail storage(e) }
+    [Team { id: r.id, key: r.key.clone(), name: r.name.clone(), issues: r.issues, triage: r.triage, unattended: r.triage && !pairs.any({ p => p.team == r.id && p.login }), members: [p.name.clone() for p in pairs if p.team == r.id] } for r in rows]
 }
 
 @derive(sql.Row)
 priv struct TeamRow { id: i64, key: str, name: str, issues: i64, triage: bool }
 @derive(sql.Row)
-priv struct MemberRow { team: i64, name: str }
+priv struct MemberRow { team: i64, name: str, login: bool }
 
 pub fn list_users() -> Vec<Named> needs { sql.Db } fails { Error } {
     sql"SELECT id, name, color, (SELECT count(*) FROM issues i WHERE i.assignee_id = users.id) AS issues FROM users ORDER BY name".query_as<Named>() catch { e => fail storage(e) }

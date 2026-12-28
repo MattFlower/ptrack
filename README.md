@@ -85,7 +85,7 @@ An import happens completely or not at all. You can run it again later: it adds 
 
 Linear can also export a CSV file (Settings > Administration > Import Export), but that has no comments or links between issues, so ptrack uses the API instead.
 
-If you make your login before importing, use the name you have in Linear, so that your imported issues belong to it. If you have already imported them, `user add` with that name gives the imported person a login.
+If you make your login before importing, use the name you have in Linear, so that your imported issues belong to it. If you have already imported them, `user add` with that name gives the imported person a login. With another name you aren't in any of the imported teams; if one has issues in triage that nobody can review, its Triage page offers to join it.
 
 ### Use it in a browser
 
@@ -128,7 +128,7 @@ All issues and All projects, above the teams, show every team together. Add team
 - A member opens it and presses `1` to accept it, `2` to decline it with an optional comment, or `3` to close it as a duplicate of another issue. Several can be selected and accepted or declined at once. Any other status takes it out of triage as well. Only members can do that, or delete it; others can still comment on it and edit it.
 - Issues from members start as usual. A member who creates one on the Triage page leaves it there for the others.
 
-Triage is off until you turn it on, and can't be turned off while issues wait in it. A team that uses it always keeps at least one member. If two members review the same issue, the first decision stands. Only members can rename or delete a team that uses triage, choose its members or turn its triage off. If none of them has a login, everyone can. Being a member makes no other difference. Whoever adds a team is its first member, and people you add later aren't in any team yet.
+Triage is off until you turn it on, and can't be turned off while issues wait in it. A team that uses it always keeps at least one member. If two members review the same issue, the first decision stands. Only members can rename or delete a team that uses triage, choose its members or turn its triage off. If none of them has a login, everyone can, and the team's Triage page offers to join it. Being a member makes no other difference. Whoever adds a team is its first member, and people you add later aren't in any team yet.
 
 **Statuses.** Add, rename, reorder and delete them under Set up. Each one has a kind: backlog, not started, started, completed or canceled. The kind decides whether an issue counts as finished, so you can call them whatever you like. The status Triage is built in, and can only be renamed. New issues get the first "not started" status.
 

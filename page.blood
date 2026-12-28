@@ -203,6 +203,7 @@ textarea { width: 100%; resize: vertical; min-height: 84px; line-height: 1.5; }
 .faint { color: var(--soft); }
 .review { margin: 4px 0 10px; padding: 10px 12px; border: 1px solid var(--amber); border-radius: 8px; }
 .review p { margin: 0; }
+#issues > .review { margin: 12px 14px; }
 .md { overflow-wrap: anywhere; }
 .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
 .md h1, .md h2, .md h3 { font-size: 16px; margin: 16px 0 6px; }
@@ -1037,6 +1038,7 @@ function render() {
     dropZone(group, s, list)
     return group
   }))
+  if (place.page === 'triage' && teamOf(place.team).unattended) box.prepend(joinBox(teamOf(place.team)))
   box.scrollTop = top; box.scrollLeft = left
   box.querySelectorAll('.lane > div').forEach((l, n) => { l.scrollTop = lanes[n] || 0 })
   if (focusedChk) {
@@ -1338,10 +1340,17 @@ function renderPanel() {
 /** What happens to an issue in triage is up to the team's members. Everybody else sees that it waits. */
 function reviewBox(i) {
   const name = teamOf(i.team).name, made = detail.activity.find((a) => a.field === 'created')
+  if (teamOf(i.team).unattended) return joinBox(teamOf(i.team))
   if (!isMember(i.team)) return h('div.review', null, h('p', null, 'This waits in triage until a member of ' + name + ' reviews it.'))
   const btn = (text, key, fn, cls = '') => h('button.btn' + cls, { title: text + ' (' + key + ')', onclick: () => fn([i]) }, text)
   return h('div.review', null, h('p', null, (made && made.actor ? made.actor + ' sent this to ' : 'This was sent to ') + name + '. Accept it to add it to the team’s issues.'),
     h('div.actions', null, btn('Accept', '1', accept, '.main'), btn('Decline', '2', decline), btn('Duplicate of…', '3', declineAsDuplicate)))
+}
+/** Says that nobody can review what waits in a team's triage. The server lets anyone who can sign in join such a team. */
+function joinBox(t) {
+  const join = async () => { if (await act(() => api('PATCH', 'teams/' + t.id, { add_members: [ws.me] }))) toast('You are now a member of ' + t.name) }
+  return h('div.review', null, h('p', null, 'Nobody with a login is a member of ' + t.name + ', so nobody can review its triage. Join the team to accept or decline issues yourself.'),
+    h('div.actions', null, h('button.btn.main', { onclick: join }, 'Join ' + t.name)))
 }
 function grow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 2 + 'px' }
 function titleBox(i) {

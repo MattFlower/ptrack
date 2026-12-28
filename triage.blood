@@ -47,9 +47,8 @@ pub fn change_team(actor: Actor, id: i64, patch: TeamPatch) -> Team needs { sql.
 /// Only members change a team that uses triage, or anyone could let themselves in and skip the
 /// review. If none of them has a login, nobody could ever change it again, so then everyone may.
 priv fn check_may_change_in(actor: Actor, team: Team) needs { sql.Db } fails { Error } {
-    if !team.triage || is_member_in(actor, team.id)? { return }
-    let able = sql"SELECT count(*) FROM team_members m JOIN accounts a ON a.user_id = m.user_id WHERE m.team_id = ${team.id}".scalar<i64>() catch { e => fail storage(e) }
-    if able > 0 { fail Error.Forbidden { message: "${team.name} uses triage, so only its members can change it. Ask one of them to add you." } }
+    if !team.triage || team.unattended || is_member_in(actor, team.id)? { return }
+    fail Error.Forbidden { message: "${team.name} uses triage, so only its members can change it. Ask one of them to add you." }
 }
 
 /// Refuses to delete a person if that would change a team that uses triage in a way the team editor
