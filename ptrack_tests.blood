@@ -234,6 +234,40 @@ test "the web API creates, edits, comments on and deletes an issue" {
     }
 }
 
+test "a text that somebody else changed meanwhile isn't replaced" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let _ = quick("A")?
+        let _ = add_comment("ada", "PT-1", "First")?
+        provide { Web([]) } {
+            let issue = "/api/issues/PT-1"
+            assert send(me, .Patch, issue, r#"{"description":"One","description_from":""}"#).status == 200
+            assert send(me, .Patch, issue, r#"{"description":"Two","description_from":"","title":"B"}"#).status == 409
+            assert send(me, .Patch, issue, r#"{"description":null,"description_from":""}"#).status == 409
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["PT-1"],"changes":{"description":"Two","description_from":""}}"#).status == 409
+            let now = get_issue("PT-1")?.issue
+            assert now.description == "One" && now.title == "A"
+            // The same text again is no conflict, and neither is a change that doesn't say where it started.
+            assert send(me, .Patch, issue, r#"{"description":"One","description_from":""}"#).status == 200
+            assert send(me, .Patch, issue, r#"{"description":"Two","description_from":"One"}"#).status == 200
+            assert send(me, .Patch, issue, r#"{"description":"Three"}"#).status == 200
+            for _ in 0..2 { assert send(me, .Patch, issue, r#"{"description":null,"description_from":"Three"}"#).status == 200 }
+            // Without a new description there is nothing to compare.
+            assert send(me, .Patch, issue, r#"{"title":"B","description_from":"One"}"#).status == 200
+
+            let comment = "/api/comments/${get_issue("PT-1")?.comments[0].id}"
+            assert send(me, .Patch, comment, r#"{"body":"Second","from":"First"}"#).status == 200
+            assert send(me, .Patch, comment, r#"{"body":"Third","from":"First"}"#).status == 409
+            assert get_issue("PT-1")?.comments[0].body == "Second"
+            assert send(me, .Patch, comment, r#"{"body":"Second","from":"First"}"#).status == 200
+            assert send(me, .Patch, comment, r#"{"body":"Third"}"#).status == 200
+            assert send(me, .Delete, comment, "").status == 200
+            assert send(me, .Patch, comment, r#"{"body":"Fourth","from":"Third"}"#).status == 404
+        }
+    }
+}
+
 test "other websites cannot reach the web API" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
