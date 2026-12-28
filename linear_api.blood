@@ -1060,8 +1060,13 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
         }
         "issueDelete" => {
             let it = a.find_issue(id)?
-            let row = it.id
-            run_in(sql"DELETE FROM issues WHERE id = $row")?
+            delete_issue_in(a.author(.Null)?, it.id) catch {
+                Error.Forbidden { message } => {
+                    // The reason names the team, which a key without Read may not know.
+                    fail Error.Forbidden { message: if a.access.may("read") { message } else { "This API key can't delete that issue." } }
+                }
+                e => fail e
+            }
             made.push(.Issue { it })
         }
         "commentCreate" => {

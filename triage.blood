@@ -52,6 +52,26 @@ priv fn check_may_change_in(actor: Actor, team: Team) needs { sql.Db } fails { E
     if able > 0 { fail Error.Forbidden { message: "${team.name} uses triage, so only its members can change it. Ask one of them to add you." } }
 }
 
+/// Refuses to delete a person if that would change a team that uses triage in a way the team editor
+/// wouldn't allow.
+priv fn check_may_leave_in(actor: Actor, person: i64) needs { sql.Db } fails { Error } {
+    let .Some(name) = sql"SELECT name FROM users WHERE id = $person".scalar_opt<str>() catch { e => fail storage(e) } else { return }
+    for t in list_teams()? {
+        if !t.triage || !t.members.contains(name) { continue }
+        check_may_change_in(actor, t)?
+        if t.members.len() == 1 { fail Error.Conflict { message: "$name is the only member of ${t.name}, which uses triage. Add another member first." } }
+    }
+}
+
+/// What happens to an issue in triage is up to the team's members, and that includes deleting it.
+priv fn check_may_delete_in(actor: Actor, id: i64) needs { sql.Db } fails { Error } {
+    let i = issue_by_id_in(id)?
+    if i.status != triage_status_in()? { return }
+    let key = i.team.clone()
+    let t = sql"SELECT id, name, triage FROM teams WHERE key = $key".query_one<IntakeRow>() catch { e => fail storage(e) }
+    if !is_member_in(actor, t.id)? { fail Error.Forbidden { message: "${i.identifier} is in triage. Only members of ${t.name} can delete it." } }
+}
+
 priv fn team_by_id_in(id: i64) -> Team needs { sql.Db } fails { Error } {
     for t in list_teams()? { if t.id == id { return t.clone() } }
     fail not_found("That team no longer exists.")

@@ -522,9 +522,7 @@ pub fn batch_issues(actor: Actor, input: IssueBatch) needs { sql.Db } fails { Er
             }
         }
         if input.delete {
-            for id in ids {
-                run_in(sql"DELETE FROM issues WHERE id = $id")?
-            }
+            for id in ids { delete_issue_in(actor, id)? }
         } else {
             let add_ids: Vec<i64> = []
             for name in input.add_labels { add_ids.push(named_id_in("labels", "label", name)?) }
@@ -616,14 +614,16 @@ priv fn number_text(n: Option<i64>) -> Option<str> {
 }
 
 /// Deletes an issue with its comments and history. Its sub-issues stay, without a parent.
-pub fn delete_issue(identifier: str) needs { sql.Db } fails { Error } {
+pub fn delete_issue(actor: Actor, identifier: str) needs { sql.Db } fails { Error } {
     let tx = begin()?
     errdefer rollback(tx)
-    provide { sql.InTx(tx) } {
-        let id = issue_id_in(identifier)?
-        run_in(sql"DELETE FROM issues WHERE id = $id")?
-    }
+    provide { sql.InTx(tx) } { delete_issue_in(actor, issue_id_in(identifier)?)? }
     commit(tx)?
+}
+
+priv fn delete_issue_in(actor: Actor, id: i64) needs { sql.Db } fails { Error } {
+    check_may_delete_in(actor, id)?
+    run_in(sql"DELETE FROM issues WHERE id = $id")?
 }
 
 pub fn add_comment(actor: str, identifier: str, body: str) -> Comment needs { sql.Db } fails { Error } {
@@ -781,10 +781,16 @@ pub fn create_team(actor: Actor, key: str, name: str) -> Team needs { sql.Db } f
     made
 }
 
-pub fn delete_team(id: i64) needs { sql.Db } fails { Error } {
-    let used = sql"SELECT count(*) FROM issues WHERE team_id = $id".scalar<i64>() catch { e => fail storage(e) }
-    if used > 0 { fail Error.Conflict { message: "This team still has $used issues. Delete them first." } }
-    write_one(sql"DELETE FROM teams WHERE id = $id", "That team no longer exists.")?
+pub fn delete_team(actor: Actor, id: i64) needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    provide { sql.InTx(tx) } {
+        check_may_change_in(actor, team_by_id_in(id)?)?
+        let used = sql"SELECT count(*) FROM issues WHERE team_id = $id".scalar<i64>() catch { e => fail storage(e) }
+        if used > 0 { fail Error.Conflict { message: "This team still has $used issues. Delete them first." } }
+        run_in(sql"DELETE FROM teams WHERE id = $id")?
+    }
+    commit(tx)?
 }
 
 /// The three kinds of record that are just a name and a color.
@@ -897,10 +903,16 @@ pub fn rename_named(kind: NamedKind, id: i64, name: str) needs { sql.Db } fails 
     write_one(sql"UPDATE ${sql.ident(kind.table())} SET name = $label WHERE id = $id", "That ${kind.noun()} no longer exists.")?
 }
 
-pub fn delete_named(kind: NamedKind, id: i64) needs { sql.Db } fails { Error } {
-    if kind == .User {
-        let logins = sql"SELECT count(*) FROM accounts WHERE user_id = $id".scalar<i64>() catch { e => fail storage(e) }
-        if logins > 0 { fail Error.Conflict { message: "That person has a login. Remove it on the server first, with: ptrack user remove NAME" } }
+pub fn delete_named(actor: Actor, kind: NamedKind, id: i64) needs { sql.Db } fails { Error } {
+    let tx = begin()?
+    errdefer rollback(tx)
+    provide { sql.InTx(tx) } {
+        if kind == .User {
+            let logins = sql"SELECT count(*) FROM accounts WHERE user_id = $id".scalar<i64>() catch { e => fail storage(e) }
+            if logins > 0 { fail Error.Conflict { message: "That person has a login. Remove it on the server first, with: ptrack user remove NAME" } }
+            check_may_leave_in(actor, id)?
+        }
+        if change_in(sql"DELETE FROM ${sql.ident(kind.table())} WHERE id = $id")? == 0 { fail not_found("That ${kind.noun()} no longer exists.") }
     }
-    write_one(sql"DELETE FROM ${sql.ident(kind.table())} WHERE id = $id", "That ${kind.noun()} no longer exists.")?
+    commit(tx)?
 }

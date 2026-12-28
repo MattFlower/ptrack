@@ -86,7 +86,7 @@ test "sub-issues roll up and cannot form a loop" {
         assert top.children[0].identifier == "PT-2"
         assert (try update_issue(Actor.of("ada"), "PT-1", IssuePatch { parent: .Set("PT-3") })) is .Err(Error.Invalid { .. })
         assert (try update_issue(Actor.of("ada"), "PT-1", IssuePatch { parent: .Set("PT-1") })) is .Err(Error.Invalid { .. })
-        delete_issue("PT-1")?
+        delete_issue(Actor.of("ada"), "PT-1")?
         assert get_issue("PT-2")?.issue.parent == .None
     }
 }
@@ -189,7 +189,7 @@ test "bad values are refused with a reason" {
         assert (try get_issue("PT-99999999999999999999")) is .Err(Error.NotFound { .. })
         assert (try create_named(.Label, "bug", .None)) is .Err(Error.Conflict { .. })
         assert (try create_named(.Label, "x", .Some("red;"))) is .Err(Error.Invalid { .. })
-        assert (try delete_team(1)) is .Err(Error.Conflict { .. })
+        assert (try delete_team(Actor.of("ada"), 1)) is .Err(Error.Conflict { .. })
     }
 }
 
@@ -579,14 +579,14 @@ test "logins belong to people" {
         assert (try add_login("Grace", "correct horse")) is .Err(Error.Conflict { .. })
         assert (try add_login("Short", "1234567")) is .Err(Error.Invalid { .. })
         assert list_users()?.len() == 1
-        assert (try delete_named(.User, grace.id)) is .Err(Error.Conflict { .. })
+        assert (try delete_named(Actor.of("ada"), .User, grace.id)) is .Err(Error.Conflict { .. })
         let token = sign_in("Grace", "correct horse")?
         reset_password("grace", "battery staple")?
         assert session_caller(token)? is .Nobody
         remove_login("Grace")?
         assert (try sign_in("Grace", "battery staple")).is_err()
         assert (try remove_login("Grace")) is .Err(Error.NotFound { .. })
-        delete_named(.User, grace.id)?
+        delete_named(Actor.of("ada"), .User, grace.id)?
         assert !has_logins()?
     }
 }
@@ -823,7 +823,7 @@ test "a project belongs to the teams it was added to and to those with issues in
             assert list_projects()?.len() == 2
 
             // Deleting either side ends the membership.
-            delete_team(list_teams()?[2].id)?
+            delete_team(Actor.of("ada"), list_teams()?[2].id)?
             assert teams_of("Lift-off")?.is_empty()
             assert send(me, .Delete, path, "").status == 200
             assert list_projects()?.len() == 1
@@ -879,7 +879,7 @@ test "views keep a team's filters and follow what they filter by" {
             assert send(me, .Patch, "/api/views/99", r#"{"name":"x"}"#).status == 404
 
             // Losing its only filter would make it show everything, so it goes instead.
-            delete_issue("PT-1")?
+            delete_issue(Actor.of("ada"), "PT-1")?
             let _ = create_status("Checking", "started")?
             for s in list_statuses()? { if s.key == "in_review" { delete_status(Actor.of("ada"), s.id, .None)? } }
             assert send(me, .Patch, path, r#"{"name":"x"}"#).status == 404
@@ -893,7 +893,7 @@ test "views keep a team's filters and follow what they filter by" {
             let last = create_view(NewView { team: "WEB", name: "All", filters: ViewFilters {} })?
             delete_view(last.id)?
             assert create_view(NewView { team: "WEB", name: "All", filters: ViewFilters {} })?.id > last.id
-            delete_team(list_teams()?[1].id)?
+            delete_team(Actor.of("ada"), list_teams()?[1].id)?
             assert list_views()?.is_empty()
         }
     }
@@ -998,7 +998,7 @@ test "teams have members" {
             assert send(me, .Patch, path, r#"{"members":["Sam"]}"#).status == 422
             assert send(me, .Patch, "/api/teams/99", r#"{"triage":true}"#).status == 404
             assert list_teams()?[1] == changed
-            delete_named(.User, grace.id)?
+            delete_named(Actor.of("ada"), .User, grace.id)?
             assert list_teams()?[1].members == ["ada"]
 
             // Someone has to be able to review.
@@ -1045,6 +1045,55 @@ test "only members change a team that uses triage" {
             // Nobody is left who could let her in.
             remove_login("ada")?
             assert send(grace, .Patch, path, r#"{"add_members":["Grace"]}"#).json<Team>()?.members == ["ada", "Grace"]
+        }
+    }
+}
+
+test "only members delete what waits in triage, their team, or each other" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        add_login("Grace", "correct horse")?
+        let grace = sign_in("Grace", "correct horse")?
+        let sam = create_named(.User, "Sam", .None)?
+        let web = create_team(Actor.of("ada"), "WEB", "Website")?
+        let _ = change_team(Actor.of("ada"), web.id, TeamPatch { triage: .Some(true), add_members: ["Sam"] })?
+        for title in ["One", "Two", "Three"] { let _ = report(Actor.of("Grace"), title)? }
+        let _ = quick("Elsewhere")?
+        let _ = report(Actor.of("ada"), "Accepted")?
+        let theirs = create_key(session_caller(grace)?, NewKey { name: "laptop", scopes: ["full"] })?.key
+
+        provide { Web([]) } {
+            // Every way to delete an issue, also from outside the browser, and together with others.
+            let refused = send(grace, .Delete, "/api/issues/WEB-1", "")
+            assert refused.status == 403 && refused.body_text()?.contains("Only members of Website can delete it")
+            assert send(grace, .Post, "/api/issues/batch", r#"{"issues":["PT-1","WEB-1"],"delete":true}"#).status == 403
+            assert answer(theirs, "mutation { issueDelete(id: \"WEB-1\") { success } }", "").contains("FORBIDDEN")
+            // The reason has the team's name in it, which a key without Read doesn't get to see.
+            let blind = create_key(session_caller(grace)?, NewKey { name: "blind", scopes: ["write"] })?.key
+            let said = answer(blind, "mutation { issueDelete(id: \"WEB-1\") { success } }", "")
+            assert said.contains("FORBIDDEN") && !said.contains("Website") && !said.contains("triage")
+            assert answer(theirs, "mutation { issueDelete(id: \"WEB-1\") { success } }", "").contains("Only members of Website can delete it")
+            assert (try call_tool(Actor.program("claude-code"), "delete_issue", r#"{"issue":"WEB-1"}"#)) is .Err(Error.Forbidden { .. })
+            assert list_issues(IssueFilter { include_triage: true })?.len() == 5
+            // Issues that don't wait are everyone's, as before.
+            assert send(grace, .Delete, "/api/issues/WEB-4", "").status == 200
+
+            // A person's memberships go with them.
+            let gone = "/api/users/${sam.id}"
+            assert send(grace, .Delete, gone, "").status == 403 && list_teams()?[1].members == ["ada", "Sam"]
+            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { remove_members: ["ada"] })?
+            // Sam has no login, so everyone may change this team now, but someone has to stay.
+            let last = send(me, .Delete, gone, "")
+            assert last.status == 409 && last.body_text()?.contains("Sam is the only member of Website")
+            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: ["ada"] })?
+            assert send(me, .Delete, gone, "").status == 200 && list_teams()?[1].members == ["ada"]
+
+            assert send(me, .Delete, "/api/issues/WEB-1", "").status == 200
+            assert send(me, .Post, "/api/issues/batch", r#"{"issues":["WEB-2","WEB-3"],"delete":true}"#).status == 200
+            let team = "/api/teams/${web.id}"
+            assert send(grace, .Delete, team, "").status == 403 && list_teams()?.len() == 2
+            assert send(me, .Delete, team, "").status == 200 && send(me, .Delete, team, "").status == 404
         }
     }
 }

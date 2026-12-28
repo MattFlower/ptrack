@@ -126,8 +126,8 @@ test "limited API keys do only what they may" {
             }
 
             // Losing its team must not open the others to a key.
-            delete_issue("WEB-1")?
-            delete_team(web.id)?
+            delete_issue(Actor.of("ada"), "WEB-1")?
+            delete_team(Actor.of("ada"), web.id)?
             assert answer(site, "{ teams { nodes { key } } issues { nodes { identifier } } comments { nodes { body } } }", "") == r#"{"data":{"teams":{"nodes":[]},"issues":{"nodes":[]},"comments":{"nodes":[]}}}"#
             let keys = send(me, .Get, "/api/keys", "").json<Vec<ApiKey>>()?
             assert keys[3].teams == .Some([]) && keys[0].scopes == ["issues:create"] && keys[0].teams is .None

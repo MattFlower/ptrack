@@ -86,7 +86,7 @@ Lists include issues in triage, as at Linear. This leaves them out:
 { issues(filter: { state: { type: { neq: "triage" } } }) { nodes { identifier title } } }
 ```
 
-To accept one, give it another `stateId`. Only a key that belongs to a member can do that.
+To accept one, give it another `stateId`. Only a key that belongs to a member can do that, or delete it.
 
 ## What a key may do
 
