@@ -1476,7 +1476,7 @@ function menu(placeholder, options, { multi = false, nums = false, keys = false,
   draw(); input.focus()
 }
 
-/** For a list of options. Browsers click a button that has the focus again for each repeat of a held Enter. */
+/** For a list of options or a form. For each repeat of a held Enter, browsers click a button that has the focus again, or submit the form. */
 const ignoreHeld = (e) => { if (e.repeat && e.key === 'Enter') e.preventDefault() }
 
 /** The option that a key picks. A key held down since it opened the menu picks nothing. */
@@ -1647,7 +1647,8 @@ const chooseEstimate = (t) => {
 function chooseDue(t) {
   const cur = shared(t, (i) => i.due_date || null)
   const input = h('input', { type: 'date', 'aria-label': 'Due date', value: cur || '' })
-  const el = dialog('.due', h('h2', null, 'Due date' + suffix(t)), h('form.form', { onsubmit: (e) => { e.preventDefault(); el.close(); apply(t, { due_date: input.value || null }) } }, input, h('div.actions', null, h('button.btn.main', null, 'Save'), h('button.btn', { type: 'button', onclick: () => { el.close(); apply(t, { due_date: null }) } }, 'No date'))))
+  // The Enter that opened this can still be held down. It must not save the field, which is empty when the issues have different dates.
+  const el = dialog('.due', h('h2', null, 'Due date' + suffix(t)), h('form.form', { onkeydown: ignoreHeld, onsubmit: (e) => { e.preventDefault(); el.close(); apply(t, { due_date: input.value || null }) } }, input, h('div.actions', null, h('button.btn.main', null, 'Save'), h('button.btn', { type: 'button', onclick: () => { el.close(); apply(t, { due_date: null }) } }, 'No date'))))
   input.focus()
 }
 
