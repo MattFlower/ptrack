@@ -1178,12 +1178,14 @@ function renderFilters() {
 const settled = () => opening && (!cursor || cursor === opening.id) ? opening.from : cursor
 /** Whether another issue than the one in the panel is loading, so that the panel is turned off. */
 const leaving = () => opening && (!detail || opening.id !== detail.issue.identifier)
-/** Draws again, but keeps the focus on a link that was just used, so that Enter can try it again. */
+/** Draws again, but keeps the focus on what had it, such as a link that was just used, so that Enter can try it again. */
 function redraw() {
   const was = document.activeElement, box = [$('panel'), $('issues')].find((b) => b.contains(was))
-  // The list can have a new order and new titles by now, so a link is found by the issue it goes to.
-  const name = (x) => (x.querySelector('.id') || x).textContent
-  const alike = () => [...box.querySelectorAll('a, button')].filter((x) => name(x) === name(was))
+  // The list can have a new order and new titles by now, so a link is found by the issue it goes to. The text of
+  // what has a label in the panel can be new too, such as that of the description, which is a button as well, so
+  // that is found by its label. In the list a label can be new itself, because it says such as the priority.
+  const name = (x) => box === $('panel') && x.getAttribute('aria-label') || (x.querySelector('.id') || x).textContent
+  const alike = () => [...box.querySelectorAll('a, button, [role=button]')].filter((x) => name(x) === name(was))
   const at = box ? alike().indexOf(was) : -1
   render()
   if (at >= 0 && !was.isConnected && alike()[at]) alike()[at].focus({ preventScroll: true })
