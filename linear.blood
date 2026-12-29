@@ -562,6 +562,7 @@ priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 n
     let label = tidy(name, MAX_NAME, "Unnamed")
     let found = sql"SELECT id FROM ${sql.ident(table)} WHERE name = $label".scalar_opt<i64>() catch { e => fail storage(e) }
     if found is .Some(id) { return id }
+    if kind == .User { check_person_name(label)? }
     let count = sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>() catch { e => fail storage(e) }
     let shade = COLORS[count.to_u64() % COLORS.len()].clone()
     if color is .Some(c) { shade = clean_color(c) ?? shade }
@@ -642,6 +643,24 @@ priv fn other_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
     sql.column<str>(sql"SELECT u.name FROM users u LEFT JOIN import_assigned p ON p.user_id = u.id AND u.name = p.name WHERE p.user_id IS NULL") catch { e => fail storage(e) }
 }
 
+/// `name` as a person in ptrack can have it: "Sam (via Slack)" becomes "Sam via Slack".
+priv fn without_via(name: str) -> str {
+    let out = name.clone()
+    while has_via(out) {
+        let at = "$out ".find(VIA) ?? break
+        let rest = out[at + 2..].clone()
+        // The bracket that closed it goes too, which isn't the first one in "(via Slack (EU))".
+        let open: i64 = 1
+        for i in 0..rest.len() {
+            if rest.byte(i) == '(' { open += 1 }
+            if rest.byte(i) == ')' { open -= 1 }
+            if open == 0 { rest = "${rest[..i]}${rest[i + 1..]}"; break }
+        }
+        out = "${out[..at]} $rest".trim()
+    }
+    out
+}
+
 /// The whole name that somebody has in Linear, on one line. It can be too long for ptrack.
 priv fn full_name(u: LinearUser) -> str {
     for name in [u.name.clone(), u.display_name.clone()] {
@@ -652,7 +671,7 @@ priv fn full_name(u: LinearUser) -> str {
 }
 
 /// The name that somebody has in Linear, as ptrack can store it.
-priv fn linear_name(u: LinearUser) -> str { tidy(full_name(u), MAX_NAME, "Unnamed") }
+priv fn linear_name(u: LinearUser) -> str { without_via(tidy(full_name(u), MAX_NAME, "Unnamed")) }
 
 /// Whether ptrack can only store a part of somebody's name, which can be all of another person's.
 priv fn is_shortened(u: LinearUser) -> bool { full_name(u).len() > MAX_NAME }
@@ -666,8 +685,10 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) ->
     let people: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
     for k in known {
+        // Somebody who isn't in ptrack's list of people yet may be added to it under this name.
+        let name = if k.user_id is .Some(_) { k.name.clone() } else { without_via(k.name) }
         // Older imports could make one person in ptrack out of two in Linear, who then stay together.
-        if taken.insert(std.text.ascii_lower_str(k.name)) || k.user_id is .Some(_) { people.insert(k.source.clone(), k.name.clone()) }
+        if taken.insert(std.text.ascii_lower_str(name)) || k.user_id is .Some(_) { people.insert(k.source.clone(), name) }
     }
     for u in users {
         if people.contains(u.id) || is_shortened(u) { continue }
@@ -679,12 +700,12 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) ->
     for u in users {
         if people.contains(u.id) { continue }
         let base = if is_shortened(u) { full_name(u) } else { "${u.name} (${u.display_name})" }
-        let name = tidy(base, MAX_NAME, u.display_name)
+        let name = without_via(tidy(base, MAX_NAME, u.display_name))
         let tries: i64 = 1
         while !taken.insert(std.text.ascii_lower_str(name)) {
             tries += 1
             let ending = " $tries"
-            name = "${tidy(base, MAX_NAME - ending.len(), u.display_name)}$ending"
+            name = "${without_via(tidy(base, MAX_NAME - ending.len(), u.display_name))}$ending"
         }
         people.insert(u.id.clone(), name)
     }
@@ -734,8 +755,9 @@ priv fn author_in(source: str, people: Map<str, str>) -> Option<str> needs { sql
 
 /// The name for somebody who isn't one of the people in Linear, such as "Sam (via Linear)". People can
 /// have the same name, so this always says where it comes from, and it is never one of those in
-/// `taken`, which are in lower case. The API takes "Sam (bot)" for Sam with a key called "bot", but a
-/// name with "(via" never counts as a person.
+/// `taken`, which are in lower case: ptrack now refuses "(via" in people's names, but some may have it
+/// from before. The API takes "Sam (bot)" for Sam with a key called "bot", but a name with "(via" never
+/// counts as a person.
 priv fn outsider(who: LinearName, origin: str, taken: Set<str>) -> str {
     let base = "${tidy(who.name ?? "", MAX_NAME, "Unnamed")} ($origin)"
     let name = base.clone()

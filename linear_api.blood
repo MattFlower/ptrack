@@ -539,8 +539,9 @@ priv fn by_id(list: [NamedRec], id: Option<i64>) -> Option<NamedRec> {
 
 /// The person behind a name in history or on a comment, such as "Sam (deploy script)". A name
 /// given with `createAsUser` is only what a program said, so it never counts as that person.
+/// People can't have such a name themselves.
 priv fn Api.person(a: Api, author: str) -> Option<NamedRec> {
-    if (try author.find(" (via ")).ok() is .Some(_) { return .None }
+    if author.contains(VIA) { return .None }
     for u in a.users { if u.name == author { return .Some(u.clone()) } }
     if !author.ends_with(")") { return .None }
     for u in a.users { if author.starts_with("${u.name} (") { return .Some(u.clone()) } }
@@ -1020,7 +1021,7 @@ priv fn newest_in(table: str) -> i64 needs { sql.Db } fails { Error } {
 /// nobody's rights.
 priv fn Api.author(a: Api, input: std.json.Value) -> Actor fails { Error } {
     match given_text(input, "createAsUser") {
-        .Some(name) => Actor.program("${clean("createAsUser", name, MAX_NAME)?} (via ${a.key_name})"),
+        .Some(name) => Actor.program("${clean("createAsUser", name, MAX_NAME)?}$VIA${a.key_name})"),
         .None => Actor { name: "${a.me} (${a.key_name})", person: .Some(a.me.clone()) },
     }
 }

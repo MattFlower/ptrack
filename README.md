@@ -91,6 +91,8 @@ Linear can also export a CSV file (Settings > Administration > Import Export), b
 
 If you make your login before importing, use the name you have in Linear, so that your imported issues belong to it. If somebody else in Linear has the same name, import first: one of you keeps it, and the other gets a name such as `Sam (sam2)`. Also import first if your name in Linear is longer than 80 bytes, because the import shortens it. A login that you make beforehand with a name that the import then makes up or shortens doesn't get those issues. If you have already imported your issues, `user add` with the name that they are assigned to gives the imported person a login. With another name you aren't in any of the imported teams; if one has issues in triage that nobody can review, its Triage page offers to join it.
 
+A person's name can't contain ` (via `, because ptrack marks what programs write for others with it, so somebody called `Sam (via Slack)` in Linear becomes `Sam via Slack`.
+
 ### Use it in a browser
 
 ```sh

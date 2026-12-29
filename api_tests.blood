@@ -46,6 +46,29 @@ test "a program made for Linear creates, changes and reads an issue" {
     }
 }
 
+test "nobody can have a name that marks what a program wrote" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let id = list_users()?[0].id
+        for name in ["Sam (via bot)", "Sam (via", "  Sam (via bot)  "] {
+            assert (try create_named(.User, name, .None)).is_err()
+            assert (try rename_named(.User, id, name)).is_err()
+            assert (try add_login(name, "correct horse")).is_err()
+        }
+        assert list_users()?.len() == 1 && list_users()?[0].name == "ada"
+        // Other names with brackets work, and so does everything that isn't a person.
+        let _ = create_named(.User, "Sam (sam)", .None)?
+        let _ = create_named(.Label, "Found (via bot)", .None)?
+
+        // Somebody who had such a name before can still get a login, and a better name.
+        run_in(sql"UPDATE users SET name = 'Sam (via bot)' WHERE name = 'Sam (sam)'")?
+        add_login("Sam (via bot)", "correct horse")?
+        for u in list_users()? { if u.name != "ada" { rename_named(.User, u.id, "Sam")? } }
+        assert list_users()?.len() == 2 && list_users()?.any({ u => u.name == "Sam" })
+    }
+}
+
 test "an API request that fails anywhere changes nothing" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
