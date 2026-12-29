@@ -468,26 +468,26 @@ async function refresh() {
     else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
   }
   if (detail) {
-    const id = detail.issue.identifier, opened = detail.opened, asked = ++asks
+    const id = detail.issue.identifier, uid = detail.issue.uid, opened = detail.opened, asked = ++asks
     detail.failed = 0
     let now, gone = false
     try { now = await api('GET', 'issues/' + id) } catch (e) { gone = e.status === 404 }
     while (pressed) await pressed
     // Meanwhile it may have been closed, or another issue opened. If what shows was asked for later than
     // this, by opening it again or by another refresh, then this answer is out of date.
-    if (detail && detail.issue.identifier === id && detail.asked < asked) {
+    if (detail && detail.issue.uid === uid && detail.asked < asked) {
       // It was already being opened again when this was asked, so only a new answer can be relied on.
       if (detail.opened !== opened) return refresh()
-      if (now) {
+      if (now && now.issue.uid === uid) {
         const saved = titled.get(issueKey(now.issue))
         if (saved && asked > saved.at) titled.delete(issueKey(now.issue))
         detail = { ...now, asked, opened, failed: detail.failed }
       }
-      // Only a deleted issue closes. Any other failure may be over soon.
-      else if (!gone) detail.failed = Math.max(detail.failed, asked)
+      // Only a deleted issue (or one replaced by another with the same identifier) closes. Any other failure may be over soon.
+      else if (!now && !gone) detail.failed = Math.max(detail.failed, asked)
       else {
         // If it is being opened again, an answer from before it was deleted must not bring it back.
-        if (opening && opening.id === id) opening = null
+        if (gone && opening && opening.id === id) opening = null
         closeIssue('replaceState')
       }
     }
@@ -1332,7 +1332,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
   const stale = !!saved && asked < saved.at
   if (saved && !stale) titled.delete(issueKey(loaded.issue))
   if (stale) { loaded.issue.title = saved.title; asked = saved.at }
-  const again = detail && detail.issue.identifier === loaded.issue.identifier
+  const again = detail && detail.issue.uid === loaded.issue.uid
   // If a refresh that was asked later already shows this issue, then this answer is out of date.
   if (!again || detail.asked < asked) detail = { ...loaded, asked, opened: mine, failed: again ? detail.failed : 0 }
   if (!selected.size) { cursor = detail.issue.identifier; anchor = cursor }
@@ -1409,10 +1409,10 @@ function turnOn() {
   if (held && document.activeElement === document.body) held.focus({ preventScroll: true })
 }
 
-const issueKey = (i) => i.identifier + ' ' + i.created_at
+const issueKey = (i) => i.uid
 /**
- * The drafts of every issue that was open, until ptrack is loaded again. They are found by when it was created
- * too, because a team that is deleted and added again starts over with the same identifiers.
+ * The drafts of every issue that was open, until ptrack is loaded again. They are found by `uid`,
+ * because a team that is deleted and added again starts over with the same identifiers.
  */
 const kept = {}
 /** The last title this page saved or confirmed for an issue, with its `asks` number, so an older GET on reopen can't redraw the old title. */
@@ -1465,7 +1465,7 @@ function renderPanel() {
     return
   }
   panel.hidden = false
-  const i = detail.issue, key = issueKey(i), same = panel.dataset.id === key
+  const i = detail.issue, key = i.identifier + ' ' + i.uid, same = panel.dataset.id === key
   if (!same) drafts = draftsOf(i)
   const restore = same ? saveFocus(panel) : null, top = panel.scrollTop
   panel.dataset.id = key
@@ -1539,7 +1539,7 @@ function titleBox(i) {
     draft.from = draft.known = title
     draft.asked = at
     titled.set(issueKey(i), { title, at })
-    if (drafts === mine && detail?.issue.identifier === i.identifier) {
+    if (drafts === mine && detail?.issue.uid === i.uid) {
       detail.issue.title = title
       detail.asked = at
       detail.failed = ++asks
@@ -1547,7 +1547,7 @@ function titleBox(i) {
   }
   const sendTitle = async (draft, title, again, known) => {
     const send = async (from) => {
-      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }, { keepalive: true }) } catch (e) {
+      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from, uid: i.uid }, { keepalive: true }) } catch (e) {
         if (!e.status || e.status >= 500) (draft.tried ??= new Set()).add(title)
         throw e
       }
@@ -1557,11 +1557,11 @@ function titleBox(i) {
     } catch (e) {
       // A previous save whose answer got lost may have succeeded, so check before treating 409 as somebody else's change.
       if (e.status !== 409 || !again || !draft.tried?.size) throw e
-      const now = (await api('GET', 'issues/' + i.identifier)).issue.title
-      if (!draft.tried.has(now)) throw e
-      remember(draft, now)
-      if (now === title) return
-      await send(now)
+      const got = (await api('GET', 'issues/' + i.identifier)).issue
+      if (got.uid !== i.uid || !draft.tried.has(got.title)) throw e
+      remember(draft, got.title)
+      if (got.title === title) return
+      await send(got.title)
     }
   }
   // Saves each committed title in order. One that couldn't be saved can be old by now, so it only replaces
@@ -1692,7 +1692,7 @@ function editor(key, start, label, onsave) {
   return h('div', { 'data-scope': key }, box, h('div.actions', null, h('button.btn.main', { onclick: submit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel'), takeImages(box, draft), h('span.count', null, 'Markdown works here')))
 }
 function description(i) {
-  if (drafts.description !== undefined) return editor('description', i.description, 'Description', (text, now) => api('PATCH', 'issues/' + i.identifier, { description: text, description_from: now }))
+  if (drafts.description !== undefined) return editor('description', i.description, 'Description', (text, now) => api('PATCH', 'issues/' + i.identifier, { description: text, description_from: now, uid: i.uid }))
   const edit = () => { drafts.description = { from: i.description, text: i.description }; render(); boxOf(drafts, 'description').focus() }
   return h('div.desc', { 'data-scope': 'description', tabindex: 0, role: 'button', 'aria-label': 'Edit description', onclick: (e) => { if (!e.target.closest('a') && !String(getSelection())) edit() }, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) { e.preventDefault(); edit() } } },
     i.description ? markdown(i.description) : h('span.faint', null, 'Add a description'))
