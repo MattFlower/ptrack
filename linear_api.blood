@@ -84,8 +84,10 @@ priv enum Node {
 /// Everything needed to answer one request.
 priv struct Api {
     access: Access
-    /// The person the key belongs to.
-    me: str
+    /// The number of the person the key belongs to.
+    user: i64
+    /// The name they have now. It may be another one than when the key was checked.
+    me: str = ""
     key_name: str
     /// Where ptrack is, for links.
     base: str
@@ -146,7 +148,7 @@ pub fn graphql_trouble(message: str) -> (u16, str) {
 /// Answers one GraphQL request with an HTTP status and JSON. `base` is the address ptrack was
 /// reached at, for the links in the answer.
 pub fn answer_graphql(caller: Caller, base: str, message: [u8]) -> (u16, str) needs { sql.Db } {
-    let .Key { name, key_name, access, .. } = caller else { return graphql_refusal("Send a ptrack API key in the Authorization header.") }
+    let .Key { user, key_name, access, .. } = caller else { return graphql_refusal("Send a ptrack API key in the Authorization header.") }
     let request = std.json.decode_bytes<GqlRequest>(message) catch {
         e => return failed(400, error_value("The request body isn't valid JSON for GraphQL: ${std.text.show(e)}", "BAD_REQUEST", "graphql error", "", 0))
     }
@@ -154,7 +156,7 @@ pub fn answer_graphql(caller: Caller, base: str, message: [u8]) -> (u16, str) ne
     let (mutation, plans) = plan_request(schema, request) catch {
         e => return failed(400, error_value(e.message, if e.syntax { "GRAPHQL_PARSE_FAILED" } else { "GRAPHQL_VALIDATION_FAILED" }, "graphql error", "", e.line))
     }
-    let api = Api { access: access.clone(), me: name.clone(), key_name: key_name.clone(), base: base.clone(), schema }
+    let api = Api { access: access.clone(), user, key_name: key_name.clone(), base: base.clone(), schema }
     let at = ""
     match try api.run(mutation, plans, mut at) {
         .Ok(data) => {
@@ -164,6 +166,7 @@ pub fn answer_graphql(caller: Caller, base: str, message: [u8]) -> (u16, str) ne
         }
         .Err(e) => match e {
             .NotFound { message: why } => failed(200, error_value(if why.starts_with("Entity not found") { why } else { "Entity not found: $why" }, "INPUT_ERROR", "invalid input", at, 0)),
+            .Denied { message: why } => graphql_refusal(why),
             .Forbidden { message: why } => failed(200, error_value(why, "FORBIDDEN", "forbidden", at, 0)),
             .Storage { message: why } => failed(500, error_value(why, "INTERNAL_SERVER_ERROR", "internal error", at, 0)),
             _ => failed(200, error_value(e.message(), "INPUT_ERROR", "invalid input", at, 0)),
@@ -195,6 +198,9 @@ priv fn Api.load_in(mut a: Api) needs { sql.Db } fails { Error } {
     a.teams = []
     for t in teams { if a.access.teams is .None || (a.access.teams ?? []).contains(t.id) { a.teams.push(t.clone()) } }
     a.users = sql"SELECT id, uid, name, color FROM users ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
+    // The key goes with its person.
+    let .Some(me) = by_id(a.users, .Some(a.user)) else { fail denied("That API key isn't valid. It may have been revoked.") }
+    a.me = me.name.clone()
     a.labels = sql"SELECT id, uid, name, color FROM labels ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
     a.projects = sql"SELECT id, uid, name, color FROM projects ORDER BY name".query_as<NamedRec>() catch { e => fail storage(e) }
     let ids = sql"SELECT id, uid, key, name, kind, position FROM statuses".query_as<StatusRec>() catch { e => fail storage(e) }
@@ -394,7 +400,7 @@ priv fn Api.scalar(mut a: Api, node: Node, name: str) -> std.json.Value needs { 
             "id" => text_value(it.uid),
             "name" | "displayName" => text_value(it.name),
             "email" => text_value(""),
-            "isMe" => .Bool { value: it.name == a.me },
+            "isMe" => .Bool { value: it.id == a.user },
             "active" => .Bool { value: true },
             "initials" => text_value(initials(it.name)),
             "avatarBackgroundColor" => text_value(it.color),
@@ -735,7 +741,10 @@ priv fn Api.find_team(a: Api, given: str) -> TeamRec fails { Error } {
     fail missing("Team", given)
 }
 
-priv fn Api.find_user(a: Api, given: str) -> NamedRec fails { Error } { named(a.users, "User", if given == "me" { a.me } else { given })? }
+priv fn Api.find_user(a: Api, given: str) -> NamedRec fails { Error } {
+    if given == "me" { return by_id(a.users, .Some(a.user)) ?? fail missing("User", given) }
+    named(a.users, "User", given)?
+}
 
 /// A name means the status as `team` sees it, and so does the id that the status has in another
 /// team. If that is triage and `team` doesn't use it, there is nothing to find.
@@ -1022,7 +1031,7 @@ priv fn newest_in(table: str) -> i64 needs { sql.Db } fails { Error } {
 priv fn Api.author(a: Api, input: std.json.Value) -> Actor fails { Error } {
     match given_text(input, "createAsUser") {
         .Some(name) => Actor.program("${clean("createAsUser", name, MAX_NAME)?}$VIA${a.key_name})"),
-        .None => Actor { name: "${a.me} (${a.key_name})", person: .Some(a.me.clone()) },
+        .None => Actor { name: "${a.me} (${a.key_name})", person: .Some(a.me.clone()), user: .Some(a.user) },
     }
 }
 
