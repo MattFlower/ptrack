@@ -297,6 +297,26 @@ test "a text that somebody else changed meanwhile isn't replaced" {
     }
 }
 
+test "a patch with an old issue's uid doesn't touch a replacement with the same identifier" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let old = quick("Old")?
+        let old_team = workspace("ada")?.teams[0].id
+        delete_issue(Actor.of("ada"), old.identifier)?
+        delete_team(Actor.of("ada"), old_team)?
+        let _ = create_team(Actor.of("ada"), "PT", "PTrack")?
+        let fresh = quick("Prepare release")?
+        assert fresh.identifier == old.identifier && fresh.uid != old.uid
+        provide { Web([]) } {
+            assert send(me, .Patch, "/api/issues/PT-1", "{\"title\":\"Fix old importer\",\"uid\":\"${old.uid}\"}").status == 404
+            assert get_issue("PT-1")?.issue.title == "Prepare release"
+            assert send(me, .Patch, "/api/issues/PT-1", "{\"title\":\"Ready\",\"uid\":\"${fresh.uid}\"}").status == 200
+            assert get_issue("PT-1")?.issue.title == "Ready"
+        }
+    }
+}
+
 test "saving a comment again with the same text is no edit" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?

@@ -11,7 +11,7 @@ priv const MAX_NAME: u64 = 80
 priv const MAX_BODY: u64 = 200_000
 priv const COLORS: [str; 8] = ["#c8553d", "#2f7f79", "#b7892b", "#6a5a94", "#4d7c3a", "#a34a72", "#3c6e9e", "#8a7a5c"]
 
-priv const ISSUE_COLUMNS: str = r#"SELECT t.key || '-' || i.number AS identifier, t.key AS team, i.title, i.description,
+priv const ISSUE_COLUMNS: str = r#"SELECT t.key || '-' || i.number AS identifier, i.uid, t.key AS team, i.title, i.description,
  i.status, i.priority, u.name AS assignee, p.name AS project,
  (SELECT pt.key || '-' || pi.number FROM issues pi JOIN teams pt ON pt.id = pi.team_id WHERE pi.id = i.parent_id) AS parent,
  (SELECT group_concat(name, char(31)) FROM (SELECT l.name AS name FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = i.id ORDER BY l.name)) AS labels,
@@ -27,6 +27,7 @@ priv const ISSUE_COLUMNS: str = r#"SELECT t.key || '-' || i.number AS identifier
 @derive(sql.Row)
 priv struct IssueRow {
     identifier: str
+    uid: str
     team: str
     title: str
     description: str
@@ -54,6 +55,7 @@ priv fn IssueRow.to_issue(r: IssueRow) -> Issue {
     }
     Issue {
         identifier: r.identifier.clone(),
+        uid: r.uid.clone(),
         team: r.team.clone(),
         title: r.title.clone(),
         description: r.description.clone(),
@@ -475,6 +477,10 @@ priv fn update_issue_in(actor: Actor, identifier: str, patch: IssuePatch) -> Iss
 }
 
 priv fn apply_issue_patch_in(id: i64, patch: IssuePatch) needs { sql.Db } fails { Error } {
+    if patch.uid is .Some(uid) {
+        let actual = sql"SELECT uid FROM issues WHERE id = $id".scalar<str>() catch { e => fail storage(e) }
+        if actual != uid { fail not_found("That issue no longer exists.") }
+    }
     match patch.title {
         .Set(value) => {
             let title = clean("A title", value, MAX_TITLE)?

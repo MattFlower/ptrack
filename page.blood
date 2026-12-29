@@ -378,13 +378,13 @@ function toast(text) {
 
 const MIN_I64 = -9223372036854775808n, MAX_I64 = 9223372036854775807n
 
-async function api(method, path, body) {
+async function api(method, path, body, { keepalive = false } = {}) {
   // Whoever is signed in now would be the one who sent it. If that is somebody else, it is never sent.
   while (unsure && path !== 'revision' && !(method === 'GET' && path === 'session')) await unsure
   let res
   try {
     const file = body instanceof Blob
-    res = await fetch('/api/' + path, { method, headers: { ...(login && { 'Ptrack-Login': login }), ...(body && { 'Content-Type': file ? body.type : 'application/json' }) }, body: file ? body : body ? JSON.stringify(body) : undefined })
+    res = await fetch('/api/' + path, { method, keepalive, headers: { ...(login && { 'Ptrack-Login': login }), ...(body && { 'Content-Type': file ? body.type : 'application/json' }) }, body: file ? body : body ? JSON.stringify(body) : undefined })
   } catch { throw new Error("Can't reach ptrack. Is it still running?") }
   // Somebody else signed in, and the server did nothing. This waits for the page to load again for them.
   if (res.status === 412) { replace(); await unsure }
@@ -485,25 +485,25 @@ async function refresh() {
     else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
   }
   if (detail) {
-    const id = detail.issue.identifier, opened = detail.opened, asked = ++asks
+    const id = detail.issue.identifier, uid = detail.issue.uid, opened = detail.opened, asked = ++asks
     detail.failed = 0
     let now, gone = false
     try { now = await api('GET', 'issues/' + id) } catch (e) { gone = e.status === 404 }
     while (pressed) await pressed
     // Meanwhile it may have been closed, or another issue opened. If what shows is already newer by
     // revision or request order, then this answer is out of date.
-    if (detail && detail.issue.identifier === id && (now ? isNewer(now.revision, asked, detail.revision, detail.asked, detail.overlap, detail.partial) : detail.asked < asked)) {
+    if (detail && detail.issue.uid === uid && (now && now.issue.uid === uid ? isNewer(now.revision, asked, detail.revision, detail.asked, detail.overlap, detail.partial) : detail.asked < asked)) {
       // It was already being opened again when this was asked, so only a new answer can be relied on.
       if (detail.opened !== opened) return refresh()
-      if (now) {
+      if (now && now.issue.uid === uid) {
         const saved = titled.get(issueKey(now.issue))
         if (saved && (asked > saved.at || (now.revision !== undefined && saved.revision !== undefined && now.revision >= saved.revision))) {
           titled.delete(issueKey(now.issue))
         }
         detail = { ...now, asked: Math.max(detail.asked, asked), overlap: asks, opened, failed: detail.failed }
       }
-      // Only a deleted issue closes. Any other failure may be over soon.
-      else if (!gone) detail.failed = Math.max(detail.failed, asked)
+      // Only a deleted issue (or one replaced by another with the same identifier) closes. Any other failure may be over soon.
+      else if (!now && !gone) detail.failed = Math.max(detail.failed, asked)
       else {
         // If it is being opened again, an answer from before it was deleted must not bring it back.
         if (opening && opening.id === id) opening = null
@@ -1351,7 +1351,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
   const stale = !!saved && asked < saved.at && (loaded.revision === undefined || saved.revision === undefined || loaded.revision < saved.revision)
   if (saved && !stale) titled.delete(issueKey(loaded.issue))
   if (stale) { loaded.issue.title = saved.title; loaded.revision = saved.revision; asked = saved.at }
-  const again = detail && detail.issue.identifier === loaded.issue.identifier
+  const again = detail && detail.issue.uid === loaded.issue.uid
   // If a refresh that is already newer shows this issue, then this answer is out of date.
   if (!again || isNewer(loaded.revision, asked, detail.revision, detail.asked, detail.overlap, detail.partial, !stale)) {
     detail = { ...loaded, asked: again ? Math.max(detail.asked, asked) : asked, overlap: asks, partial: stale, opened: mine, failed: again ? detail.failed : 0 }
@@ -1392,6 +1392,8 @@ function closeMenus() {
   }
 }
 addEventListener('popstate', () => { if (ws) { closeMenus(); route(false) } })
+// Leaving for another document (such as Back across a reload) doesn't run `popstate` or blur the title box.
+addEventListener('pagehide', () => { if (ws && !unsure && !replaced) commitTitle(true) })
 /** The issue that the address names, or null. The server ignores a plus and zeros in front of the number and the case of A to Z only. */
 function named() {
   const m = /^\/issue\/(.+)$/.exec(location.pathname)
@@ -1428,10 +1430,10 @@ function turnOn() {
   if (held && document.activeElement === document.body) held.focus({ preventScroll: true })
 }
 
-const issueKey = (i) => i.identifier + ' ' + i.created_at
+const issueKey = (i) => i.uid
 /**
- * The drafts of every issue that was open, until ptrack is loaded again. They are found by when it was created
- * too, because a team that is deleted and added again starts over with the same identifiers.
+ * The drafts of every issue that was open, until ptrack is loaded again. They are found by `uid`,
+ * because a team that is deleted and added again starts over with the same identifiers.
  */
 const kept = {}
 /** The last title this page saved or confirmed for an issue, with its `asks` number, so an older GET on reopen can't redraw the old title. */
@@ -1454,10 +1456,10 @@ function draftsOf(i) {
 function dropTitle(all) { if (all.title && !all.title.busy && !all.title.failed) delete all.title }
 
 /** Saves a title that still has the focus before leaving its issue, in every browser. */
-function commitTitle() {
+function commitTitle(unload = false) {
   if (!detail || leaving()) return
   const box = boxOf(drafts, 'title')
-  if (box && document.activeElement === box) box.commit()
+  if (box && document.activeElement === box) box.commit(unload)
 }
 
 /** Whether the panel is being redrawn or cleared, so removing the focused title box must not save it. */
@@ -1484,7 +1486,7 @@ function renderPanel() {
     return
   }
   panel.hidden = false
-  const i = detail.issue, key = issueKey(i), same = panel.dataset.id === key
+  const i = detail.issue, key = i.identifier + ' ' + i.uid, same = panel.dataset.id === key
   if (!same) drafts = draftsOf(i)
   const restore = same ? saveFocus(panel) : null, top = panel.scrollTop
   panel.dataset.id = key
@@ -1560,7 +1562,7 @@ function titleBox(i) {
   const remember = (draft, title, rev) => {
     const at = ++asks
     const cur = titled.get(issueKey(i))
-    const openSame = drafts === mine && detail?.issue.identifier === i.identifier
+    const openSame = drafts === mine && detail?.issue.uid === i.uid
     const higherDetail = openSame && rev !== undefined && detail.revision !== undefined && detail.revision > rev
     const haveDetail = higherDetail || (openSame && !detail.partial && rev !== undefined && detail.revision === rev)
     if (!haveDetail && (!cur || rev === undefined || cur.revision === undefined || rev >= cur.revision)) {
@@ -1583,7 +1585,7 @@ function titleBox(i) {
   }
   const sendTitle = async (draft, title, again, known) => {
     const send = async (from) => {
-      try { return await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }) } catch (e) {
+      try { return await api('PATCH', 'issues/' + i.identifier, { title, title_from: from, uid: i.uid }, { keepalive: true }) } catch (e) {
         if (!e.status || e.status >= 500) (draft.tried ??= new Set()).add(title)
         throw e
       }
@@ -1594,11 +1596,11 @@ function titleBox(i) {
       // A previous save whose answer got lost may have succeeded, so check before treating 409 as somebody else's change.
       if (e.status !== 409 || !again || !draft.tried?.size) throw e
       const loaded = await api('GET', 'issues/' + i.identifier)
-      const now = loaded.issue.title
-      if (!draft.tried.has(now)) throw e
-      remember(draft, now, loaded.revision)
-      if (now === title) return loaded
-      return await send(now)
+      const got = loaded.issue
+      if (got.uid !== i.uid || !draft.tried.has(got.title)) throw e
+      remember(draft, got.title, loaded.revision)
+      if (got.title === title) return loaded
+      return await send(got.title)
     }
   }
   // Saves each committed title in order. One that couldn't be saved can be old by now, so it only replaces
@@ -1664,14 +1666,18 @@ function titleBox(i) {
     // Drawing the panel again could swallow the click that took the focus away, so this only updates the note.
     updateNote()
   }
-  const commit = (ask) => {
+  const commit = (ask, unload = false) => {
     const draft = mine.title, title = draft?.text.trim()
     if (!draft) return
     if (!title) { reset(); return }
     if (draft.busy) {
       if (title === draft.sent?.title) { draft.next = null; draft.sent.raw = draft.text; return }
-      if (draft.next?.title === title) { draft.next.text = draft.text; draft.next.ask ||= !!ask; return }
-      draft.next = { text: draft.text, title, ask: !!ask }
+      if (draft.next?.title === title) { draft.next.text = draft.text; draft.next.ask ||= !!ask }
+      else draft.next = { text: draft.text, title, ask: !!ask }
+      // The outgoing document may not survive until the first PATCH finishes, so send the latest title now.
+      if (unload && (!draft.failed || draft.known === draft.from || draft.tried?.has(draft.known) || title === draft.known)) {
+        api('PATCH', 'issues/' + i.identifier, { title, title_from: draft.failed ? draft.known : undefined, uid: i.uid }, { keepalive: true }).catch(() => {})
+      }
       return
     }
     if (!draft.failed && title === draft.known) { reset(); return }
@@ -1692,7 +1698,7 @@ function titleBox(i) {
     // navigation saves a focused title first, so turning the panel off afterwards must not save again.
     onblur: (e) => { if (!drawing && boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && detail) commit() },
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(true); box.blur() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
-  box.commit = () => commit()
+  box.commit = (unload) => commit(false, unload)
   // Not every browser gives a button the focus when it is clicked, so the box keeps it then.
   const text = h('p.faint'), note = h('div.unsaved', { 'data-scope': 'title', onmousedown: (e) => e.preventDefault() }, text,
     h('div.actions', null, h('button.btn.main', { onclick: () => commit(true) }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
@@ -1730,7 +1736,7 @@ function editor(key, start, label, onsave) {
   return h('div', { 'data-scope': key }, box, h('div.actions', null, h('button.btn.main', { onclick: submit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel'), takeImages(box, draft), h('span.count', null, 'Markdown works here')))
 }
 function description(i) {
-  if (drafts.description !== undefined) return editor('description', i.description, 'Description', (text, now) => api('PATCH', 'issues/' + i.identifier, { description: text, description_from: now }))
+  if (drafts.description !== undefined) return editor('description', i.description, 'Description', (text, now) => api('PATCH', 'issues/' + i.identifier, { description: text, description_from: now, uid: i.uid }))
   const edit = () => { drafts.description = { from: i.description, text: i.description }; render(); boxOf(drafts, 'description').focus() }
   return h('div.desc', { 'data-scope': 'description', tabindex: 0, role: 'button', 'aria-label': 'Edit description', onclick: (e) => { if (!e.target.closest('a') && !String(getSelection())) edit() }, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) { e.preventDefault(); edit() } } },
     i.description ? markdown(i.description) : h('span.faint', null, 'Add a description'))
@@ -2757,7 +2763,7 @@ addEventListener('keydown', (e) => { if (unsure) { e.stopImmediatePropagation();
 /** Picks up changes made elsewhere, such as by an agent over MCP. */
 async function check() {
   if (replaced) return
-  if (!ws) { if (!$('gate').hidden) await checkGate(); return }
+  if (!ws) { await ($('gate').hidden ? start() : checkGate()); return }
   const before = told
   try {
     const now = await api('GET', 'revision')
@@ -2809,16 +2815,37 @@ document.addEventListener('visibilitychange', () => {
   if (!ws && !$('gate').hidden && !replaced) hide()
   poll()
 })
+/** While the page loads, and from then on once that worked. If it didn't, the next check tries again. */
+let started = false
 async function start() {
-  const session = await api('GET', 'session')
-  // Somebody can have signed in after this was asked.
-  if (!session.me && told) { location.reload(); return }
-  if (!session.me) { gate(session.logins); return }
-  login = session.login
-  ws = await api('GET', 'workspace')
+  if (started) return
+  started = true
+  try {
+    // The time before can have found somebody whose session has ended since.
+    login = null
+    const session = await api('GET', 'session')
+    // An answer that was cut off has no `me` at all. That doesn't mean that nobody is signed in.
+    if (session.me === undefined) throw new Error('Something went wrong.')
+    // Somebody can have signed in after this was asked.
+    if (!session.me && told) { location.reload(); return }
+    if (!session.me) { gate(session.logins); return }
+    login = session.login
+    const first = await api('GET', 'workspace')
+    if (!first.issues) throw new Error('Something went wrong.')
+    ws = first
+  } catch (e) {
+    started = false
+    stuck(e.message)
+    return
+  }
   route(true)
   // Somebody signed in while this was loading, so it can be about either of them.
   if (told) { hide(); check() }
+}
+/** Says why the page is still empty, for as long as it is. A screen reader hears it again only when it changes. */
+function stuck(text) {
+  const said = text + ' The page loads as soon as ptrack answers.'
+  if ($('issues').textContent !== said) $('issues').replaceChildren(h('div.empty', null, h('p', { role: 'alert' }, said)))
 }
 start().catch((e) => toast(e.message))
 "###
