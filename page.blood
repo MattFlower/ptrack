@@ -2392,6 +2392,8 @@ function manage() {
 
 // ---- Signing in and your account ----
 
+/** While the sign-in form waits for an answer. Loading the page again then could lose who that signs in. */
+let signingIn = false
 function gate(logins) {
   for (const id of ['bar', 'stage']) $(id).hidden = true
   $('gate').hidden = false
@@ -2407,8 +2409,13 @@ function gate(logins) {
   const button = h('button.btn.main', null, 'Sign in')
   $('gate').replaceChildren(h('form.form', { onsubmit: async (e) => {
     e.preventDefault()
-    button.disabled = true
-    try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) { wrong.textContent = e.message; button.disabled = false; password.select() }
+    button.disabled = signingIn = true
+    try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) {
+      signingIn = false
+      // Somebody signed in from another tab in the meantime, which has already emptied this form.
+      if (told) { location.reload(); return }
+      wrong.textContent = e.message; button.disabled = false; password.select()
+    }
   } }, brand, h('label', null, 'Name', name), h('label', null, 'Password', password), wrong, button))
   name.focus()
 }
@@ -2657,11 +2664,21 @@ async function check() {
 const poll = () => { if (!document.hidden) check() }
 /** Signing in tells the other tabs, which hide what they show and check at once who that was, also in the background. */
 const tabs = new BroadcastChannel('ptrack')
-tabs.onmessage = () => { told++; if (ws) { hide(); check() } }
+tabs.onmessage = () => {
+  told++
+  if (ws) { hide(); check(); return }
+  // While the page still loads, `start` looks at `told` itself.
+  if ($('gate').hidden) return
+  // What was typed into the sign-in form can be somebody else's by now, so it goes at once, however long loading takes.
+  $('gate').replaceChildren()
+  if (!signingIn) location.reload()
+}
 setInterval(poll, 2000)
 document.addEventListener('visibilitychange', poll)
 async function start() {
   const session = await api('GET', 'session')
+  // Somebody can have signed in after this was asked.
+  if (!session.me && told) { location.reload(); return }
   if (!session.me) { gate(session.logins); return }
   login = session.login
   ws = await api('GET', 'workspace')
