@@ -505,14 +505,14 @@ test "programs see triage the way Linear shows it" {
             assert answer(key, "{ issues(filter: {state: {type: {eq: \"triage\"}}}) { nodes { identifier } } }", "") == r#"{"data":{"issues":{"nodes":[{"identifier":"WEB-2"}]}}}"#
 
             let accept = "mutation { issueUpdate(id: \"WEB-2\", input: {stateId: \"Todo\"}) { success } }"
-            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: ["Grace"], remove_members: ["ada"] })?
+            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: [id_of("Grace")?], remove_members: [id_of("ada")?] })?
             assert answer(key, accept, "").contains("Only members of Website can take it out")
             // A key without Read isn't told whose issue it is, or where it waits.
             for scope in ["issues:create", "write"] {
                 let said = answer(key_for(scope, [scope.clone()], .None)?, accept, "")
                 assert said.contains("FORBIDDEN") && !said.contains("Website") && !said.contains("triage")
             }
-            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: ["ada"] })?
+            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: [id_of("ada")?] })?
             assert answer(key, accept, "").contains("true") && get_issue("WEB-2")?.issue.status == "todo"
             // Only the statuses of teams with triage include it.
             assert answer(key, "mutation { issueCreate(input: {teamId: \"PT\", title: \"x\", stateId: \"Triage\"}) { success } }", "").contains("Entity not found: WorkflowState")
