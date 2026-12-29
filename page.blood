@@ -1383,39 +1383,132 @@ function joinBox(t) {
 function grow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 2 + 'px' }
 /**
  * The title, which is saved when it loses the focus. One that couldn't be saved stays in the box, and the
- * note under it says so. `busy` is the last request that is still on its way, with the text that it sent,
- * because more can be typed and sent meanwhile. `from` is the title that the text is meant to replace.
+ * note under it says so. Only one save runs at a time, and a change committed meanwhile waits in `next` so
+ * the last one always wins. `from` is the title that the text is meant to replace, `known` is the last
+ * title heard from the server, and `tried` holds titles whose answer was lost.
  */
 function titleBox(i) {
   const mine = drafts
-  // The server can have saved it even though its answer never came.
-  if (mine.title?.failed && mine.title.text.trim() === i.title) delete mine.title
-  // One that couldn't be saved can be old by now. It only replaces what somebody else wrote since if whoever
-  // typed it agrees. That is asked with `ask`, and not for just leaving the box.
-  const commit = async (ask) => {
-    const draft = mine.title, title = draft?.text.trim(), again = draft?.failed
-    if (!draft || draft.busy?.text === draft.text) return
-    if (!title || title === i.title) { reset(); return }
-    if (again && i.title !== draft.from && !(ask && confirm('Somebody changed this title after you started. Replace it with yours?'))) return
-    const sent = draft.busy = { text: draft.text }
-    await act(async () => {
-      let failed = true
-      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: again ? i.title : undefined }); failed = false } finally {
-        // The answer to an older request says nothing about what was sent since, even if that is the same text.
-        if (draft.busy === sent) draft.failed = failed
-      }
-      // Shows until the issue is loaded again, or for longer if that fails.
-      i.title = draft.from = title
-      if (draft.busy === sent && draft.text === sent.text && mine.title === draft) delete mine.title
-    })
-    if (draft.busy === sent) draft.busy = null
-    // Drawing the panel again could swallow the click that took the focus away, so this only updates the note.
-    boxOf(mine, 'title')?.nextSibling.update()
+  const sync = (draft) => {
+    if (draft.failed && draft.known !== draft.from) {
+      if (draft.tried?.has(draft.known)) draft.from = draft.known
+      if (!draft.busy && !draft.next && draft.text.trim() === draft.known && mine.title === draft) delete mine.title
+    }
   }
-  const reset = () => { delete mine.title; box.value = i.title; grow(box); note.update() }
+  if (mine.title && (!mine.title.asked || detail.asked > mine.title.asked)) {
+    mine.title.known = i.title
+    // The server can have saved a title even though its answer never came.
+    if (!mine.title.busy) sync(mine.title)
+  }
+  const updateNote = () => boxOf(mine, 'title')?.nextSibling.update()
+  const sendTitle = async (draft, title, again, known) => {
+    const send = async (from) => {
+      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }) } catch (e) {
+        if (!e.status || e.status >= 500) (draft.tried ??= new Set()).add(title)
+        throw e
+      }
+    }
+    try {
+      await send(again ? known : undefined)
+    } catch (e) {
+      // A previous save whose answer got lost may have succeeded, so check before treating 409 as somebody else's change.
+      if (e.status !== 409 || !again || !draft.tried?.size) throw e
+      const now = (await api('GET', 'issues/' + i.identifier)).issue.title
+      if (!draft.tried.has(now)) throw e
+      draft.from = draft.known = now
+      draft.asked = asks
+      if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = now
+      if (now === title) return
+      await send(now)
+    }
+  }
+  // Saves each committed title in order. One that couldn't be saved can be old by now, so it only replaces
+  // what somebody else wrote since if whoever typed it agrees (`ask`, and not for just leaving the box).
+  const drain = async (draft) => {
+    draft.busy = true
+    while (mine.title === draft && draft.next) {
+      let needRefresh = false, error = null
+      while (mine.title === draft && draft.next) {
+        const { text: raw, title, ask } = draft.next
+        draft.next = null
+        const again = !!draft.failed, known = draft.known
+        if (title === known && !draft.tried?.size && (!again || known !== draft.from)) {
+          if (draft.text === raw && mine.title === draft) {
+            delete mine.title
+            const el = boxOf(mine, 'title')
+            if (el) { el.value = known; grow(el) }
+          }
+          continue
+        }
+        if (draft.tried?.has(known)) draft.from = known
+        if (again && known !== draft.from && title !== known && !(ask && confirm('Somebody changed this title after you started. Replace it with yours?'))) {
+          draft.next = null
+          error = null
+          break
+        }
+        draft.sent = { title, raw }
+        try {
+          await sendTitle(draft, title, again, known)
+        } catch (e) {
+          draft.failed = true
+          // Somebody else changed the title, or the issue can't be saved to, so stop here instead of sending over it.
+          if (e.status && e.status !== 400 && e.status !== 422 && e.status < 500) draft.next = null
+          error = e
+          draft.sent = null
+          if (draft.next) continue
+          break
+        }
+        draft.failed = false
+        draft.tried = null
+        // Shows until the issue is loaded again, or for longer if that fails.
+        draft.from = draft.known = title
+        draft.asked = asks
+        if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = title
+        needRefresh = true
+        error = null
+        if (!draft.next && draft.text === draft.sent.raw && mine.title === draft) delete mine.title
+        draft.sent = null
+      }
+      if (error) {
+        toast(error.message)
+        await refresh().catch(() => {})
+      } else if (needRefresh) {
+        draft.busy = false
+        updateNote()
+        await refresh().catch((e) => toast(e.message))
+        updateNote()
+        return
+      }
+    }
+    draft.busy = false
+    draft.sent = null
+    sync(draft)
+    // Drawing the panel again could swallow the click that took the focus away, so this only updates the note.
+    updateNote()
+  }
+  const commit = (ask) => {
+    const draft = mine.title, title = draft?.text.trim()
+    if (!draft) return
+    if (!title) { reset(); return }
+    if (draft.busy) {
+      if (title === draft.sent?.title) { draft.next = null; draft.sent.raw = draft.text; return }
+      if (draft.next?.title === title) { draft.next.text = draft.text; draft.next.ask ||= !!ask; return }
+      draft.next = { text: draft.text, title, ask: !!ask }
+      return
+    }
+    if (!draft.failed && title === draft.known) { reset(); return }
+    draft.next = { text: draft.text, title, ask: !!ask }
+    drain(draft)
+  }
+  const reset = () => {
+    const draft = mine.title, keep = draft?.next ? draft.next.text : draft?.sent?.raw
+    if (keep != null) draft.text = keep; else delete mine.title
+    const el = boxOf(mine, 'title')
+    if (el) { el.value = mine.title?.text ?? i.title; grow(el); el.nextSibling.update() }
+  }
   const cancel = () => { reset(); box.blur() }
   const box = h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: mine.title?.text ?? i.title,
-    oninput: () => { (mine.title ??= { from: i.title }).text = box.value; grow(box) },
+    oninput: () => { (mine.title ??= { from: i.title, known: i.title }).text = box.value; grow(box) },
     // Going to the buttons under it doesn't save it, or Cancel would come too late. After Back the issue isn't
     // open any more while the next one loads, and what is being typed must not be saved.
     onblur: (e) => { if (boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && (detail || !opening)) commit() },
@@ -1423,7 +1516,7 @@ function titleBox(i) {
   // Not every browser gives a button the focus when it is clicked, so the box keeps it then.
   const text = h('p.faint'), note = h('div.unsaved', { onmousedown: (e) => e.preventDefault() }, text,
     h('div.actions', null, h('button.btn.main', { onclick: () => commit(true) }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
-  note.update = () => { note.hidden = !mine.title?.failed; text.textContent = 'Saving this title failed. The last known title is “' + i.title + '”.' }
+  note.update = () => { note.hidden = !mine.title?.failed; text.textContent = 'Saving this title failed. The last known title is “' + (mine.title?.known ?? i.title) + '”.' }
   note.update()
   return h('div', null, box, note)
 }
