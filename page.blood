@@ -391,23 +391,83 @@ async function api(method, path, body) {
   return data
 }
 
+/**
+ * While a primary or middle pointer button is held down (or an issue is being dragged): a promise that
+ * resolves once it is released and any click has had a chance to run. Drawing the page again before then
+ * would replace what was pressed and swallow the click, or end the drag.
+ */
+let pressed = null, releasePress = null, releaseTimer = 0
+const pointers = new Map()
+function endPress() {
+  releaseTimer = 0
+  if (pointers.size || dragging || !pressed) return
+  const done = releasePress
+  pressed = releasePress = null
+  done()
+}
+function releaseSoon() {
+  if (!pressed || pointers.size || dragging || releaseTimer) return
+  // pointerup runs before mouseup and click, and microtasks run between them, so wait for the next task.
+  releaseTimer = setTimeout(endPress, 0)
+}
+function clearPress() {
+  pointers.clear()
+  clearTimeout(releaseTimer)
+  releaseTimer = 0
+  endPress()
+}
+addEventListener('pointerdown', (e) => {
+  // Native select popups can swallow the release, and renderFilters already leaves a focused select alone.
+  if ((e.button !== 0 && e.button !== 1) || (e.target instanceof Element && e.target.closest('select'))) return
+  clearTimeout(releaseTimer)
+  releaseTimer = 0
+  pointers.set(e.pointerId, e.pointerType)
+  if (!pressed) pressed = new Promise((resolve) => { releasePress = resolve })
+}, true)
+for (const kind of ['pointerup', 'pointercancel']) addEventListener(kind, (e) => {
+  if (!pointers.delete(e.pointerId)) return
+  releaseSoon()
+}, true)
+addEventListener('pointermove', (e) => {
+  if (e.pointerType === 'mouse' && e.buttons === 0 && pointers.delete(e.pointerId)) releaseSoon()
+}, true)
+addEventListener('contextmenu', (e) => {
+  if (!pointers.size) return
+  if (typeof e.pointerId === 'number') {
+    if (pointers.delete(e.pointerId)) releaseSoon()
+  } else if (e.ctrlKey) {
+    let dropped = false
+    for (const [id, type] of pointers) if (type === 'mouse') { pointers.delete(id); dropped = true }
+    if (dropped) releaseSoon()
+  }
+}, true)
+addEventListener('blur', clearPress)
+
 /** Runs a change, then reloads. Reports a failure instead of throwing, and says whether it worked. */
 async function act(work) {
-  try { await work(); await refresh(); return true } catch (e) { toast(e.message); await refresh().catch(() => {}); return false }
+  try { await work(); await refresh(); return true } catch (e) { toast(e.message); await refresh().catch(() => {}); while (pressed) await pressed; return false }
 }
 
+let wsAsked = 0, wsShown = 0
 async function refresh() {
+  const seen = ++wsAsked
   const next = await api('GET', 'workspace')
-  // Filters somebody is still changing are left alone.
-  const follow = place.page === 'view' && !viewChanged()
-  ws = next
-  if (!exists(place)) go(place, detail || opening ? null : 'replaceState')
-  else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
+  while (pressed) await pressed
+  // An older answer that arrived late must not replace a newer workspace.
+  if (seen > wsShown) {
+    wsShown = seen
+    // Filters somebody is still changing are left alone.
+    const follow = place.page === 'view' && !viewChanged()
+    ws = next
+    if (!exists(place)) go(place, detail || opening ? null : 'replaceState')
+    else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
+  }
   if (detail) {
     const id = detail.issue.identifier, opened = detail.opened, asked = ++asks
     detail.failed = 0
     let now, gone = false
     try { now = await api('GET', 'issues/' + id) } catch (e) { gone = e.status === 404 }
+    while (pressed) await pressed
     // Meanwhile it may have been closed, or another issue opened. If what shows was asked for later than
     // this, by opening it again or by another refresh, then this answer is out of date.
     if (detail && detail.issue.identifier === id && detail.asked < asked) {
@@ -830,7 +890,7 @@ async function makeView(name, filters) {
 function renameView(v) { const name = prompt('Rename ' + v.name + ' to:', v.name); if (name && name !== v.name) act(() => api('PATCH', 'views/' + v.id, { name })) }
 function deleteView(v) {
   if (!confirm('Delete the view ' + v.name + '? Its issues stay.')) return
-  act(async () => { await api('DELETE', 'views/' + v.id); if (place.id === v.id) go({ page: 'views', team: v.team }) })
+  act(async () => { await api('DELETE', 'views/' + v.id); while (pressed) await pressed; if (place.id === v.id) go({ page: 'views', team: v.team }) })
 }
 /** Says in words what a view shows. */
 function describe(f) {
@@ -905,7 +965,7 @@ function drag(i) {
       e.dataTransfer.effectAllowed = 'move'
       e.dataTransfer.setData('text/plain', dragging.join(', '))
     },
-    ondragend: () => { dragging = null; document.querySelectorAll('.over').forEach((x) => x.classList.remove('over')) },
+    ondragend: () => { dragging = null; document.querySelectorAll('.over').forEach((x) => x.classList.remove('over')); clearPress() },
   }
 }
 /** Drops into a status group, just above the item under the pointer, or at the end. */
@@ -1214,6 +1274,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
     try { loaded = await api('GET', 'issues/' + id.replace(/[?#]/g, encodeURIComponent)) } catch (e) { failed = e }
     if (opening !== mine) return
   }
+  while (pressed) { await pressed; if (opening !== mine) return }
   opening = null
   if (failed) {
     toast(failed.message)
@@ -1532,6 +1593,7 @@ function remove(t) {
   act(async () => {
     if (ids.length === 1) await api('DELETE', 'issues/' + ids[0])
     else await api('POST', 'issues/batch', { issues: ids, delete: true })
+    while (pressed) await pressed
     for (const id of ids) selected.delete(id)
     // The server may have read an issue that is still loading before it was deleted, so that must not open.
     const loading = opening && ids.includes(opening.id) ? opening : null
@@ -2455,8 +2517,8 @@ async function check() {
       if (before !== told) return
       unsure.end()
     }
-    // Drawing the list again would end a drag. The next check after it finds the change.
-    if (!dragging && (now.revision !== ws.revision || (detail && detail.failed > detail.asked))) await refresh()
+    // Drawing the list again would end a drag, or swallow a click. The next check after it finds the change.
+    if (!dragging && !pressed && (now.revision !== ws.revision || (detail && detail.failed > detail.asked))) await refresh()
   } catch (e) { if (unsure) explain(e.message) }
 }
 const poll = () => { if (!document.hidden) check() }
