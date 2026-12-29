@@ -434,11 +434,10 @@ priv fn sort_attachments(attachments: [LinearAttachment]) -> (Map<str, str>, Vec
 /// Copies the images that the import needs and says which ptrack image each address became. This
 /// happens before the import's transaction, so that the database isn't locked while downloading.
 /// If the import then fails, a later run uses the same copies, or they are swept away.
-priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, dry_run: bool, mut left: Vec<str>) -> Map<str, str> needs { LinearApi, sql.Db, std.sys.Random, std.sys.Stdio } fails { Error } {
+priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, attached: Map<str, str>, dry_run: bool, mut left: Vec<str>) -> Map<str, str> needs { LinearApi, sql.Db, std.sys.Random, std.sys.Stdio } fails { Error } {
     let known = imported_in()?
     let fresh: Set<str> = Set.new()
     let files: Vec<str> = []
-    let (attached, _) = sort_attachments(data.attachments)
     for i in data.issues {
         if !teams.contains(i.team.id) || i.trashed == .Some(true) || known.contains(i.id) { continue }
         fresh.insert(i.id.clone())
@@ -551,11 +550,12 @@ priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 n
 /// the work and then undoes it, so it reports exactly what a real run would do.
 pub fn import_linear(data: LinearData, only: [str], dry_run: bool) -> ImportSummary needs { LinearApi, sql.Db, std.sys.Random, std.sys.Stdio } fails { Error } {
     let teams = wanted_teams(data, only)?
+    let (attached, links) = sort_attachments(data.attachments)
     let left: Vec<str> = []
-    let copies = copy_images(data, teams, dry_run, mut left)?
+    let copies = copy_images(data, teams, attached, dry_run, mut left)?
     let tx = begin()?
     errdefer rollback(tx)
-    let out = provide { sql.InTx(tx) } { import_linear_in(data, teams, copies)? }
+    let out = provide { sql.InTx(tx) } { import_linear_in(data, teams, attached, links, copies)? }
     if dry_run { rollback(tx) } else { commit(tx)? }
     out.left = left
     out
@@ -721,7 +721,7 @@ priv fn assignee_in(source: str, people: Map<str, str>) -> Option<i64> needs { s
     .Some(id)
 }
 
-priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: Map<str, str>) -> ImportSummary needs { sql.Db } fails { Error } {
+priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached: Map<str, str>, links: Vec<LinearAttachment>, copies: Map<str, str>) -> ImportSummary needs { sql.Db } fails { Error } {
     let out = ImportSummary { images: copies.len() }
     recall_people_in(data.issues)?
     let earlier = known_people_in()?
@@ -730,7 +730,6 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()
     for l in data.labels { labels.insert(l.id.clone(), l.clone()) }
-    let (attached, links) = sort_attachments(data.attachments)
 
     // Linear id to ptrack id, for issues made now and by earlier runs.
     let known = imported_in()?
