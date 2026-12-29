@@ -563,8 +563,8 @@ test "a first Linear import copies and lists the files that are attached to an i
         data.comments = []
         // ENG-7 has an image and another file. The third issue is deleted, so its file doesn't matter.
         data.attachments = [
-            LinearAttachment { title: "Shot", url: "\nhttps://uploads.linear.app/w/sh\not?signature=abc", issue: LinearRef { id: "i1" } },
-            LinearAttachment { title: "Plan", url: "https://uploads.linear.app/w/plan", issue: LinearRef { id: "i1" } },
+            LinearAttachment { title: "Shot", url: "\nhttps://uploads.linear.app/w/sh\not?signature=abc", subtitle: .Some(" \n"), issue: LinearRef { id: "i1" } },
+            LinearAttachment { title: "Plan", url: "https://uploads.linear.app/w/plan", subtitle: .Some("Second\u{2028}draft"), issue: LinearRef { id: "i1" } },
             LinearAttachment { title: "Gone", url: "https://uploads.linear.app/w/gone", issue: LinearRef { id: "i3" } },
         ]
         for dry_run in [true, false] {
@@ -573,7 +573,7 @@ test "a first Linear import copies and lists the files that are attached to an i
             assert done.left[0].starts_with("https://uploads.linear.app/w/plan: ")
         }
         let copy = sql"SELECT id FROM images".scalar<str>()?
-        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Shot](/images/$copy)\n- [Plan](https://uploads.linear.app/w/plan)"
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Shot](/images/$copy)\n- [Plan](https://uploads.linear.app/w/plan) — Second draft"
     }
 }
 
@@ -827,6 +827,12 @@ test "a Linear import recognizes its files with the port named, and keeps other 
     // These open a link or stand by themselves.
     find_files("[https://a.example](https://uploads.linear.app/f) (https://uploads.linear.app/g) see(https://uploads.linear.app/h)", mut files)
     assert files == ["https://uploads.linear.app/f", "https://uploads.linear.app/g", "https://uploads.linear.app/h"]
+
+    // A backtick closes code, and is no part of the address before it.
+    files = []
+    find_files("`https://uploads.linear.app/w/c` and `https://uploads.linear.app/w/d?signature=e`.\n```\nhttps://uploads.linear.app/w/f```", mut files)
+    assert files == ["https://uploads.linear.app/w/c", "https://uploads.linear.app/w/d", "https://uploads.linear.app/w/f"]
+    assert use_copies("`https://uploads.linear.app/w/c`", copies) == "`/images/42`"
 
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?

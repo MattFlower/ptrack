@@ -315,7 +315,8 @@ priv fn url_len(text: str) -> u64 {
     let n: u64 = 0
     while n < text.len() {
         let c = text.byte(n)
-        if ends_url(c) || (c >= 192 && is_gap(std.text.decode_char(text, n).c)) { break }
+        // A backtick closes code in Markdown. An address has it only percent-encoded.
+        if c == '`' || ends_url(c) || (c >= 192 && is_gap(std.text.decode_char(text, n).c)) { break }
         n += 1
     }
     // Punctuation at the end belongs to the sentence.
@@ -475,6 +476,11 @@ priv fn imported_in() -> Map<str, i64> needs { sql.Db } fails { Error } {
     out
 }
 
+/// The attachment's subtitle as one line, if it says anything.
+priv fn subtitle_of(a: LinearAttachment) -> Option<str> {
+    if a.subtitle is .Some(s) && !s.trim().is_empty() { .Some(tidy(s, MAX_TITLE, "")) } else { .None }
+}
+
 /// Splits Linear's attachments into the lines that go into issue descriptions, by the Linear id of
 /// their issue, and the links that stay attachments. Files kept at Linear go into the text, where
 /// images are copied, and so does anything else that can't be a link.
@@ -489,7 +495,8 @@ priv fn sort_attachments(attachments: [LinearAttachment]) -> (Map<str, str>, Vec
         if web && a.url.len() <= MAX_URL && files_prefix(start) is .None { links.push(a); continue }
         let list = attached.get_cloned(a.issue.id) ?? ""
         let address = if web { link_address(a.url) } else { a.url.clone() }
-        list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})\n")
+        let about = if subtitle_of(a) is .Some(s) { " — $s" } else { "" }
+        list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})$about\n")
         attached.insert(a.issue.id.clone(), list)
     }
     (attached, links)
@@ -919,7 +926,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
         if !fresh.contains(a.issue.id) { continue }
         let id = known.get_cloned(a.issue.id) ?? 0
         let (url, title) = (a.url.clone(), tidy(a.title, MAX_TITLE, a.url))
-        let note: Option<str> = if a.subtitle is .Some(s) && !s.trim().is_empty() { .Some(tidy(s, MAX_TITLE, "")) } else { .None }
+        let note = subtitle_of(a)
         run_in(sql"INSERT OR IGNORE INTO attachments(issue_id, url, title, subtitle, creator, created_at, updated_at, uid) VALUES($id, $url, $title, $note, 'Linear', ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)})")?
     }
     // The names of everyone in Linear and in ptrack.
