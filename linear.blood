@@ -243,8 +243,30 @@ priv fn ensure_status_in(state: LinearState, mut out: ImportSummary) -> str need
         _ => "unstarted",
     }
     let theirs = tidy(state.name, MAX_NAME, kind)
-    let base = if status_key(theirs).is_empty() { kind.clone() } else { theirs.clone() }
     let all = list_statuses()?
+    // An earlier import could have stored this status with bidi controls intact. Reuse it so later
+    // imports don't split one Linear status across two local statuses.
+    let earlier = tidy_earlier(state.name, MAX_NAME, kind)
+    if has_control(earlier) {
+        let old_base = if status_key(earlier).is_empty() { kind.clone() } else { earlier.clone() }
+        let old_namesake = status_named(all, old_base)
+        let found = old_namesake.clone()
+        let tries: i64 = 0
+        while found is .Some(s) && (s.kind == "triage" || finishes(s.kind) != finishes(kind)) {
+            tries += 1
+            let ending = if tries == 1 { " $kind" } else { " $kind $tries" }
+            found = status_named(all, "${tidy_earlier(old_base, MAX_NAME - ending.len(), kind)}$ending")
+        }
+        if found is .Some(used) {
+            if old_namesake is .Some(s) && s.kind != kind {
+                let result = if used.id == s.id { "Its issues count as ${s.kind}." } else { "Its issues get \"${tidy(used.name, MAX_NAME, kind)}\" instead." }
+                let line = spaced("\"$theirs\" is ${state.kind} in Linear and ${s.kind} in ptrack. $result")
+                if !out.kinds.contains(line) { out.kinds.push(line) }
+            }
+            return used.key.clone()
+        }
+    }
+    let base = if status_key(theirs).is_empty() { kind.clone() } else { theirs.clone() }
     let namesake = status_named(all, base)
     let (name, found) = (base.clone(), namesake.clone())
     let tries: i64 = 0
@@ -294,7 +316,7 @@ priv fn files_prefix(lower: str) -> Option<u64> {
 priv fn ends_url(c: u8) -> bool { c <= ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\\' || c == '`' }
 
 /// Whether the character ends an address for the page, though it is outside ASCII.
-priv fn is_gap(c: u32) -> bool { is_wide_space(c) || is_control(c) }
+priv fn is_gap(c: u32) -> bool { is_wide_space(c) || (is_control(c) && !is_bidi(c)) }
 
 /// Whether what comes before `at` is no part of an address that goes on there. Square brackets can
 /// be, around an IPv6 host, and so can parentheses inside it. A space outside ASCII can't.
@@ -542,21 +564,28 @@ priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, attached: Map
 }
 
 /// `text` with a space for each character that `clean` refuses.
-priv fn spaced(text: str) -> str {
+priv fn spaced(text: str) -> str { spaced_by(text, true) }
+
+priv fn spaced_by(text: str, drop_bidi: bool) -> str {
     let out = ""
     let at: u64 = 0
     while at < text.len() {
         let next = std.text.decode_char(text, at)
-        if is_control(next.c) { out.push(" ") } else { out.push(text[at..at + next.len]) }
+        if is_control(next.c) && (drop_bidi || !is_bidi(next.c)) { out.push(" ") } else { out.push(text[at..at + next.len]) }
         at += next.len
     }
     out
 }
 
 /// Makes a Linear name acceptable to ptrack, which allows one line of limited length.
-priv fn tidy(raw: str, max: u64, fallback: str) -> str {
-    let text = spaced(raw).trim()
-    if text.is_empty() { text = spaced(fallback).trim() }
+priv fn tidy(raw: str, max: u64, fallback: str) -> str { tidy_by(raw, max, fallback, true) }
+
+/// What an import from before bidi controls were refused would have stored for `raw`.
+priv fn tidy_earlier(raw: str, max: u64, fallback: str) -> str { tidy_by(raw, max, fallback, false) }
+
+priv fn tidy_by(raw: str, max: u64, fallback: str, drop_bidi: bool) -> str {
+    let text = spaced_by(raw, drop_bidi).trim()
+    if text.is_empty() { text = spaced_by(fallback, drop_bidi).trim() }
     if text.len() <= max { text.clone() } else { text[..text.floor_char_boundary(max)].trim() }
 }
 
@@ -610,6 +639,14 @@ priv fn is_wide_space(c: u32) -> bool {
 priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 needs { sql.Db } fails { Error } {
     let table = kind.table()
     let label = tidy(name, MAX_NAME, "Unnamed")
+    if kind != .User {
+        // An earlier import could have stored this project or label with bidi controls intact.
+        let earlier = tidy_earlier(name, MAX_NAME, "Unnamed")
+        if has_control(earlier) {
+            let old = sql"SELECT id FROM ${sql.ident(table)} WHERE name = $earlier".scalar_opt<i64>() catch { e => fail storage(e) }
+            if old is .Some(id) { return id }
+        }
+    }
     let found = sql"SELECT id FROM ${sql.ident(table)} WHERE name = $label".scalar_opt<i64>() catch { e => fail storage(e) }
     if found is .Some(id) { return id }
     if kind == .User { check_person_name(label)? }
@@ -636,7 +673,7 @@ pub fn import_linear(data: LinearData, only: [str], dry_run: bool) -> ImportSumm
 }
 
 /// The teams to import, by their Linear id. The import's messages and summary name issues and teams by
-/// key, so a key that could add lines to them is refused.
+/// key, so a key that could add lines to them or reorder text is refused.
 priv fn wanted_teams(data: LinearData, only: [str]) -> Map<str, LinearTeam> fails { Error } {
     let teams: Map<str, LinearTeam> = Map.new()
     for t in data.teams {
@@ -693,11 +730,12 @@ priv fn other_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
     sql.column<str>(sql"SELECT u.name FROM users u LEFT JOIN import_assigned p ON p.user_id = u.id AND u.name = p.name WHERE p.user_id IS NULL") catch { e => fail storage(e) }
 }
 
-/// Names of the people in ptrack that are refused now, because they have a "(via" in them.
+/// Names of the people in ptrack that are refused now, because they have a "(via" or control
+/// character in them.
 priv fn marked_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
     let names = sql.column<str>(sql"SELECT name FROM users") catch { e => fail storage(e) }
     let out: Vec<str> = []
-    for name in names { if has_via(name) { out.push(name.clone()) } }
+    for name in names { if has_via(name) || has_control(name) { out.push(name.clone()) } }
     out
 }
 
@@ -749,7 +787,7 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str], ma
     let refused: Vec<KnownPerson> = []
     let waiting: Set<str> = Set.new()
     for k in known {
-        if k.user_id is .None && has_via(k.name) && !kept.contains(std.text.ascii_lower_str(k.name)) {
+        if k.user_id is .None && (has_via(k.name) || has_control(k.name)) && !kept.contains(std.text.ascii_lower_str(k.name)) {
             refused.push(k.clone())
             waiting.insert(k.source.clone())
             continue
@@ -765,7 +803,7 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str], ma
     }
     // From here on names are made up.
     for name in others { taken.insert(std.text.ascii_lower_str(name)) }
-    for k in refused { people.insert(k.source.clone(), free_name(k.name, k.name, mut taken)) }
+    for k in refused { people.insert(k.source.clone(), free_name(k.name, "Unnamed", mut taken)) }
     for u in users {
         if people.contains(u.id) { continue }
         let name = full_name(u)
@@ -793,8 +831,12 @@ priv fn free_name(base: str, fallback: str, mut taken: Set<str>) -> str {
 /// renamed since. `earlier` is who was known before this run.
 priv fn guesses_in(users: [LinearUser], earlier: [KnownPerson], people: Map<str, str>) -> Vec<str> needs { sql.Db } fails { Error } {
     let known: Set<str> = Set.new()
+    let renamed: Set<str> = Set.new()
     // Somebody whose earlier name is refused now got another one in this run, so they count as new.
-    for k in earlier { if people.get_cloned(k.source) == .Some(k.name.clone()) { known.insert(k.source.clone()) } }
+    for k in earlier {
+        if people.get_cloned(k.source) == .Some(k.name.clone()) { known.insert(k.source.clone()) }
+        else { renamed.insert(k.source.clone()) }
+    }
     let seen: Set<str> = Set.new()
     let shared: Set<str> = Set.new()
     for u in users {
@@ -806,7 +848,7 @@ priv fn guesses_in(users: [LinearUser], earlier: [KnownPerson], people: Map<str,
         if known.contains(u.id) { continue }
         let .Some(given) = people.get_cloned(u.id) else { continue }
         let real = linear_name(u)
-        if std.text.ascii_lower_str(given) == std.text.ascii_lower_str(real) && !shared.contains(std.text.ascii_lower_str(real)) && !is_shortened(u) { continue }
+        if std.text.ascii_lower_str(given) == std.text.ascii_lower_str(real) && !shared.contains(std.text.ascii_lower_str(real)) && !is_shortened(u) && !renamed.contains(u.id) { continue }
         let source = u.id.clone()
         let found = sql"SELECT u.name FROM import_people p JOIN import_assigned a ON a.user_id = p.user_id JOIN users u ON u.id = a.user_id AND u.name = a.name WHERE p.source = $source".scalar_opt<str>() catch { e => fail storage(e) }
         if found is .Some(name) { out.push("$name in ptrack is taken to be $real (display name ${tidy(u.display_name, MAX_NAME, "Unnamed")}) in Linear") }

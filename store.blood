@@ -100,16 +100,26 @@ priv fn one_of(what: str, value: str, allowed: [str]) -> str fails { Error } {
     fail invalid("Unknown $what \"$value\". Use one of: $list.")
 }
 
-/// Whether `c` is a line break or control character, which names and titles can't contain.
-priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029 }
+/// Whether `c` is a text-direction override, embedding or isolate, which can reorder text. Marks
+/// such as U+200F stay allowed for right-to-left text.
+priv fn is_bidi(c: u32) -> bool { (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) }
+
+/// Whether `c` is a line break, control character or text-direction control, which names and titles
+/// can't contain.
+priv fn is_control(c: u32) -> bool {
+    c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029 || is_bidi(c)
+}
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() { if is_control(c) { return true } }
+    false
+}
 
 priv fn clean(what: str, value: str, max: u64) -> str fails { Error } {
     let text = value.trim()
     if text.is_empty() { fail invalid("$what can't be empty.") }
     if text.len() > max { fail invalid("$what is too long (the limit is $max bytes).") }
-    for c in text.chars() {
-        if is_control(c) { fail invalid("$what can't contain line breaks or control characters.") }
-    }
+    if has_control(text) { fail invalid("$what can't contain line breaks or control characters.") }
     text
 }
 
