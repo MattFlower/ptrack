@@ -1021,9 +1021,12 @@ test "an imported comment by a bot or outside person never looks like it's from 
 test "an imported comment by a bot or outside person gets a name that nobody has" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
-        // One of them is only in ptrack, and the other only in Linear.
-        let _ = create_named(.User, "Sam (via Linear bot)", .None)?
-        let data = staffed(read_linear()?, [("u1", "Sam"), ("u2", "SAM (via Linear)")], [(1, "u1")])
+        // Such names are refused now, but people can have them from before.
+        for name in ["Sam (via Linear bot)", "SAM (via Linear)"] {
+            let id = create_named(.User, "Old", .None)?.id
+            run_in(sql"UPDATE users SET name = $name WHERE id = $id")?
+        }
+        let data = staffed(read_linear()?, [("u1", "Sam")], [(1, "u1")])
         let said = LinearComment { body: "Hi", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }) }
         let long = "a".repeat(MAX_NAME - 1)
         for name in ["Sam", "${long}1", "${long}2"] {
@@ -1038,6 +1041,23 @@ test "an imported comment by a bot or outside person gets a name that nobody has
         let names: Vec<str> = []
         for c in get_issue("ENG-1")?.comments { names.push(c.author.clone()) }
         assert names == ["Sam (via Linear bot) 2", "${long}1 (via Linear bot)", "${long}2 (via Linear bot)", "Sam (via Linear) 2"]
+    }
+}
+
+test "people from Linear never get a name that marks what a program wrote" {
+    let cases = [("Sam (via Slack)", "Sam via Slack"), ("Sam (via Slack) (via Git) x", "Sam via Slack via Git x"), ("Sam (via Slack (EU) relay)", "Sam via Slack (EU) relay"), ("Sam (via", "Sam via"), ("Sam (Via Slack)", "Sam (Via Slack)"), ("Sam (sam)", "Sam (sam)"), ("(via Slack)", "(via Slack)")]
+    for c in cases { assert without_via(c.0) == c.1 }
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = staffed(read_linear()?, [("u1", "Sam (via Slack)"), ("u2", "Sam via Slack")], [(1, "u1"), (2, "u2")])
+        data.comments.push(LinearComment { body: "Hi", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }), user: .Some(LinearRef { id: "u1" }) })
+        let _ = import_linear(data, [], false)?
+        assert worker(1)? == "Sam via Slack" && worker(2)? != "Sam via Slack"
+        assert get_issue("ENG-1")?.comments[0].author == "Sam via Slack"
+        // An older import may have stored the name of somebody who isn't in the list of people.
+        run_in(sql"INSERT INTO import_people(source, name) VALUES('u3', 'Bea (via Slack)')")?
+        let _ = import_linear(staffed(data, [("u3", "Bea")], [(3, "u3")]), [], false)?
+        assert worker(3)? == "Bea via Slack"
     }
 }
 

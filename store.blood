@@ -113,6 +113,19 @@ priv fn clean(what: str, value: str, max: u64) -> str fails { Error } {
     text
 }
 
+/// What comes before the name of the program in "Sam (via deploy script)", which is how texts show
+/// somebody whom only that program names. `Api.person` tells them from people by it, so no person's
+/// name may contain it.
+priv const VIA: str = " (via "
+
+/// Whether a person can't be called `name`. The space counts for a name that ends in "(via", because
+/// one follows when they use an API key, as in "Sam (key name)".
+priv fn has_via(name: str) -> bool { "$name ".contains(VIA) }
+
+priv fn check_person_name(name: str) fails { Error } {
+    if has_via(name) { fail invalid("A person's name can't contain \"(via\", because ptrack marks what programs write for others with it.") }
+}
+
 priv fn clean_body(what: str, value: str) -> str fails { Error } {
     if value.len() > MAX_BODY { fail invalid("$what is too long (the limit is $MAX_BODY bytes).") }
     value.clone()
@@ -855,6 +868,7 @@ pub fn create_named(kind: NamedKind, name: str, color: Option<str>) -> Named nee
 
 priv fn create_named_in(kind: NamedKind, name: str, color: Option<str>) -> Named needs { sql.Db } fails { Error } {
     let label = clean("A name", name, MAX_NAME)?
+    if kind == .User { check_person_name(label)? }
     let table = kind.table()
     let count = sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>() catch { e => fail storage(e) }
     let shade = COLORS[count.to_u64() % COLORS.len()].clone()
@@ -940,6 +954,7 @@ priv fn clean_color(value: str) -> str fails { Error } {
 
 pub fn rename_named(kind: NamedKind, id: i64, name: str) needs { sql.Db } fails { Error } {
     let label = clean("A name", name, MAX_NAME)?
+    if kind == .User { check_person_name(label)? }
     write_one(sql"UPDATE ${sql.ident(kind.table())} SET name = $label WHERE id = $id", "That ${kind.noun()} no longer exists.")?
 }
 
