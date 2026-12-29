@@ -1557,7 +1557,7 @@ function dialog(kind, ...kids) {
  */
 function menu(placeholder, options, { multi = false, nums = false, keys = false, free = null, done = null } = {}) {
   let at = Math.max(0, options.findIndex((o) => o.on)), list = options, pending = null
-  const box = h('div.opts', { role: 'listbox', onkeydown: ignoreHeld })
+  const box = h('div.opts', { role: 'listbox' })
   const input = h('input', { placeholder, 'aria-label': placeholder, readonly: keys, oninput: () => { at = 0; draw() } })
   const el = dialog('.menu', input, box)
   if (multi) {
@@ -1592,8 +1592,7 @@ function menu(placeholder, options, { multi = false, nums = false, keys = false,
   }
   input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); at = (at + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % (list.length || 1); draw() }
-    // Held down, Enter would go on to pick from the list that opens next.
-    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (!e.repeat) choose(list[at]) }
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); choose(list[at]) }
     if ((nums || keys) && !multi && !input.value && !e.metaKey && !e.ctrlKey && !e.altKey) {
       const hit = hitBy(options, e)
       if (hit) { e.preventDefault(); choose(hit) }
@@ -1601,9 +1600,6 @@ function menu(placeholder, options, { multi = false, nums = false, keys = false,
   })
   draw(); input.focus()
 }
-
-/** For a list of options or a form. For each repeat of a held Enter, browsers click a button that has the focus again, or submit the form. */
-const ignoreHeld = (e) => { if (e.repeat && e.key === 'Enter') e.preventDefault() }
 
 /** The option that a key picks. A key held down since it opened the menu picks nothing. */
 const hitBy = (options, e) => e.repeat || e.isComposing ? undefined : options.find((o) => o.num && o.num.toLowerCase() === e.key.toLowerCase())
@@ -1773,8 +1769,7 @@ const chooseEstimate = (t) => {
 function chooseDue(t) {
   const cur = shared(t, (i) => i.due_date || null)
   const input = h('input', { type: 'date', 'aria-label': 'Due date', value: cur || '' })
-  // The Enter that opened this can still be held down. It must not save the field, which is empty when the issues have different dates.
-  const el = dialog('.due', h('h2', null, 'Due date' + suffix(t)), h('form.form', { onkeydown: ignoreHeld, onsubmit: (e) => { e.preventDefault(); el.close(); apply(t, { due_date: input.value || null }) } }, input, h('div.actions', null, h('button.btn.main', null, 'Save'), h('button.btn', { type: 'button', onclick: () => { el.close(); apply(t, { due_date: null }) } }, 'No date'))))
+  const el = dialog('.due', h('h2', null, 'Due date' + suffix(t)), h('form.form', { onsubmit: (e) => { e.preventDefault(); el.close(); apply(t, { due_date: input.value || null }) } }, input, h('div.actions', null, h('button.btn.main', null, 'Save'), h('button.btn', { type: 'button', onclick: () => { el.close(); apply(t, { due_date: null }) } }, 'No date'))))
   input.focus()
 }
 
@@ -1941,7 +1936,7 @@ function openCtx(e, clicked) {
     const spec = entry.item.sub()
     let subAt = Math.max(0, spec.options().findIndex((o) => o.mark === '✓')), filtered = []
     const input = h('input', { placeholder: spec.placeholder, 'aria-label': spec.placeholder, readonly: spec.keys, oninput: () => { subAt = 0; drawSub() } })
-    const listBox = h('div.ctx-list', { role: 'menu', onkeydown: ignoreHeld })
+    const listBox = h('div.ctx-list', { role: 'menu' })
     subEl = h('div.ctx-sub', { onmouseenter: () => input.focus({ preventScroll: true }) }, input, listBox)
 
     const pickOpt = (o) => {
@@ -1985,7 +1980,7 @@ function openCtx(e, clicked) {
         subAt = (subAt + (e.key === 'ArrowDown' ? 1 : -1) + filtered.length) % (filtered.length || 1)
         drawSub()
       } else if (e.key === 'Enter' && !e.isComposing) {
-        e.preventDefault(); e.stopPropagation(); if (!e.repeat) pickOpt(filtered[subAt])
+        e.preventDefault(); e.stopPropagation(); pickOpt(filtered[subAt])
       } else if (e.key === 'ArrowLeft' && !input.value) {
         e.preventDefault(); e.stopPropagation(); closeSub(); menuEl.focus()
       } else if (e.key === 'Escape') {
@@ -2345,9 +2340,6 @@ addEventListener('keydown', (e) => {
     return
   }
   if (typing) return
-  // An Enter that picked something in a menu can still be held down. It must not open the issue at the cursor
-  // instead of the picked one, or click a button that has the focus again, such as Close.
-  if (e.repeat && e.key === 'Enter') { e.preventDefault(); return }
   const list = shown(), at = list.findIndex((i) => i.identifier === cursor), t = targets()
   const move = (n) => {
     if (!list.length) return
@@ -2394,6 +2386,20 @@ addEventListener('keydown', (e) => {
   const run = keys[e.key]
   if (run) { e.preventDefault(); run() }
 })
+
+/** What had the focus when Enter was last pressed, not counting the repeats while it is held down. */
+let entered = null
+// An Enter that picked something in a menu can still be held down when something else opens or gets the focus. Its
+// repeats must not click a button there, submit a form or start an edit, so they only add lines to the text box
+// that Enter was pressed in. This gets the key before any element's own listener.
+addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return
+  if (!e.repeat) { if (!e.isComposing) entered = e.target; return }
+  if (e.target === entered && e.target.tagName === 'TEXTAREA' && !e.metaKey && !e.ctrlKey) return
+  e.stopImmediatePropagation()
+  // While composing, what Enter does by itself is up to the input method.
+  if (!e.isComposing) e.preventDefault()
+}, true)
 
 /** The login that this page was loaded for. */
 let login = null

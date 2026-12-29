@@ -1103,6 +1103,40 @@ test "an import never gives a name it makes up to somebody who is in ptrack alre
     }
 }
 
+test "an import never takes a name that it shortened for somebody else's" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        let (whole, cut) = ("a".repeat(MAX_NAME), "a".repeat(MAX_NAME - 2))
+        let _ = create_named(.User, std.text.ascii_upper_str(whole), .None)?
+        // u2 really has the name in ptrack, even though u1 comes first. The spaces around it don't count.
+        let people: Vec<(str, str)> = [("u1", "${whole}b"), ("u2", " $whole "), ("u3", "${"c".repeat(MAX_NAME)}d")]
+        let _ = import_linear(staffed(sample, people, [(1, "u1"), (2, "u2"), (3, "u3")]), [], false)?
+        assert [worker(1)?, worker(2)?, worker(3)?] == ["$cut 2", std.text.ascii_upper_str(whole), "c".repeat(MAX_NAME)]
+        // Later imports find the same people.
+        let _ = import_linear(staffed(sample, people, [(4, "u1"), (5, "u3")]), [], false)?
+        assert [worker(4)?, worker(5)?] == ["$cut 2", "c".repeat(MAX_NAME)] && list_users()?.len() == 3
+        // The display name stands in for a missing name, and is shortened in the same way.
+        let shown = [LinearUser { id: "u4", name: " ", display_name: "${whole}b" }]
+        assert name_people(shown, [], [whole.clone()]).get("u4")? == "$cut 2"
+    }
+}
+
+test "the first import after an upgrade finds people by shortened names, and tells about them" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        let whole = "a".repeat(MAX_NAME)
+        let people: Vec<(str, str)> = [("u1", "${whole}b")]
+        let _ = import_linear(staffed(sample, people, [(1, "u1")]), [], false)?
+        upgrade()?
+        // Without ENG-1, only the name tells who they are.
+        let found = import_linear(staffed(sample, people, [(2, "u1")]), [], false)?
+        assert found.guessed == ["$whole in ptrack is taken to be $whole (display name sam) in Linear"]
+        assert worker(2)? == whole && list_users()?.len() == 1
+    }
+}
+
 test "the first import after an upgrade still finds people by the names that an import made up" {
     for change in ["in Linear", "in ptrack"] {
         provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
