@@ -1330,8 +1330,11 @@ test "migrate cleans previously stored bidi controls across tables" {
         let bad_team = create_team(Actor.of("Sam"), "TMP", "Temp")?.id
         let bad_key = "A\u{202e}BC"
         run_in(sql"UPDATE teams SET key = $bad_key, uid = 't-legacy' WHERE id = $bad_team")?
+        run_in(sql"UPDATE issues SET updated_at = '2020-01-01T00:00:00.000Z' WHERE id = 1")?
+        let rev_before = revision()?
 
         migrate()?
+        assert revision()? == rev_before + 1
         assert !has_any_bidi_in_db()?
         assert sql"SELECT name FROM users WHERE id = $clean_sam".scalar<str>()? == "Sam"
         assert sql"SELECT name FROM users WHERE id = $old_sam".scalar<str>()? == "Sam 2"
@@ -1340,6 +1343,7 @@ test "migrate cleans previously stored bidi controls across tables" {
         assert sql"SELECT key FROM statuses WHERE id = $old_status".scalar<str>()? == "review_2"
         assert sql"SELECT key FROM teams WHERE id = $bad_team".scalar<str>()? == "ABC"
         let detail = get_issue("PT-1")?
+        assert detail.issue.updated_at != "2020-01-01T00:00:00.000Z"
         assert detail.issue.status == "review_2"
         assert detail.comments[0].author == "Sam 2"
         assert detail.attachments.len() == 2 && sql"SELECT creator FROM attachments WHERE url = 'https://example.org/dup'".scalar<str>()? == "Sam 2"

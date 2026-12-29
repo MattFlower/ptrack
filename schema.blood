@@ -630,7 +630,7 @@ priv fn clean_bidi_in_db() needs { sql.Db } fails { sql.Error } {
                 let line = "- [${tidy(title, 200, address).replace("[", "(").replace("]", ")")}](${address})$about"
                 let desc = sql"SELECT description FROM issues WHERE id = $issue".scalar<str>()?
                 let joined = if desc.trim().is_empty() { line } else { "${trim_end_space(desc)}\n\n$line" }
-                let _ = sql"UPDATE issues SET description = $joined WHERE id = $issue".exec()?
+                let _ = sql"UPDATE issues SET description = $joined, updated_at = ${sql.frag(NOW)} WHERE id = $issue".exec()?
                 let _ = sql"DELETE FROM attachments WHERE id = $id".exec()?
                 continue
             }
@@ -661,6 +661,7 @@ priv fn clean_bidi_in_db() needs { sql.Db } fails { sql.Error } {
             }
             let _ = sql"UPDATE activity SET actor = $actor, old_value = $old_val, new_value = $new_val WHERE id = $id".exec()?
         }
+        let _ = sql"UPDATE meta SET revision = revision + 1".exec()?
     }
     sql.Db.commit(tx)?
 }
