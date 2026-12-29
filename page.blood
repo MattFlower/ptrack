@@ -400,6 +400,7 @@ async function api(method, path, body) {
  */
 let pressed = null, releasePress = null, releaseTimer = 0
 const pointers = new Map()
+function startPress() { if (!pressed) pressed = new Promise((resolve) => { releasePress = resolve }) }
 function endPress() {
   releaseTimer = 0
   if (pointers.size || dragging || !pressed) return
@@ -424,7 +425,7 @@ addEventListener('pointerdown', (e) => {
   clearTimeout(releaseTimer)
   releaseTimer = 0
   pointers.set(e.pointerId, e.pointerType)
-  if (!pressed) pressed = new Promise((resolve) => { releasePress = resolve })
+  startPress()
 }, true)
 for (const kind of ['pointerup', 'pointercancel']) addEventListener(kind, (e) => {
   if (!pointers.delete(e.pointerId)) return
@@ -970,6 +971,8 @@ function drag(i) {
     ondragstart: (e) => {
       closeCtx()
       dragging = selected.has(i.identifier) && selected.size > 1 ? shown().filter((x) => selected.has(x.identifier)).map((x) => x.identifier) : [i.identifier]
+      // The press can have been given up before the drag starts, such as when the window lost the focus in between.
+      startPress()
       e.dataTransfer.effectAllowed = 'move'
       e.dataTransfer.setData('text/plain', dragging.join(', '))
     },
