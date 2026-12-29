@@ -474,17 +474,21 @@ priv fn plain_address(url: str) -> str {
 
 /// The web address `url` as it goes into a description. The page ends a link at a space or `)`, and
 /// `url_len` at some other characters too, so those are percent-encoded. A backslash before the query
-/// becomes the `/` that a browser reads it as.
+/// becomes the `/` that a browser reads it as. The brackets around an IPv6 host stay.
 priv fn link_address(url: str) -> str {
     let out = ""
     let at: u64 = 0
     let in_path = true
+    let host = (url.find("://") ?? 0) + 3
+    let in_host = true
     while at < url.len() {
         let next = std.text.decode_char(url, at)
         let part = url[at..at + next.len]
+        if at >= host && "/\\?#".contains(part) { in_host = false }
         at += next.len
         if part == "?" || part == "#" { in_path = false }
         if part == "\\" && in_path { out.push("/") }
+        else if in_host && (part == "[" || part == "]") { out.push(part) }
         else if next.c <= 32 || is_wide_space(next.c) || "()<>[]{}\"\\".contains(part) { std.enc.push_percent(mut out, part, .Component) }
         else { out.push(part) }
     }

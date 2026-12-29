@@ -650,6 +650,8 @@ test "a Linear import keeps the whole address in a link in a description" {
     assert link_address("https://example.org/a-b_c.d~e?q=é%20&r=1+2#x!$'*,;:@") == "https://example.org/a-b_c.d~e?q=é%20&r=1+2#x!$'*,;:@"
     assert link_address("https://example.org/ ()<>[]{}\"") == "https://example.org/%20%28%29%3C%3E%5B%5D%7B%7D%22"
     assert link_address("https://example.org/a\u{a0}b\u{2009}c\u{3000}d\u{feff}") == "https://example.org/a%C2%A0b%E2%80%89c%E3%80%80d%EF%BB%BF"
+    assert link_address("http://[::1]:80/[a]?[b]") == "http://[::1]:80/%5Ba%5D?%5Bb%5D"
+    assert link_address("http://[::1]\\[a]") == "http://[::1]/%5Ba%5D"
     // Browsers read a backslash as a slash, but not in the query or after it.
     assert link_address("https://example.org\\a\\b?c=\\") == "https://example.org/a/b?c=%5C"
     assert link_address("https://example.org/#\\") == "https://example.org/#%5C"
