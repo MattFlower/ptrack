@@ -2723,7 +2723,7 @@ addEventListener('keydown', (e) => { if (unsure) { e.stopImmediatePropagation();
 /** Picks up changes made elsewhere, such as by an agent over MCP. */
 async function check() {
   if (replaced) return
-  if (!ws) { if (!$('gate').hidden) await checkGate(); return }
+  if (!ws) { await ($('gate').hidden ? start() : checkGate()); return }
   const before = told
   try {
     const now = await api('GET', 'revision')
@@ -2775,16 +2775,37 @@ document.addEventListener('visibilitychange', () => {
   if (!ws && !$('gate').hidden && !replaced) hide()
   poll()
 })
+/** While the page loads, and from then on once that worked. If it didn't, the next check tries again. */
+let started = false
 async function start() {
-  const session = await api('GET', 'session')
-  // Somebody can have signed in after this was asked.
-  if (!session.me && told) { location.reload(); return }
-  if (!session.me) { gate(session.logins); return }
-  login = session.login
-  ws = await api('GET', 'workspace')
+  if (started) return
+  started = true
+  try {
+    // The time before can have found somebody whose session has ended since.
+    login = null
+    const session = await api('GET', 'session')
+    // An answer that was cut off has no `me` at all. That doesn't mean that nobody is signed in.
+    if (session.me === undefined) throw new Error('Something went wrong.')
+    // Somebody can have signed in after this was asked.
+    if (!session.me && told) { location.reload(); return }
+    if (!session.me) { gate(session.logins); return }
+    login = session.login
+    const first = await api('GET', 'workspace')
+    if (!first.issues) throw new Error('Something went wrong.')
+    ws = first
+  } catch (e) {
+    started = false
+    stuck(e.message)
+    return
+  }
   route(true)
   // Somebody signed in while this was loading, so it can be about either of them.
   if (told) { hide(); check() }
+}
+/** Says why the page is still empty, for as long as it is. A screen reader hears it again only when it changes. */
+function stuck(text) {
+  const said = text + ' The page loads as soon as ptrack answers.'
+  if ($('issues').textContent !== said) $('issues').replaceChildren(h('div.empty', null, h('p', { role: 'alert' }, said)))
 }
 start().catch((e) => toast(e.message))
 "###
