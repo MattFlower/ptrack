@@ -391,23 +391,83 @@ async function api(method, path, body) {
   return data
 }
 
+/**
+ * While a primary or middle pointer button is held down (or an issue is being dragged): a promise that
+ * resolves once it is released and any click has had a chance to run. Drawing the page again before then
+ * would replace what was pressed and swallow the click, or end the drag.
+ */
+let pressed = null, releasePress = null, releaseTimer = 0
+const pointers = new Map()
+function endPress() {
+  releaseTimer = 0
+  if (pointers.size || dragging || !pressed) return
+  const done = releasePress
+  pressed = releasePress = null
+  done()
+}
+function releaseSoon() {
+  if (!pressed || pointers.size || dragging || releaseTimer) return
+  // pointerup runs before mouseup and click, and microtasks run between them, so wait for the next task.
+  releaseTimer = setTimeout(endPress, 0)
+}
+function clearPress() {
+  pointers.clear()
+  clearTimeout(releaseTimer)
+  releaseTimer = 0
+  endPress()
+}
+addEventListener('pointerdown', (e) => {
+  // Native select popups can swallow the release, and renderFilters already leaves a focused select alone.
+  if ((e.button !== 0 && e.button !== 1) || (e.target instanceof Element && e.target.closest('select'))) return
+  clearTimeout(releaseTimer)
+  releaseTimer = 0
+  pointers.set(e.pointerId, e.pointerType)
+  if (!pressed) pressed = new Promise((resolve) => { releasePress = resolve })
+}, true)
+for (const kind of ['pointerup', 'pointercancel']) addEventListener(kind, (e) => {
+  if (!pointers.delete(e.pointerId)) return
+  releaseSoon()
+}, true)
+addEventListener('pointermove', (e) => {
+  if (e.pointerType === 'mouse' && e.buttons === 0 && pointers.delete(e.pointerId)) releaseSoon()
+}, true)
+addEventListener('contextmenu', (e) => {
+  if (!pointers.size) return
+  if (typeof e.pointerId === 'number') {
+    if (pointers.delete(e.pointerId)) releaseSoon()
+  } else if (e.ctrlKey) {
+    let dropped = false
+    for (const [id, type] of pointers) if (type === 'mouse') { pointers.delete(id); dropped = true }
+    if (dropped) releaseSoon()
+  }
+}, true)
+addEventListener('blur', clearPress)
+
 /** Runs a change, then reloads. Reports a failure instead of throwing, and says whether it worked. */
 async function act(work) {
-  try { await work(); await refresh(); return true } catch (e) { toast(e.message); await refresh().catch(() => {}); return false }
+  try { await work(); await refresh(); return true } catch (e) { toast(e.message); await refresh().catch(() => {}); while (pressed) await pressed; return false }
 }
 
+let wsAsked = 0, wsShown = 0
 async function refresh() {
+  const seen = ++wsAsked
   const next = await api('GET', 'workspace')
-  // Filters somebody is still changing are left alone.
-  const follow = place.page === 'view' && !viewChanged()
-  ws = next
-  if (!exists(place)) go(place, detail || opening ? null : 'replaceState')
-  else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
+  while (pressed) await pressed
+  // An older answer that arrived late must not replace a newer workspace.
+  if (seen > wsShown) {
+    wsShown = seen
+    // Filters somebody is still changing are left alone.
+    const follow = place.page === 'view' && !viewChanged()
+    ws = next
+    if (!exists(place)) go(place, detail || opening ? null : 'replaceState')
+    else if (follow) Object.assign(view, fromSaved(viewOf(place.id).filters))
+  }
   if (detail) {
     const id = detail.issue.identifier, opened = detail.opened, asked = ++asks
     detail.failed = 0
     let now, gone = false
     try { now = await api('GET', 'issues/' + id) } catch (e) { gone = e.status === 404 }
+    while (pressed) await pressed
     // Meanwhile it may have been closed, or another issue opened. If what shows was asked for later than
     // this, by opening it again or by another refresh, then this answer is out of date.
     if (detail && detail.issue.identifier === id && detail.asked < asked) {
@@ -419,7 +479,7 @@ async function refresh() {
       else {
         // If it is being opened again, an answer from before it was deleted must not bring it back.
         if (opening && opening.id === id) opening = null
-        closeIssue()
+        closeIssue('replaceState')
       }
     }
   }
@@ -830,7 +890,7 @@ async function makeView(name, filters) {
 function renameView(v) { const name = prompt('Rename ' + v.name + ' to:', v.name); if (name && name !== v.name) act(() => api('PATCH', 'views/' + v.id, { name })) }
 function deleteView(v) {
   if (!confirm('Delete the view ' + v.name + '? Its issues stay.')) return
-  act(async () => { await api('DELETE', 'views/' + v.id); if (place.id === v.id) go({ page: 'views', team: v.team }) })
+  act(async () => { await api('DELETE', 'views/' + v.id); while (pressed) await pressed; if (place.id === v.id) go({ page: 'views', team: v.team }) })
 }
 /** Says in words what a view shows. */
 function describe(f) {
@@ -905,7 +965,7 @@ function drag(i) {
       e.dataTransfer.effectAllowed = 'move'
       e.dataTransfer.setData('text/plain', dragging.join(', '))
     },
-    ondragend: () => { dragging = null; document.querySelectorAll('.over').forEach((x) => x.classList.remove('over')) },
+    ondragend: () => { dragging = null; document.querySelectorAll('.over').forEach((x) => x.classList.remove('over')); clearPress() },
   }
 }
 /** Drops into a status group, just above the item under the pointer, or at the end. */
@@ -1214,6 +1274,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
     try { loaded = await api('GET', 'issues/' + id.replace(/[?#]/g, encodeURIComponent)) } catch (e) { failed = e }
     if (opening !== mine) return
   }
+  while (pressed) { await pressed; if (opening !== mine) return }
   opening = null
   if (failed) {
     toast(failed.message)
@@ -1236,9 +1297,10 @@ function stay({ id, from }, push = true) {
   // It took the place of an issue that the address still names, so that one loads after all.
   if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else { if (detail) turnOn(); redraw() }
 }
-function closeIssue(push = true) {
+/** Closes the panel. `how` says in which way the address changes; without it, it stays. */
+function closeIssue(how = 'pushState') {
   detail = null
-  if (push && location.pathname !== pathOf(place)) history.pushState(null, '', pathOf(place))
+  if (how && location.pathname !== pathOf(place)) history[how](null, '', pathOf(place))
   render()
 }
 /** Closes the panel because somebody asked for that, so an issue that is still loading stays away too. */
@@ -1274,7 +1336,7 @@ function route(first, keep = false) {
   if (m && detail && name !== detail.issue.identifier) detail = null
   opening = null
   if (first || pathOf(next) !== pathOf(place)) go(next, m ? null : 'replaceState')
-  else if (!m) closeIssue(false)
+  else if (!m) closeIssue(null)
   if (m) openIssue(name, { push: false, keep })
 }
 
@@ -1383,39 +1445,132 @@ function joinBox(t) {
 function grow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 2 + 'px' }
 /**
  * The title, which is saved when it loses the focus. One that couldn't be saved stays in the box, and the
- * note under it says so. `busy` is the last request that is still on its way, with the text that it sent,
- * because more can be typed and sent meanwhile. `from` is the title that the text is meant to replace.
+ * note under it says so. Only one save runs at a time, and a change committed meanwhile waits in `next` so
+ * the last one always wins. `from` is the title that the text is meant to replace, `known` is the last
+ * title heard from the server, and `tried` holds titles whose answer was lost.
  */
 function titleBox(i) {
   const mine = drafts
-  // The server can have saved it even though its answer never came.
-  if (mine.title?.failed && mine.title.text.trim() === i.title) delete mine.title
-  // One that couldn't be saved can be old by now. It only replaces what somebody else wrote since if whoever
-  // typed it agrees. That is asked with `ask`, and not for just leaving the box.
-  const commit = async (ask) => {
-    const draft = mine.title, title = draft?.text.trim(), again = draft?.failed
-    if (!draft || draft.busy?.text === draft.text) return
-    if (!title || title === i.title) { reset(); return }
-    if (again && i.title !== draft.from && !(ask && confirm('Somebody changed this title after you started. Replace it with yours?'))) return
-    const sent = draft.busy = { text: draft.text }
-    await act(async () => {
-      let failed = true
-      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: again ? i.title : undefined }); failed = false } finally {
-        // The answer to an older request says nothing about what was sent since, even if that is the same text.
-        if (draft.busy === sent) draft.failed = failed
-      }
-      // Shows until the issue is loaded again, or for longer if that fails.
-      i.title = draft.from = title
-      if (draft.busy === sent && draft.text === sent.text && mine.title === draft) delete mine.title
-    })
-    if (draft.busy === sent) draft.busy = null
-    // Drawing the panel again could swallow the click that took the focus away, so this only updates the note.
-    boxOf(mine, 'title')?.nextSibling.update()
+  const sync = (draft) => {
+    if (draft.failed && draft.known !== draft.from) {
+      if (draft.tried?.has(draft.known)) draft.from = draft.known
+      if (!draft.busy && !draft.next && draft.text.trim() === draft.known && mine.title === draft) delete mine.title
+    }
   }
-  const reset = () => { delete mine.title; box.value = i.title; grow(box); note.update() }
+  if (mine.title && (!mine.title.asked || detail.asked > mine.title.asked)) {
+    mine.title.known = i.title
+    // The server can have saved a title even though its answer never came.
+    if (!mine.title.busy) sync(mine.title)
+  }
+  const updateNote = () => boxOf(mine, 'title')?.nextSibling.update()
+  const sendTitle = async (draft, title, again, known) => {
+    const send = async (from) => {
+      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }) } catch (e) {
+        if (!e.status || e.status >= 500) (draft.tried ??= new Set()).add(title)
+        throw e
+      }
+    }
+    try {
+      await send(again ? known : undefined)
+    } catch (e) {
+      // A previous save whose answer got lost may have succeeded, so check before treating 409 as somebody else's change.
+      if (e.status !== 409 || !again || !draft.tried?.size) throw e
+      const now = (await api('GET', 'issues/' + i.identifier)).issue.title
+      if (!draft.tried.has(now)) throw e
+      draft.from = draft.known = now
+      draft.asked = asks
+      if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = now
+      if (now === title) return
+      await send(now)
+    }
+  }
+  // Saves each committed title in order. One that couldn't be saved can be old by now, so it only replaces
+  // what somebody else wrote since if whoever typed it agrees (`ask`, and not for just leaving the box).
+  const drain = async (draft) => {
+    draft.busy = true
+    while (mine.title === draft && draft.next) {
+      let needRefresh = false, error = null
+      while (mine.title === draft && draft.next) {
+        const { text: raw, title, ask } = draft.next
+        draft.next = null
+        const again = !!draft.failed, known = draft.known
+        if (title === known && !draft.tried?.size && (!again || known !== draft.from)) {
+          if (draft.text === raw && mine.title === draft) {
+            delete mine.title
+            const el = boxOf(mine, 'title')
+            if (el) { el.value = known; grow(el) }
+          }
+          continue
+        }
+        if (draft.tried?.has(known)) draft.from = known
+        if (again && known !== draft.from && title !== known && !(ask && confirm('Somebody changed this title after you started. Replace it with yours?'))) {
+          draft.next = null
+          error = null
+          break
+        }
+        draft.sent = { title, raw }
+        try {
+          await sendTitle(draft, title, again, known)
+        } catch (e) {
+          draft.failed = true
+          // Somebody else changed the title, or the issue can't be saved to, so stop here instead of sending over it.
+          if (e.status && e.status !== 400 && e.status !== 422 && e.status < 500) draft.next = null
+          error = e
+          draft.sent = null
+          if (draft.next) continue
+          break
+        }
+        draft.failed = false
+        draft.tried = null
+        // Shows until the issue is loaded again, or for longer if that fails.
+        draft.from = draft.known = title
+        draft.asked = asks
+        if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = title
+        needRefresh = true
+        error = null
+        if (!draft.next && draft.text === draft.sent.raw && mine.title === draft) delete mine.title
+        draft.sent = null
+      }
+      if (error) {
+        toast(error.message)
+        await refresh().catch(() => {})
+      } else if (needRefresh) {
+        draft.busy = false
+        updateNote()
+        await refresh().catch((e) => toast(e.message))
+        updateNote()
+        return
+      }
+    }
+    draft.busy = false
+    draft.sent = null
+    sync(draft)
+    // Drawing the panel again could swallow the click that took the focus away, so this only updates the note.
+    updateNote()
+  }
+  const commit = (ask) => {
+    const draft = mine.title, title = draft?.text.trim()
+    if (!draft) return
+    if (!title) { reset(); return }
+    if (draft.busy) {
+      if (title === draft.sent?.title) { draft.next = null; draft.sent.raw = draft.text; return }
+      if (draft.next?.title === title) { draft.next.text = draft.text; draft.next.ask ||= !!ask; return }
+      draft.next = { text: draft.text, title, ask: !!ask }
+      return
+    }
+    if (!draft.failed && title === draft.known) { reset(); return }
+    draft.next = { text: draft.text, title, ask: !!ask }
+    drain(draft)
+  }
+  const reset = () => {
+    const draft = mine.title, keep = draft?.next ? draft.next.text : draft?.sent?.raw
+    if (keep != null) draft.text = keep; else delete mine.title
+    const el = boxOf(mine, 'title')
+    if (el) { el.value = mine.title?.text ?? i.title; grow(el); el.nextSibling.update() }
+  }
   const cancel = () => { reset(); box.blur() }
   const box = h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: mine.title?.text ?? i.title,
-    oninput: () => { (mine.title ??= { from: i.title }).text = box.value; grow(box) },
+    oninput: () => { (mine.title ??= { from: i.title, known: i.title }).text = box.value; grow(box) },
     // Going to the buttons under it doesn't save it, or Cancel would come too late. After Back the issue isn't
     // open any more while the next one loads, and what is being typed must not be saved.
     onblur: (e) => { if (boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && (detail || !opening)) commit() },
@@ -1423,7 +1578,7 @@ function titleBox(i) {
   // Not every browser gives a button the focus when it is clicked, so the box keeps it then.
   const text = h('p.faint'), note = h('div.unsaved', { onmousedown: (e) => e.preventDefault() }, text,
     h('div.actions', null, h('button.btn.main', { onclick: () => commit(true) }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
-  note.update = () => { note.hidden = !mine.title?.failed; text.textContent = 'Saving this title failed. The last known title is “' + i.title + '”.' }
+  note.update = () => { note.hidden = !mine.title?.failed; text.textContent = 'Saving this title failed. The last known title is “' + (mine.title?.known ?? i.title) + '”.' }
   note.update()
   return h('div', null, box, note)
 }
@@ -1532,11 +1687,12 @@ function remove(t) {
   act(async () => {
     if (ids.length === 1) await api('DELETE', 'issues/' + ids[0])
     else await api('POST', 'issues/batch', { issues: ids, delete: true })
+    while (pressed) await pressed
     for (const id of ids) selected.delete(id)
     // The server may have read an issue that is still loading before it was deleted, so that must not open.
     const loading = opening && ids.includes(opening.id) ? opening : null
     if (loading) opening = null
-    if (ids.includes(detail ? detail.issue.identifier : named())) closeIssue()
+    if (ids.includes(detail ? detail.issue.identifier : named())) closeIssue('replaceState')
     else if (loading) stay(loading)
   }).then((ok) => { if (ok && ids.length > 1) toast('Deleted ' + ids.length + ' issues') })
 }
@@ -2455,8 +2611,8 @@ async function check() {
       if (before !== told) return
       unsure.end()
     }
-    // Drawing the list again would end a drag. The next check after it finds the change.
-    if (!dragging && (now.revision !== ws.revision || (detail && detail.failed > detail.asked))) await refresh()
+    // Drawing the list again would end a drag, or swallow a click. The next check after it finds the change.
+    if (!dragging && !pressed && (now.revision !== ws.revision || (detail && detail.failed > detail.asked))) await refresh()
   } catch (e) { if (unsure) explain(e.message) }
 }
 const poll = () => { if (!document.hidden) check() }
