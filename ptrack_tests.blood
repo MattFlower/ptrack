@@ -744,6 +744,44 @@ test "a Linear import keeps the whole address in a link in a description" {
     }
 }
 
+test "a Linear import recognizes its files whatever the capitals before the path" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        data.attachments = [
+            LinearAttachment { title: "Shot", url: "https://UPLOADS.linear.app/w/shot?signature=def", issue: to.clone() },
+            LinearAttachment { title: "Plan", url: "HTTPS://Uploads.Linear.App/w/plan", issue: to.clone() },
+            LinearAttachment { title: "Page", url: "HTTPS://Example.com/Page", issue: to },
+        ]
+        // Inside another address, it is only a part of that one.
+        let nested = "[open](https://example.org/view?target=HTTPS://UPLOADS.LINEAR.APP/w/shot?signature=abc&mode=full)"
+        data.comments[1].body = "![](https://UPLOADS.LINEAR.APP/w/shot) ![](Https://uploads.LINEAR.app/w/lost?signature=abc) $nested"
+        let done = import_linear(data, ["ENG"], false)?
+        // Each file is copied or listed once, however its address was written.
+        assert done.images == 1 && done.left.len() == 2 && done.links == 1
+        assert done.left[0].starts_with("https://uploads.linear.app/w/plan")
+        assert done.left[1].starts_with("https://uploads.linear.app/w/lost")
+        let top = get_issue("ENG-7")?
+        assert top.attachments.len() == 1 && top.attachments[0].url == "HTTPS://Example.com/Page"
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        assert top.issue.description.contains("- [Shot](/images/$copy)\n- [Plan](HTTPS://Uploads.Linear.App/w/plan)")
+        assert top.comments[0].body == "![](/images/$copy) ![](Https://uploads.LINEAR.app/w/lost?signature=abc) $nested"
+
+        let files: Vec<str> = []
+        find_files("https://example.org/?u=https://uploads.linear.app/a&u=https://uploads.linear.app/b https://uploads.linear.app/c", mut files)
+        assert files == ["https://uploads.linear.app/c"]
+
+        // A later run tries the lost one again.
+        data.issues = []
+        data.comments = []
+        data.attachments = []
+        run_in(sql"UPDATE issues SET description = ''")?
+        let again = import_linear(data, ["ENG"], false)?
+        assert again.left.len() == 1 && again.left[0].starts_with("https://uploads.linear.app/w/lost")
+    }
+}
+
 test "a Linear import keeps people apart whose names look the same" {
     let long = "a".repeat(MAX_NAME)
     let users = [
