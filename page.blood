@@ -448,14 +448,16 @@ async function act(work) {
   try { await work(); await refresh(); return true } catch (e) { toast(e.message); await refresh().catch(() => {}); while (pressed) await pressed; return false }
 }
 
-let wsAsked = 0, wsShown = 0
+let wsAsked = 0, wsShown = 0, wsOverlap = 0
 async function refresh() {
   const seen = ++wsAsked
   const next = await api('GET', 'workspace')
   while (pressed) await pressed
-  // An older answer that arrived late must not replace a newer workspace.
-  if (seen > wsShown) {
+  // An older request must not replace a newer one, and an overlapping one must not lower the
+  // revision. A request started after the current workspace was installed may lower it (e.g. restore).
+  if (seen > wsShown && (seen > wsOverlap || !ws || next.revision > ws.revision)) {
     wsShown = seen
+    wsOverlap = wsAsked
     // Filters somebody is still changing are left alone.
     const follow = place.page === 'view' && !viewChanged()
     ws = next
