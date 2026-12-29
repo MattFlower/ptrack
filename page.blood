@@ -1332,6 +1332,11 @@ function named() {
 function route(first, keep = false) {
   const name = named(), m = name !== null
   const next = placeAt(m ? (history.state && history.state.at) || '/' : location.pathname)
+  // Leaving an open issue for a page saves a title that still has the focus, in every browser.
+  if (!m && detail && !leaving()) {
+    const box = boxOf(drafts, 'title')
+    if (box && document.activeElement === box) box.commit()
+  }
   // Only the issue that the address names may stay open.
   if (m && detail && name !== detail.issue.identifier) detail = null
   opening = null
@@ -1378,6 +1383,9 @@ function draftsOf(i) {
 /** A title is saved when it loses the focus, so one that wasn't is dropped, unless it is still being sent or saving it `failed`. */
 function dropTitle(all) { if (all.title && !all.title.busy && !all.title.failed) delete all.title }
 
+/** Whether the panel is being redrawn or cleared, so removing the focused title box must not save it. */
+let drawing = false
+
 /** Rebuilding the panel would drop text being typed, so drafts are kept and focus is restored. */
 function renderPanel() {
   const panel = $('panel')
@@ -1392,8 +1400,13 @@ function renderPanel() {
     return
   }
   held = null
-  panel.hidden = !detail
-  if (!detail) { panel.replaceChildren(); panel.dataset.id = ''; return }
+  if (!detail) {
+    drawing = true
+    try { panel.hidden = true; panel.replaceChildren() } finally { drawing = false }
+    panel.dataset.id = ''
+    return
+  }
+  panel.hidden = false
   const i = detail.issue, same = panel.dataset.id === i.identifier
   if (!same) drafts = draftsOf(i)
   const active = document.activeElement, field = same && panel.contains(active) ? active.dataset.field : null
@@ -1402,7 +1415,7 @@ function renderPanel() {
   document.title = i.identifier + ' ' + i.title
   const prop = (name, value, fn) => [h('dt', null, name), h('dd', null, h('button.prop', { 'aria-label': 'Change ' + name.toLowerCase(), onclick: () => fn(i) }, value))]
   const none = (text) => h('span.faint', null, text)
-  panel.replaceChildren(...[
+  const kids = [
     h('div.phead', null, h('span.id', null, i.identifier), i.parent && h('button.count', { onclick: () => openIssue(i.parent) }, 'part of ' + i.parent), h('div.gap'),
       h('button.btn', { onclick: () => copy(i.identifier) }, 'Copy ID'), h('button.btn.danger', { onclick: () => remove(i) }, 'Delete'), h('button.btn.close', { onclick: dismiss, 'aria-label': 'Close issue' }, 'Close')),
     inTriage(i) && reviewBox(i),
@@ -1419,7 +1432,9 @@ function renderPanel() {
       detail.relations.map((r) => link(r, RELATION[r.kind], () => act(() => api('DELETE', 'relations/' + r.id))))),
     detail.attachments.length > 0 && h('section.sec', null, h('h3', null, 'Attachments'), detail.attachments.map(attachment)),
     h('section.sec', null, h('h3', null, 'Comments and history'), timeline(), commentBox(i)),
-  ].filter(Boolean))
+  ].filter(Boolean)
+  drawing = true
+  try { panel.replaceChildren(...kids) } finally { drawing = false }
   if (field) {
     const el = boxOf(drafts, field)
     if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(...range) } catch {} }
@@ -1571,10 +1586,12 @@ function titleBox(i) {
   const cancel = () => { reset(); box.blur() }
   const box = h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: mine.title?.text ?? i.title,
     oninput: () => { (mine.title ??= { from: i.title, known: i.title }).text = box.value; grow(box) },
-    // Going to the buttons under it doesn't save it, or Cancel would come too late. After Back the issue isn't
-    // open any more while the next one loads, and what is being typed must not be saved.
-    onblur: (e) => { if (boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && (detail || !opening)) commit() },
+    // Going to the buttons under it doesn't save it, or Cancel would come too late. Redrawing the panel
+    // replaces this box and fires `blur` in Chrome before it leaves the page. After Back to another issue
+    // this one isn't open any more while the next one loads, and what is being typed must not be saved.
+    onblur: (e) => { if (!drawing && boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && detail) commit() },
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(true); box.blur() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
+  box.commit = () => commit()
   // Not every browser gives a button the focus when it is clicked, so the box keeps it then.
   const text = h('p.faint'), note = h('div.unsaved', { onmousedown: (e) => e.preventDefault() }, text,
     h('div.actions', null, h('button.btn.main', { onclick: () => commit(true) }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
