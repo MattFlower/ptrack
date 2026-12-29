@@ -377,6 +377,8 @@ function toast(text) {
 }
 
 async function api(method, path, body) {
+  // Whoever is signed in now would be the one who sent it. If that is somebody else, it is never sent.
+  while (unsure && path !== 'revision') await unsure
   let res
   try {
     const file = body instanceof Blob
@@ -1544,7 +1546,7 @@ function remove(t) {
 function dialog(kind, ...kids) {
   closeCtx()
   const back = document.activeElement
-  const el = h('dialog' + kind, { onclose: () => { if ($('toast').parentNode === el) document.body.append($('toast')); el.remove(); if (back && back.isConnected) back.focus({ preventScroll: true }) }, onmousedown: (e) => { if (e.target === el) { const r = el.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) el.close() } } }, ...kids)
+  const el = h('dialog' + kind, { onclose: () => { for (const x of [$('toast'), notice]) if (x.parentNode === el) document.body.append(x); el.remove(); if (back && back.isConnected) back.focus({ preventScroll: true }) }, onmousedown: (e) => { if (e.target === el) { const r = el.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) el.close() } } }, ...kids)
   document.body.append(el); el.showModal()
   return el
 }
@@ -2392,20 +2394,66 @@ addEventListener('keydown', (e) => {
 
 /** The login that this page was loaded for. */
 let login = null
+/** How often another tab said that somebody signed in. */
+let told = 0
+/** While it isn't known who is signed in: a promise that is kept once it turns out to be the same person, by calling its `end`. */
+let unsure = null
+/** Set once the page loads again for somebody else. Asking for that again would only start it over. */
+let replaced = false
+/**
+ * What hides the page, and what says why. Both are made here, so that they work without the stylesheet and on a
+ * page from before an update. Browsers show a modal dialog even in a hidden body, so this names what is in it.
+ */
+const cover = h('style', null, 'body > * { visibility: hidden } #unsure { visibility: visible; position: fixed; inset: 0; display: grid; place-content: center; margin: 0; padding: 20px; text-align: center; color: var(--soft) }')
+const notice = h('p', { id: 'unsure', role: 'status' })
+function explain(text) {
+  // Nothing outside an open modal dialog reaches a screen reader.
+  const open = [...document.querySelectorAll('dialog[open]')].pop()
+  ;(open || document.body).append(notice)
+  notice.textContent = text
+}
+/** Hides everything until it is known who is signed in, because what was typed here can be somebody else's by now. */
+function hide() {
+  explain('Checking who is signed in…')
+  if (unsure) return
+  const focused = document.activeElement
+  let keep
+  unsure = new Promise((resolve) => { keep = resolve })
+  unsure.end = () => {
+    unsure = null
+    cover.remove()
+    notice.remove()
+    if (document.activeElement === document.body) focused?.focus({ preventScroll: true })
+    keep()
+  }
+  document.head.append(cover)
+  // Not every browser takes the focus from what is hidden, and typing would go on there.
+  focused?.blur()
+}
+// Before any other listener gets the key. Escape would close an open dialog by itself.
+addEventListener('keydown', (e) => { if (unsure) { e.stopImmediatePropagation(); if (e.key === 'Escape') e.preventDefault() } }, true)
 /** Picks up changes made elsewhere, such as by an agent over MCP. */
 async function check() {
-  if (!ws) return
+  if (!ws || replaced) return
+  const before = told
   try {
     const now = await api('GET', 'revision')
+    if (replaced) return
     // Somebody else signed in from another tab, and must not find what was being typed here.
-    if (now.login !== login) location.reload()
-    else if (now.revision !== ws.revision || (detail && detail.failed > detail.asked)) await refresh()
-  } catch {}
+    if (now.login !== login) { replaced = true; hide(); location.reload(); return }
+    if (unsure) {
+      // Somebody can have signed in after this was asked. That has been asked again.
+      if (before !== told) return
+      unsure.end()
+    }
+    // Drawing the list again would end a drag. The next check after it finds the change.
+    if (!dragging && (now.revision !== ws.revision || (detail && detail.failed > detail.asked))) await refresh()
+  } catch (e) { if (unsure) explain(e.message) }
 }
-const poll = () => { if (!document.hidden && !dragging) check() }
-/** Signing in tells the other tabs, which check at once who that was, also in the background. */
+const poll = () => { if (!document.hidden) check() }
+/** Signing in tells the other tabs, which hide what they show and check at once who that was, also in the background. */
 const tabs = new BroadcastChannel('ptrack')
-tabs.onmessage = check
+tabs.onmessage = () => { told++; if (ws) { hide(); check() } }
 setInterval(poll, 2000)
 document.addEventListener('visibilitychange', poll)
 async function start() {
@@ -2414,6 +2462,8 @@ async function start() {
   login = session.login
   ws = await api('GET', 'workspace')
   route(true)
+  // Somebody signed in while this was loading, so it can be about either of them.
+  if (told) { hide(); check() }
 }
 start().catch((e) => toast(e.message))
 "###
