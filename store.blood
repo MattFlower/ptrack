@@ -104,6 +104,11 @@ priv fn one_of(what: str, value: str, allowed: [str]) -> str fails { Error } {
 /// such as U+200F stay allowed for right-to-left text.
 priv fn is_bidi(c: u32) -> bool { (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) }
 
+priv fn has_bidi(text: str) -> bool {
+    for c in text.chars() { if is_bidi(c) { return true } }
+    false
+}
+
 /// Whether `c` is a line break, control character or text-direction control, which names and titles
 /// can't contain.
 priv fn is_control(c: u32) -> bool {

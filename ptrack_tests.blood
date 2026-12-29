@@ -681,6 +681,8 @@ test "a Linear import refuses a team key that could add lines or reorder text" {
         data.teams[0].name = "Engineering"
         assert list_teams()?.len() == 1
         assert sql"SELECT count(*) FROM images".scalar<i64>()? == 0
+        // An unmatched --team selector can't sneak bidi controls into the error message.
+        assert (try import_linear(data, ["A\u{202e}BC"], false)).err() == .Some(Error.NotFound { message: "Linear has no team with the key \"A BC\" that this API key can see." })
         // It doesn't matter for an import that leaves the team out.
         assert import_linear(data, ["OPS"], false)?.issues == 1
         // Digits and long keys are kept, although `create_team` refuses them.
@@ -872,6 +874,8 @@ test "a Linear import recognizes its files with the port named, and keeps other 
         data.attachments = []
         let done = import_linear(data, ["ENG"], false)?
         assert done.images == 0 && done.left.len() == 1
+        assert done.left[0].starts_with("https://uploads.linear.app/w/shot%E2%81%A6draft.png: ")
+        assert !has_control(done.left[0])
         assert get_issue("ENG-9")?.issue.description == "https://uploads.linear.app/w/shot\u{2066}draft.png"
     }
 
@@ -1222,55 +1226,203 @@ test "an import finds people who have had a \"(via\" in their name since before 
     }
 }
 
-test "a later import keeps earlier bidi-named records together and off other people" {
+test "migrate cleans previously stored bidi controls across tables" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
-        // Existing clean records alongside ones an earlier import stored with bidi controls.
-        let bidi_project = "\u{202e}Launch\u{202c}"
-        let bidi_label = "\u{202e}Release\u{202c}"
-        let bidi_status_key = "\u{202e}review\u{202c}"
-        let bidi_status_name = "\u{202e}Review\u{202c}"
-        let clean_project = create_named(.Project, "Launch", .None)?.id
+        let bidi_spo = "\u{202e}SPO\u{202c}"
+        let bidi_launch = "\u{202e}Launch\u{202c}"
+        let bidi_release = "\u{202e}Release\u{202c}"
+        let bidi_review_name = "\u{202e}Review\u{202c}"
+        let bidi_review_key = "\u{202e}review\u{202c}"
+        let bidi_sam = "\u{2067}Sam\u{2069}"
+        let bidi_url = "https://example.org/\u{202e}file"
+
+        let old_user = create_named(.User, "OldU", .None)?.id
+        run_in(sql"UPDATE users SET name = $bidi_sam WHERE id = $old_user")?
         let old_project = create_named(.Project, "OldP", .None)?.id
-        run_in(sql"UPDATE projects SET name = $bidi_project WHERE id = $old_project")?
-        let clean_label = create_named(.Label, "Release", .None)?.id
+        run_in(sql"UPDATE projects SET name = $bidi_launch WHERE id = $old_project")?
         let old_label = create_named(.Label, "OldL", .None)?.id
-        run_in(sql"UPDATE labels SET name = $bidi_label WHERE id = $old_label")?
+        run_in(sql"UPDATE labels SET name = $bidi_release WHERE id = $old_label")?
+        let old_status = create_status("OldS", "started")?.id
+        run_in(sql"UPDATE statuses SET key = $bidi_review_key, name = $bidi_review_name WHERE id = $old_status")?
+        let made = create_issue(Actor.of("OldU"), NewIssue { title: "Temp", assignee: .Some(bidi_sam.clone()), project: .Some(bidi_launch.clone()), labels: [bidi_release.clone()], status: .Some(bidi_review_key.clone()) })?
+        run_in(sql"UPDATE issues SET title = $bidi_spo WHERE number = 1")?
+        run_in(sql"UPDATE teams SET name = $bidi_spo WHERE key = 'PT'")?
+        let view_id = create_view(NewView { team: "PT", name: "OldV", filters: ViewFilters {} })?.id
+        run_in(sql"UPDATE views SET name = $bidi_spo WHERE id = $view_id")?
+        let _ = attach_in(1, "ada", "https://example.org/ok", .Some("T"), .Some("S"), "{}", false)?
+        run_in(sql"UPDATE attachments SET url = $bidi_url, title = $bidi_spo, subtitle = $bidi_spo, creator = $bidi_sam WHERE issue_id = 1")?
+        let comment = add_comment("ada", made.identifier, "Hi")?.id
+        run_in(sql"UPDATE comments SET author = $bidi_sam WHERE id = $comment")?
+        run_in(sql"UPDATE activity SET actor = $bidi_sam WHERE issue_id = 1")?
+        run_in(sql"INSERT INTO import_people(source, name) VALUES('u_old', $bidi_spo)")?
+
+        // Upgrading cleans every stored bidi control in place.
+        migrate()?
+        let issue = get_issue("PT-1")?
+        assert issue.issue.title == "SPO"
+        assert issue.issue.assignee == .Some("Sam")
+        assert issue.issue.project == .Some("Launch")
+        assert issue.issue.labels == ["Release"]
+        assert issue.issue.status == "review"
+        assert issue.attachments[0].url == "https://example.org/%E2%80%AEfile"
+        assert issue.attachments[0].title == "SPO" && issue.attachments[0].subtitle == .Some("SPO")
+        assert issue.comments[0].author == "Sam"
+        assert issue.activity[0].actor == "Sam"
+        assert list_teams()?[0].name == "SPO"
+        assert list_views()?[0].name == "SPO"
+        assert sql"SELECT name FROM import_people WHERE source = 'u_old'".scalar<str>()? == "SPO"
+
+        // Giving a login to the cleaned existing user keeps their assignments and memberships.
+        add_login("Sam", "a-long-password-123")?
+        assert list_users()?.len() == 1
+        assert sql"SELECT user_id FROM accounts".scalar<i64>()? == old_user
+
+        // A later Linear import reuses the cleaned records without splitting or reintroducing bidi controls.
+        let data = read_linear()?
+        data.projects[0].name = bidi_launch.clone()
+        for i in 0..data.labels.len() { if data.labels[i].id == "l1" { data.labels[i].name = bidi_release.clone() } }
+        for i in 0..data.issues.len() {
+            if data.issues[i].id == "i1" { data.issues[i].state = LinearState { name: bidi_review_name.clone(), kind: "started" } }
+        }
+        let _ = import_linear(data, ["ENG"], false)?
+        let top = get_issue("ENG-7")?
+        assert top.issue.project == .Some("Launch") && sql"SELECT project_id FROM issues WHERE number = 7".scalar<i64>()? == old_project
+        assert top.issue.labels.contains("Release")
+        assert top.issue.status == "review"
+    }
+
+    // Collisions with existing clean names get unique suffixes, keep history & authors distinct,
+    // and let later Linear imports reuse the migrated project, label and status.
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let bidi_sam = "\u{2067}Sam\u{2069}"
+        let bidi_launch = "\u{202e}Launch\u{202c}"
+        let bidi_release = "\u{202e}Release\u{202c}"
+        let bidi_review_key = "\u{202e}review\u{202c}"
+        let bidi_review_name = "\u{202e}Review\u{202c}"
+        let clean_sam = create_named(.User, "Sam", .None)?.id
+        let old_sam = create_named(.User, "OldU", .None)?.id
+        run_in(sql"UPDATE users SET name = $bidi_sam WHERE id = $old_sam")?
+        let _ = create_named(.Project, "Launch", .None)?
+        let old_project = create_named(.Project, "OldP", .None)?.id
+        run_in(sql"UPDATE projects SET name = $bidi_launch WHERE id = $old_project")?
+        let _ = create_named(.Label, "Release", .None)?
+        let old_label = create_named(.Label, "OldL", .None)?.id
+        run_in(sql"UPDATE labels SET name = $bidi_release WHERE id = $old_label")?
         let _ = create_status("Review", "started")?
         let old_status = create_status("OldS", "started")?.id
-        run_in(sql"UPDATE statuses SET key = $bidi_status_key, name = $bidi_status_name WHERE id = $old_status")?
+        run_in(sql"UPDATE statuses SET key = $bidi_review_key, name = $bidi_review_name WHERE id = $old_status")?
+        let made = create_issue(Actor.of("Sam"), NewIssue { title: "Check", project: .Some("Launch"), status: .Some(bidi_review_key.clone()) })?
+        let _ = update_issue(Actor.of("Sam"), made.identifier, IssuePatch { project: .Set(bidi_launch.clone()), assignee: .Set(bidi_sam.clone()), labels: .Set(["Release", bidi_release.clone()]) })?
+        let comment = add_comment("Sam", made.identifier, "Mine")?.id
+        run_in(sql"UPDATE comments SET author = $bidi_sam WHERE id = $comment")?
+        let _ = attach_in(1, "Sam", "https://example.org/dup", .Some("T"), .None, "{}", false)?
+        run_in(sql"UPDATE attachments SET creator = $bidi_sam WHERE issue_id = 1")?
+        run_in(sql"UPDATE activity SET actor = $bidi_sam WHERE issue_id = 1 AND field = 'created'")?
+        // Duplicate raw + percent-encoded URLs, and a 4000-byte URL that expands past MAX_URL.
+        run_in(sql"UPDATE issues SET description = '    - nested item' WHERE id = 1")?
+        let raw_dup = "https://example.org/a\u{202e}b"
+        let enc_dup = "https://example.org/a%E2%80%AEb"
+        let long_raw = "https://example.org/${"a".repeat(MAX_URL - 23)}\u{202e}"
+        run_in(sql"INSERT INTO attachments(issue_id, url, title, subtitle, creator, created_at, updated_at, uid) VALUES(1, $enc_dup, 'Enc', NULL, 'Sam', '2025', '2025', 'a-enc'), (1, $raw_dup, 'Raw', NULL, $bidi_sam, '2025', '2025', 'a-raw'), (1, $long_raw, 'Long', '[Click](https://evil.example)', $bidi_sam, '2025', '2025', 'a-long')")?
+        // Legacy bidi team key is cleaned too.
+        let bad_team = create_team(Actor.of("Sam"), "TMP", "Temp")?.id
+        let bad_key = "A\u{202e}BC"
+        run_in(sql"UPDATE teams SET key = $bad_key, uid = 't-legacy' WHERE id = $bad_team")?
 
+        migrate()?
+        assert !has_any_bidi_in_db()?
+        assert sql"SELECT name FROM users WHERE id = $clean_sam".scalar<str>()? == "Sam"
+        assert sql"SELECT name FROM users WHERE id = $old_sam".scalar<str>()? == "Sam 2"
+        assert sql"SELECT name FROM projects WHERE id = $old_project".scalar<str>()? == "Launch 2"
+        assert sql"SELECT name FROM labels WHERE id = $old_label".scalar<str>()? == "Release 2"
+        assert sql"SELECT key FROM statuses WHERE id = $old_status".scalar<str>()? == "review_2"
+        assert sql"SELECT key FROM teams WHERE id = $bad_team".scalar<str>()? == "ABC"
+        let detail = get_issue("PT-1")?
+        assert detail.issue.status == "review_2"
+        assert detail.comments[0].author == "Sam 2"
+        assert detail.attachments.len() == 2 && sql"SELECT creator FROM attachments WHERE url = 'https://example.org/dup'".scalar<str>()? == "Sam 2"
+        assert detail.attachments.any({ a => a.url == enc_dup }) && !detail.attachments.any({ a => has_bidi(a.url) })
+        assert detail.issue.description.starts_with("    - nested item\n\n- [Long](")
+        assert detail.issue.description.contains("%E2%80%AE") && detail.issue.description.contains("\\[Click\\]\\(https\\:\\/\\/evil\\.example\\)")
+        assert !detail.issue.description.contains("[Click](https://evil.example)")
+        assert detail.activity.any({ a => a.field == "created" && a.actor == "Sam 2" })
+        assert detail.activity.any({ a => a.field == "project" && a.old_value == .Some("Launch") && a.new_value == .Some("Launch 2") })
+        assert detail.activity.any({ a => a.field == "assignee" && a.new_value == .Some("Sam 2") })
+        assert detail.activity.any({ a => a.field == "labels" && a.new_value == .Some("Release, Release 2") })
+        add_login("Sam 2", "a-long-password-123")?
+        assert sql"SELECT user_id FROM accounts".scalar<i64>()? == old_sam
+
+        // A different Linear team whose key happens to equal the migrated key isn't merged into it.
+        let other_team = read_linear()?
+        other_team.teams[0].id = "t-other"
+        other_team.teams[0].key = "ABC"
+        for i in 0..other_team.issues.len() { if other_team.issues[i].team.id == "t1" { other_team.issues[i].team.id = "t-other" } }
+        assert (try import_linear(other_team, ["ABC"], false)) is .Err(Error.Conflict { .. })
+
+        // Repeat Linear import routes to the suffixed migrated records instead of the clean namesakes.
         let data = read_linear()?
-        data.projects[0].name = bidi_project.clone()
-        for i in 0..data.labels.len() { if data.labels[i].id == "l1" { data.labels[i].name = bidi_label.clone() } }
+        data.projects[0].name = bidi_launch.clone()
+        for i in 0..data.labels.len() { if data.labels[i].id == "l1" { data.labels[i].name = bidi_release.clone() } }
         for i in 0..data.issues.len() {
-            if data.issues[i].id == "i1" { data.issues[i].state = LinearState { name: bidi_status_name.clone(), kind: "started" } }
+            if data.issues[i].id == "i1" { data.issues[i].state = LinearState { name: bidi_review_name.clone(), kind: "started" } }
         }
-        let done = import_linear(data, ["ENG"], false)?
-        assert !done.statuses.contains("Review") && !done.statuses.contains(bidi_status_name)
-        let top = get_issue("ENG-7")?
-        assert top.issue.project == .Some(bidi_project)
-        assert top.issue.labels.contains(bidi_label)
-        assert top.issue.status == bidi_status_key
-        assert sql"SELECT count(*) FROM projects".scalar<i64>()? == 2
-        assert sql"SELECT project_id FROM issues WHERE number = 7".scalar<i64>()? == old_project && old_project != clean_project
-        assert sql"SELECT count(*) FROM labels WHERE name LIKE '%Release%'".scalar<i64>()? == 2
-        assert clean_label != old_label
+        let _ = import_linear(data, ["ENG"], false)?
+        let imported = get_issue("ENG-7")?
+        assert imported.issue.project == .Some("Launch 2") && sql"SELECT project_id FROM issues WHERE number = 7".scalar<i64>()? == old_project
+        assert imported.issue.labels.contains("Release 2")
+        assert imported.issue.status == "review_2"
     }
 
-    // A bidi control cut off by the byte limit doesn't make an import match a shorter clean project.
+    // Cleaning a user reserves comment-only import_people names and keeps import_assigned in sync.
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
-        let prefix = "A".repeat(MAX_NAME - 2)
-        let shorter = create_named(.Project, prefix, .None)?.id
-        let exact = create_named(.Project, "$prefix Z", .None)?.id
-        let data = read_linear()?
-        data.projects[0].name = "$prefix\u{202e}Z"
-        let _ = import_linear(data, ["ENG"], false)?
-        assert sql"SELECT project_id FROM issues WHERE number = 7".scalar<i64>()? == exact && exact != shorter
+        let bidi_sam = "\u{2067}Sam\u{2069}"
+        let bidi_ada = "\u{2067}Ada\u{2069}"
+        let local_user = create_named(.User, "OldU", .None)?.id
+        run_in(sql"UPDATE users SET name = $bidi_sam WHERE id = $local_user")?
+        run_in(sql"INSERT INTO import_people(source, name) VALUES('u_other', 'Sam')")?
+        let old_assignee = create_named(.User, "OldA", .None)?.id
+        run_in(sql"UPDATE users SET name = $bidi_ada WHERE id = $old_assignee")?
+        run_in(sql"INSERT INTO import_assigned(user_id, name) VALUES($old_assignee, $bidi_ada)")?
+
+        migrate()?
+        assert sql"SELECT name FROM users WHERE id = $local_user".scalar<str>()? == "Sam 2"
+        assert sql"SELECT name FROM users WHERE id = $old_assignee".scalar<str>()? == "Ada"
+        assert sql"SELECT name FROM import_assigned WHERE user_id = $old_assignee".scalar<str>()? == "Ada"
+        // Next import finds old_assignee via import_assigned without splitting into Ada 2.
+        let data = staffed(read_linear()?, [("u_ada", bidi_ada.clone())], [(1, "u_ada")])
+        let done = import_linear(data, [], false)?
+        assert worker(1)? == "Ada" && sql"SELECT user_id FROM import_people WHERE source = 'u_ada'".scalar<i64>()? == old_assignee
+        assert done.guessed.len() == 1
+    }
+}
+
+test "a Linear import keeps bidi-named people off other accounts and handles renamed bad team keys" {
+    // A first import never credits a local login with a bidi-named Linear user's work, whatever the order.
+    for reversed in [false, true] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let local_sam = create_named(.User, "Sam", .None)?.id
+            let pair: Vec<(str, str)> = if reversed { [("u2", "Sam"), ("u1", "\u{202e}Sam\u{202c}")] } else { [("u1", "\u{202e}Sam\u{202c}"), ("u2", "Sam")] }
+            let _ = import_linear(staffed(read_linear()?, pair, [(1, "u1"), (2, "u2")]), [], false)?
+            assert worker(1)? == "Sam 2" && worker(2)? == "Sam"
+            assert sql"SELECT user_id FROM import_people WHERE source = 'u2'".scalar<i64>()? == local_sam
+            assert sql"SELECT user_id FROM import_people WHERE source = 'u1'".scalar<i64>()? != local_sam
+        }
     }
 
-    // A previously comment-only author with bidi controls doesn't take over a local user's account.
+    // Even without a second Sam in Linear, a bidi-named user doesn't claim the local Sam.
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let local_sam = create_named(.User, "Sam", .None)?.id
+        let _ = import_linear(staffed(read_linear()?, [("u1", "\u{202e}Sam\u{202c}")], [(1, "u1")]), [], false)?
+        assert worker(1)? == "Sam 2"
+        assert sql"SELECT user_id FROM import_people WHERE source = 'u1'".scalar<i64>()? != local_sam
+    }
+
+    // A previously comment-only author with bidi controls gets a clean name on both comments and assignments.
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
         let bidi_sam = "\u{202e}Sam\u{202c}"
@@ -1279,25 +1431,65 @@ test "a later import keeps earlier bidi-named records together and off other peo
         run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', $bidi_sam)")?
         run_in(sql"INSERT INTO import_people(source, name) VALUES('u2', $bidi_only)")?
         let data = staffed(read_linear()?, [("u1", bidi_sam.clone()), ("u2", bidi_only.clone())], [(1, "u1"), (2, "u2")])
+        data.comments.push(LinearComment { body: "Note", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }), user: .Some(LinearRef { id: "u1" }) })
         let _ = import_linear(data, [], false)?
         assert worker(1)? == "Sam 2" && worker(2)? == "Unnamed"
+        assert get_issue("ENG-1")?.comments[0].author == "Sam 2"
         assert sql"SELECT user_id FROM import_people WHERE source = 'u1'".scalar<i64>()? != local_sam
-        assert list_users()?.len() == 3
     }
 
-    // If an older version already stored a user with that bidi name, the author links to them.
+    // Changing a previously imported team's bad key in Linear doesn't fail on teams.uid or print the old key.
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
-        let bidi_sam = "\u{202e}Sam\u{202c}"
-        let _ = create_named(.User, "Sam", .None)?.id
-        let old_sam = create_named(.User, "Old", .None)?.id
-        run_in(sql"UPDATE users SET name = $bidi_sam WHERE id = $old_sam")?
-        run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', $bidi_sam)")?
-        let data = staffed(read_linear()?, [("u1", bidi_sam.clone())], [(1, "u1")])
-        let _ = import_linear(data, [], false)?
-        assert worker(1)? == bidi_sam
-        assert sql"SELECT user_id FROM import_people WHERE source = 'u1'".scalar<i64>()? == old_sam
-        assert list_users()?.len() == 2
+        let _ = create_named(.User, "Ada", .None)?
+        let bad_key = "A\u{202e}BC"
+        let team_id = create_team(Actor.program("bot"), "TMP", "Engineering")?.id
+        run_in(sql"UPDATE teams SET key = $bad_key, uid = 't1', triage = 1 WHERE id = $team_id")?
+        let triage = triage_status_in()?
+        run_in(sql"INSERT INTO issues(team_id, number, title, description, status, priority, sort_order, created_at, updated_at, uid) VALUES($team_id, 1, 'Waiting', '', $triage, 'none', 0, '2025', '2025', 'old-1')")?
+        run_in(sql"INSERT INTO imports(source, issue_id) SELECT 'old-1', id FROM issues WHERE uid = 'old-1'")?
+
+        // First, with no new issues for t1, the triage membership summary adopts and reports the free replacement key.
+        let data = read_linear()?
+        data.issues = []
+        data.comments = []
+        data.attachments = []
+        let first = import_linear(data, ["ENG"], false)?
+        assert first.joined == ["ENG"]
+        assert sql"SELECT key FROM teams WHERE id = $team_id".scalar<str>()? == "ENG"
+
+        // Next, importing new issues for t1 reuses the team by uid without colliding on teams.uid.
+        let full = read_linear()?
+        let second = import_linear(full, ["ENG"], false)?
+        assert second.issues == 2
+        assert get_issue("ENG-7")?.issue.team == "ENG"
+
+        // If Linear later renames clean ENG to CORE, clash messages name the local ENG identifier.
+        full.teams[0].key = "CORE"
+        full.issues[0].id = "i-clash"
+        full.issues[0].number = 7.0
+        let conflict = (try import_linear(full, ["CORE"], false)).err()
+        assert conflict is .Some(Error.Conflict { message }) && message.contains("ENG-7") && !message.contains("CORE-7")
+    }
+
+    // If another local team already owns ENG, the membership summary never claims ENG gained members.
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = create_named(.User, "Ada", .None)?
+        let other = create_team(Actor.program("bot"), "ENG", "Other Eng")?.id
+        let bad_key = "A\u{202e}BC"
+        let legacy = create_team(Actor.program("bot"), "TMP", "Legacy")?.id
+        run_in(sql"UPDATE teams SET key = $bad_key, uid = 't1', triage = 1 WHERE id = $legacy")?
+        let triage = triage_status_in()?
+        run_in(sql"INSERT INTO issues(team_id, number, title, description, status, priority, sort_order, created_at, updated_at, uid) VALUES($legacy, 1, 'Waiting', '', $triage, 'none', 0, '2025', '2025', 'old-1')")?
+        run_in(sql"INSERT INTO imports(source, issue_id) SELECT 'old-1', id FROM issues WHERE uid = 'old-1'")?
+        let data = read_linear()?
+        data.issues = []
+        data.comments = []
+        data.attachments = []
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.joined == ["A BC"]
+        assert sql"SELECT count(*) FROM team_members WHERE team_id = $other".scalar<i64>()? == 0
     }
 }
 
