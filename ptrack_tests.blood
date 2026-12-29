@@ -771,6 +771,28 @@ test "a Linear import recognizes its files whatever the capitals before the path
         let files: Vec<str> = []
         find_files("https://example.org/?u=https://uploads.linear.app/a&u=https://uploads.linear.app/b https://uploads.linear.app/c", mut files)
         assert files == ["https://uploads.linear.app/c"]
+        files = []
+        find_files("[a](https://[::1]/v?u=https://uploads.linear.app/a) [b](/v?u=https://uploads.linear.app/b)", mut files)
+        assert files.is_empty()
+        find_files("https://example.org/a\u{a0}https://uploads.linear.app/c https://example.org/\u{3000}https://uploads.linear.app/d", mut files)
+        assert files == ["https://uploads.linear.app/c", "https://uploads.linear.app/d"]
+        files = []
+        find_files("SHOT?=https://uploads.linear.app/e", mut files)
+        assert files == ["https://uploads.linear.app/e"]
+        files = []
+        find_files("/r?https://uploads.linear.app/f /r?to=a,https://uploads.linear.app/g /r?=https://uploads.linear.app/h r?to=https://uploads.linear.app/i", mut files)
+        assert files.is_empty()
+        find_files("FLAGS?=--url=https://uploads.linear.app/j", mut files)
+        assert files == ["https://uploads.linear.app/j"]
+        files = []
+        for name in ["Are you ready?", "ready?now", "yes/no?", "what?now", "input/output?"] {
+            files = []
+            find_files("[$name]:https://uploads.linear.app/k", mut files)
+            assert files == ["https://uploads.linear.app/k"]
+        }
+        files = []
+        find_files("[Search](/search?q=tag[image]:https://uploads.linear.app/l) [b](search?]:to=https://uploads.linear.app/m)", mut files)
+        assert files.is_empty()
 
         // A later run tries the lost one again.
         data.issues = []

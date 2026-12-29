@@ -282,6 +282,17 @@ priv const LINEAR_SITE: str = "https://linear.app/"
 /// Whether an address in a text can't go on past this byte.
 priv fn ends_url(c: u8) -> bool { c <= ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\\' }
 
+/// Whether what comes before `at` is no part of an address that goes on there. Square brackets can
+/// be, around an IPv6 host. A space outside ASCII can't, as the page ends a link at it.
+priv fn starts_after(text: str, at: u64) -> bool {
+    let c = text.byte(at - 1)
+    if c < 128 { return c != '[' && c != ']' && ends_url(c) }
+    let first = at - 1
+    while first > 0 && text.byte(first) >= 128 && text.byte(first) < 192 { first -= 1 }
+    let last = std.text.decode_char(text, first).c
+    is_wide_space(last) || is_control(last)
+}
+
 /// The length of the address that `text` starts with.
 priv fn url_len(text: str) -> u64 {
     let n: u64 = 0
@@ -308,10 +319,17 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
     while (try lower[next..].find(LINEAR_FILES)).ok() is .Some(skip) {
         let at = next + skip
         let start = at
-        while start > next && !ends_url(lower.byte(start - 1)) { start -= 1 }
+        while start > next && !starts_after(lower, start) { start -= 1 }
         // Before `next` is an address looked at already. Going back no further reads each byte once.
         let joined = start == next && next > 0
-        if !joined && !lower[start..at].contains("://") { return .Some(at) }
+        let before = lower[start..at].clone()
+        // A link within a site has no `://`, but its query starts at a `?`. Not a query: a Makefile's
+        // `NAME?=`, which sets a default, and a `?` in a Markdown reference's name. Such a name ends
+        // in `]:`, and after a space in it, its `[` is no longer in `before`.
+        let reference = before.ends_with("]:") && (before.starts_with("[") || !before.contains("/"))
+        let query = false
+        if (try before.find("?")).ok() is .Some(q) && !reference { query = before[..q].contains("/") || !before[q + 1..].starts_with("=") }
+        if !joined && !before.contains("://") && !query { return .Some(at) }
         next = at + LINEAR_FILES.len()
     }
     .None
