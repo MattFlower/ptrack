@@ -32,7 +32,7 @@ The script copies itself to `~/.ptrack/ptrack-mini`. Use that copy from then on.
 | `user add NAME` | gives someone else a login; also `user password`, `user remove` and `user list` |
 | `update` | backs up, then switches to the newest image |
 | `start`, `stop`, `status`, `logs` | what they say |
-| `backup [FILE]`, `restore FILE` | copy the database out, or put a copy back |
+| `backup [FILE]`, `restore FILE` | copy the database out, or put a copy back, after which everyone has to sign in again |
 | `import-linear` | copies your issues from Linear (see below) |
 | `uninstall` | removes the container and the login item, and keeps your issues |
 
