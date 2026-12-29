@@ -274,8 +274,14 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
         3 => http.Response.json(200, workspace(me.name)?),
         4 => http.Response.json(200, Revision { revision: revision()?, login: caller.login()? }),
         5 => http.Response.json(201, create_issue(me, body<NewIssue>(req)?)?),
-        6 => http.Response.json(200, get_issue(text_param(req, 0))?),
-        7 => http.Response.json(200, update_issue(me, text_param(req, 0), body<IssuePatch>(req)?)?),
+        6 => {
+            let (detail, rev) = get_issue_at(text_param(req, 0))?
+            http.Response.json(200, detail).with_header("Ptrack-Revision", "$rev")
+        }
+        7 => {
+            let (saved, rev) = update_issue_at(me, text_param(req, 0), body<IssuePatch>(req)?)?
+            http.Response.json(200, saved).with_header("Ptrack-Revision", "$rev")
+        }
         8 => { delete_issue(me, text_param(req, 0))?; done() }
         9 => http.Response.json(201, add_comment(me.name, text_param(req, 0), body<CommentBody>(req)?.body)?),
         10 => {

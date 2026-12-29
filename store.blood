@@ -321,6 +321,17 @@ pub fn list_issues(filter: IssueFilter) -> Vec<Issue> needs { sql.Db } fails { E
 }
 
 pub fn get_issue(identifier: str) -> IssueDetail needs { sql.Db } fails { Error } {
+    get_issue_at(identifier)?.0
+}
+
+/// Reads an issue together with the workspace revision of the same snapshot.
+pub fn get_issue_at(identifier: str) -> (IssueDetail, i64) needs { sql.Db } fails { Error } {
+    let tx = sql.Db.begin(sql.TxMode.Deferred) catch { e => fail storage(e) }
+    defer rollback(tx)
+    provide { sql.InTx(tx) } { (get_issue_in(identifier)?, revision()?) }
+}
+
+priv fn get_issue_in(identifier: str) -> IssueDetail needs { sql.Db } fails { Error } {
     let id = issue_id_in(identifier)?
     let relations = sql"SELECT r.id, CASE WHEN r.issue_id = $id THEN CASE r.kind WHEN 'duplicate' THEN 'duplicate_of' ELSE r.kind END WHEN r.kind = 'blocks' THEN 'blocked_by' WHEN r.kind = 'duplicate' THEN 'duplicated_by' ELSE r.kind END AS kind, t.key || '-' || o.number AS identifier, o.title, o.status FROM relations r JOIN issues o ON o.id = CASE WHEN r.issue_id = $id THEN r.other_id ELSE r.issue_id END JOIN teams t ON t.id = o.team_id WHERE r.issue_id = $id OR r.other_id = $id ORDER BY r.id".query_as<Relation>() catch { e => fail storage(e) }
     let comments = sql"SELECT id, author, body, created_at, updated_at FROM comments WHERE issue_id = $id ORDER BY id".query_as<Comment>() catch { e => fail storage(e) }
@@ -364,8 +375,13 @@ priv fn begin() -> u64 needs { sql.Db } fails { Error } {
 }
 
 priv fn commit(tx: u64) needs { sql.Db } fails { Error } {
-    provide { sql.InTx(tx) } { bump_in()? }
+    let _ = commit_rev(tx)?
+}
+
+priv fn commit_rev(tx: u64) -> i64 needs { sql.Db } fails { Error } {
+    let rev = provide { sql.InTx(tx) } { bump_in()?; revision()? }
     sql.Db.commit(tx) catch { e => fail storage(e) }
+    rev
 }
 
 priv fn rollback(tx: u64) needs { sql.Db } {
@@ -431,11 +447,16 @@ priv fn join(names: [str]) -> Option<str> {
 }
 
 pub fn update_issue(actor: Actor, identifier: str, patch: IssuePatch) -> Issue needs { sql.Db } fails { Error } {
+    update_issue_at(actor, identifier, patch)?.0
+}
+
+/// Applies a patch and returns the updated issue together with the revision it committed at.
+pub fn update_issue_at(actor: Actor, identifier: str, patch: IssuePatch) -> (Issue, i64) needs { sql.Db } fails { Error } {
     let tx = begin()?
     errdefer rollback(tx)
     let out = provide { sql.InTx(tx) } { update_issue_in(actor, identifier, patch)? }
-    commit(tx)?
-    out
+    let rev = commit_rev(tx)?
+    (out, rev)
 }
 
 /// The name a patch asks for, or `.None` when it clears the field.
