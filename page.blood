@@ -475,7 +475,11 @@ async function refresh() {
     if (detail && detail.issue.identifier === id && detail.asked < asked) {
       // It was already being opened again when this was asked, so only a new answer can be relied on.
       if (detail.opened !== opened) return refresh()
-      if (now) detail = { ...now, asked, opened, failed: detail.failed }
+      if (now) {
+        const saved = titled.get(issueKey(now.issue))
+        if (saved && asked > saved.at) titled.delete(issueKey(now.issue))
+        detail = { ...now, asked, opened, failed: detail.failed }
+      }
       // Only a deleted issue closes. Any other failure may be over soon.
       else if (!gone) detail.failed = Math.max(detail.failed, asked)
       else {
@@ -1283,6 +1287,10 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
     stay(mine, push)
     return
   }
+  const saved = titled.get(issueKey(loaded.issue))
+  const stale = !!saved && asked < saved.at
+  if (saved && !stale) titled.delete(issueKey(loaded.issue))
+  if (stale) { loaded.issue.title = saved.title; asked = saved.at }
   const again = detail && detail.issue.identifier === loaded.issue.identifier
   // If a refresh that was asked later already shows this issue, then this answer is out of date.
   if (!again || detail.asked < asked) detail = { ...loaded, asked, opened: mine, failed: again ? detail.failed : 0 }
@@ -1291,7 +1299,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
   render(); $('panel').scrollTop = 0
   // The second answer can be out of date as well. It shows until a refresh has a newer one, which starts
   // now, and again with the next poll if it fails.
-  if (known !== ws.revision) { detail.failed = ++asks; check() }
+  if (stale || known !== ws.revision) { detail.failed = ++asks; check() }
 }
 /** Goes back to what was there before an issue started to load that doesn't open after all. */
 function stay({ id, from }, push = true) {
@@ -1363,11 +1371,14 @@ function turnOn() {
   if (held && document.activeElement === document.body) held.focus({ preventScroll: true })
 }
 
+const issueKey = (i) => i.identifier + ' ' + i.created_at
 /**
  * The drafts of every issue that was open, until ptrack is loaded again. They are found by when it was created
  * too, because a team that is deleted and added again starts over with the same identifiers.
  */
 const kept = {}
+/** The last title this page saved or confirmed for an issue, with its `asks` number, so an older GET on reopen can't redraw the old title. */
+const titled = new Map()
 /**
  * The drafts of an issue that opens: what was typed there before and neither saved nor cancelled. Each one
  * has its `text` and what that was `from`, so an editor in which nothing was changed is closed by now.
@@ -1376,7 +1387,7 @@ const kept = {}
  * couldn't be saved, because the issue can have another one by now.
  */
 function draftsOf(i) {
-  const all = kept[i.identifier + ' ' + i.created_at] ??= {}
+  const all = kept[issueKey(i)] ??= {}
   dropTitle(all)
   for (const [key, draft] of Object.entries(all)) if (draft.text === draft.from && !draft.busy && !draft.failed) delete all[key]
   return all
@@ -1480,6 +1491,19 @@ function titleBox(i) {
     if (!mine.title.busy) sync(mine.title)
   }
   const updateNote = () => boxOf(mine, 'title')?.nextSibling.update()
+  // Updates what the panel knows about this title and advances `detail.asked`, so a detail GET started before
+  // this change can't redraw the old title over it. `detail.failed` stays ahead until a newer refresh finishes.
+  const remember = (draft, title) => {
+    const at = ++asks
+    draft.from = draft.known = title
+    draft.asked = at
+    titled.set(issueKey(i), { title, at })
+    if (drafts === mine && detail?.issue.identifier === i.identifier) {
+      detail.issue.title = title
+      detail.asked = at
+      detail.failed = ++asks
+    }
+  }
   const sendTitle = async (draft, title, again, known) => {
     const send = async (from) => {
       try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }) } catch (e) {
@@ -1494,9 +1518,7 @@ function titleBox(i) {
       if (e.status !== 409 || !again || !draft.tried?.size) throw e
       const now = (await api('GET', 'issues/' + i.identifier)).issue.title
       if (!draft.tried.has(now)) throw e
-      draft.from = draft.known = now
-      draft.asked = asks
-      if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = now
+      remember(draft, now)
       if (now === title) return
       await send(now)
     }
@@ -1540,9 +1562,7 @@ function titleBox(i) {
         draft.failed = false
         draft.tried = null
         // Shows until the issue is loaded again, or for longer if that fails.
-        draft.from = draft.known = title
-        draft.asked = asks
-        if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = title
+        remember(draft, title)
         needRefresh = true
         error = null
         if (!draft.next && draft.text === draft.sent.raw && mine.title === draft) delete mine.title
