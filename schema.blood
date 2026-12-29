@@ -265,6 +265,44 @@ CREATE INDEX comments_issue ON comments(issue_id);
 CREATE UNIQUE INDEX comments_uid ON comments(uid);
 "#
 
+/// Moves a table to a new one that never gives a number out twice, as `SCHEMA_V11` does for comments.
+/// `columns` are all of them but the id, and `definition` declares those. New rows start a million
+/// above the highest number that is left. It isn't known how high the deleted ones went, but nobody has
+/// deleted that many, and there are enough numbers left after it.
+priv fn with_new_numbers(table: str, columns: str, definition: str) -> str {
+    let out = "CREATE TABLE new_$table(id INTEGER PRIMARY KEY AUTOINCREMENT, $definition);\n"
+    out.push("INSERT INTO sqlite_sequence(name, seq) SELECT 'new_$table', 1000000 + (SELECT coalesce(max(id), 0) FROM $table) FROM meta WHERE revision > 1;\n")
+    out.push("INSERT INTO new_$table(id, $columns) SELECT id, $columns FROM $table ORDER BY id;\n")
+    out.push("DROP TABLE $table;\nALTER TABLE new_$table RENAME TO $table;\n")
+    out
+}
+
+// Everything else that is changed or deleted by its number. Other tables refer to most of these, and
+// with foreign keys on, dropping the old table would delete or clear those rows. So `migrate` turns
+// them off. The table `guard` makes sure of that: its row refers to nothing, which fails and undoes
+// everything if they are on.
+priv const SCHEMA_V12: str = r#"
+CREATE TABLE guard(id INTEGER PRIMARY KEY, missing INTEGER NOT NULL REFERENCES meta(id));
+INSERT INTO guard(id, missing) VALUES(1, 0);
+DROP TABLE guard;
+"#
+
+priv fn schema_v12() -> str {
+    let out = SCHEMA_V12.clone()
+    out.push(with_new_numbers("teams", "key, name, next_number, uid, triage", "key TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL, next_number INTEGER NOT NULL DEFAULT 1, uid TEXT, triage INTEGER NOT NULL DEFAULT 0"))
+    for t in ["users", "projects", "labels"] {
+        out.push(with_new_numbers(t, "name, color, uid", "name TEXT NOT NULL UNIQUE COLLATE NOCASE, color TEXT NOT NULL, uid TEXT"))
+    }
+    out.push(with_new_numbers("statuses", "key, name, kind, position, uid", "key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL, position INTEGER NOT NULL, uid TEXT"))
+    out.push(with_new_numbers("relations", "issue_id, kind, other_id, uid", "issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, kind TEXT NOT NULL, other_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, uid TEXT, UNIQUE(issue_id, kind, other_id)"))
+    out.push("CREATE INDEX relations_other ON relations(other_id);\n")
+    out.push(with_new_numbers("attachments", "issue_id, url, title, subtitle, metadata, creator, created_at, updated_at, uid", "issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE, url TEXT NOT NULL, title TEXT NOT NULL, subtitle TEXT, metadata TEXT NOT NULL DEFAULT '{}', creator TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, uid TEXT, UNIQUE(issue_id, url)"))
+    out.push("CREATE INDEX attachments_url ON attachments(url);\n")
+    for t in ["teams", "users", "projects", "labels", "statuses", "relations", "attachments"] { out.push("CREATE UNIQUE INDEX ${t}_uid ON $t(uid);\n") }
+    out.push(with_new_numbers("api_keys", "account_id, name, hint, hash, created_at, last_used_at, scopes, all_teams", "account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, name TEXT NOT NULL COLLATE NOCASE, hint TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT, scopes TEXT NOT NULL DEFAULT 'full', all_teams INTEGER NOT NULL DEFAULT 1, UNIQUE(account_id, name)"))
+    out
+}
+
 priv fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
@@ -278,9 +316,15 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 9, name: "imported people", up: SCHEMA_V9 },
         sql.Migration { version: 10, name: "people from older imports", up: SCHEMA_V10 },
         sql.Migration { version: 11, name: "comment numbers", up: SCHEMA_V11 },
+        sql.Migration { version: 12, name: "numbers of everything else", up: schema_v12() },
     ]
 }
 
-pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate(migrations())?
+/// Foreign keys are off meanwhile, so that a migration can replace a table without its rows counting
+/// as deleted. They can't be turned off inside one, because each runs in a transaction.
+pub fn migrate() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = OFF")?
+    let done = try sql.migrate(migrations())
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+    let _ = done?
 }
