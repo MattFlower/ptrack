@@ -75,6 +75,7 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 | Statuses that are of another kind in ptrack | keep their kind in ptrack; but if only one of the two counts as finished, the issues get a status such as `Review started`; the dry run lists both |
 | Issues in triage | stay in triage, which is turned on for their team |
 | Members of a team | not copied; everyone becomes a member of the teams that the import adds, and of teams it covers that have imported issues in triage but no members; the dry run lists these teams |
+| Descriptions and comments over 200,000 bytes | kept whole, and the import lists them; a change to one can only be saved if it brings the text within that limit |
 | Estimates | rounded to whole numbers |
 | Archived issues | copied like the rest |
 | Cycles, initiatives, milestones, project descriptions, documents, history, deleted issues | not copied |
@@ -83,6 +84,8 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 | Other uploaded files, such as PDFs | not copied; they stay on Linear's servers, and the import lists them |
 
 An import happens completely or not at all. You can run it again later: it adds new issues and leaves the ones it already copied alone, so changes made in Linear after the first import don't come across. New issues go to the same people as before, even if someone was renamed in Linear or in ptrack. If an image couldn't be copied, the next run tries it again.
+
+Older versions of ptrack didn't store who the people from Linear are, so the first import after updating from one finds some of them by name. Where a name could be another person's, because the import made it up, such as `Sam (sam)`, or because several people in Linear have it, the report lists who it took for whom. Do a dry run first and check that list. If one is wrong, give that person another name in ptrack before you import.
 
 Linear can also export a CSV file (Settings > Administration > Import Export), but that has no comments or links between issues, so ptrack uses the API instead.
 

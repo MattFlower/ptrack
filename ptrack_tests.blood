@@ -519,6 +519,64 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
     }
 }
 
+test "a Linear import keeps a text that is too long to save, and lists it" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        // The limit counts bytes, and "é" takes two.
+        let fits = "é".repeat(MAX_BODY / 2)
+        let long = "${fits}x"
+        // With the address of the copy this gets longer than the limit, though Linear's text isn't.
+        let image = "![](https://uploads.linear.app/w/shot) "
+        let grows = "$image${"x".repeat(MAX_BODY - image.len())}"
+        for i in 0..data.issues.len() {
+            if data.issues[i].id == "i1" { data.issues[i].description = .Some(grows.clone()) }
+            if data.issues[i].id == "i2" { data.issues[i].description = .Some(fits.clone()) }
+            if data.issues[i].id == "i4" { data.issues[i].description = .Some(long.clone()) }
+        }
+        for i in 0..data.comments.len() {
+            if data.comments[i].bot_actor is .Some(_) { data.comments[i].body = long.clone() }
+        }
+        let expected = ["ENG-7: the description", "OPS-1: the description", "ENG-7: a comment by GitHub (via Linear bot)"]
+        for dry_run in [true, false] {
+            let done = import_linear(data, [], dry_run)?
+            assert done.long.len() == expected.len()
+            for line in expected { assert done.long.contains(line.clone()) && done.report(dry_run).contains("  $line\n") }
+        }
+        assert get_issue("OPS-1")?.issue.description == long
+        assert get_issue("ENG-7")?.comments[1].body == long
+        assert get_issue("ENG-7")?.issue.description.len() > MAX_BODY
+        // Only what a run adds is listed.
+        assert import_linear(data, [], false)?.long.is_empty()
+
+        // Such a text can be replaced by a shorter one.
+        let _ = update_issue(Actor.of("ada"), "OPS-1", IssuePatch { description: .Set(fits.clone()), description_from: .Some(long.clone()) })?
+        assert get_issue("OPS-1")?.issue.description == fits
+    }
+}
+
+test "a first Linear import copies and lists the files that are attached to an issue" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        // ENG-7 has an image and another file. The third issue is deleted, so its file doesn't matter.
+        data.attachments = [
+            LinearAttachment { title: "Shot", url: "\nhttps://uploads.linear.app/w/sh\not?signature=abc", issue: LinearRef { id: "i1" } },
+            LinearAttachment { title: "Plan", url: "https://uploads.linear.app/w/plan", issue: LinearRef { id: "i1" } },
+            LinearAttachment { title: "Gone", url: "https://uploads.linear.app/w/gone", issue: LinearRef { id: "i3" } },
+        ]
+        for dry_run in [true, false] {
+            let done = import_linear(data, ["ENG"], dry_run)?
+            assert done.images == 1 && done.left.len() == 1
+            assert done.left[0].starts_with("https://uploads.linear.app/w/plan: ")
+        }
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Shot](/images/$copy)\n- [Plan](https://uploads.linear.app/w/plan)"
+    }
+}
+
 test "a Linear import leaves out a parent that would close a loop" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
@@ -648,6 +706,41 @@ test "a Linear import stores attachment addresses that programs can send back" {
         // Sending the address back finds the same attachment.
         let (id, fresh) = attach_in(issue_id_in("ENG-7")?, "ada", link.url, .None, .None, "{}", false)?
         assert id == link.id && !fresh
+    }
+}
+
+test "a Linear import keeps the whole address in a link in a description" {
+    assert link_address("https://example.org/a-b_c.d~e?q=é%20&r=1+2#x!$'*,;:@") == "https://example.org/a-b_c.d~e?q=é%20&r=1+2#x!$'*,;:@"
+    assert link_address("https://example.org/ ()<>[]{}\"") == "https://example.org/%20%28%29%3C%3E%5B%5D%7B%7D%22"
+    assert link_address("https://example.org/a\u{a0}b\u{2009}c\u{3000}d\u{feff}") == "https://example.org/a%C2%A0b%E2%80%89c%E3%80%80d%EF%BB%BF"
+    assert link_address("http://[::1]:80/[a]?[b]") == "http://[::1]:80/%5Ba%5D?%5Bb%5D"
+    assert link_address("http://[::1]\\[a]") == "http://[::1]/%5Ba%5D"
+    // Browsers read a backslash as a slash, but not in the query or after it.
+    assert link_address("https://example.org\\a\\b?c=\\") == "https://example.org/a/b?c=%5C"
+    assert link_address("https://example.org/#\\") == "https://example.org/#%5C"
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        let long = "https://example.org/${"a".repeat(MAX_URL)}"
+        data.attachments = [
+            LinearAttachment { title: "File", url: "https://uploads.linear.app/w/a) b", issue: to.clone() },
+            LinearAttachment { title: "", url: "https://uploads.linear.app/w/(c)", issue: to.clone() },
+            LinearAttachment { title: "Long", url: "$long)", issue: to.clone() },
+            LinearAttachment { title: "Short", url: "https://example.org/a) b", issue: to.clone() },
+            LinearAttachment { title: "Elsewhere", url: "file:a (b)", issue: to },
+        ]
+        let _ = import_linear(data, ["ENG"], false)?
+        let top = get_issue("ENG-7")?
+        assert top.issue.description.ends_with("**Links from Linear**\n\n- [File](https://uploads.linear.app/w/a%29%20b)\n- [https://uploads.linear.app/w/%28c%29](https://uploads.linear.app/w/%28c%29)\n- [Long]($long%29)\n- [Elsewhere](file:a (b))")
+        // Attachments don't need it.
+        assert top.attachments.len() == 1 && top.attachments[0].url == "https://example.org/a) b"
+
+        // A later run looks for files to copy, and finds the whole address.
+        let files: Vec<str> = []
+        find_files(top.issue.description, mut files)
+        assert files.contains("https://uploads.linear.app/w/a%29%20b") && files.contains("https://uploads.linear.app/w/%28c%29")
     }
 }
 
@@ -1009,6 +1102,56 @@ test "the first import after an upgrade still finds people by the names that an 
             let _ = import_linear(next, [], false)?
             assert [worker(3)?, worker(4)?] == ["Sam (sam)", "Sam (sam) 4"]
         }
+    }
+}
+
+test "an import tells whom it found by a name that may be somebody else's" {
+    for left in [true, false] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let sample = read_linear()?
+            let _ = import_linear(staffed(sample, [("u1", "Sam"), ("u2", "Sam"), ("u4", "Ada")], [(1, "u1"), (2, "u2"), (3, "u4")]), [], false)?
+            upgrade()?
+            // "Sam (sam)" was made up for u2. If they left, u3 gets that name, and nothing tells them apart.
+            let other = if left { "u3" } else { "u2" }
+            let next = staffed(sample, [("u1", "Sam"), (other.clone(), "Sam"), ("u4", "Ada")], [(1, "u1"), (4, other.clone()), (5, "u4")])
+            // Ada's name is theirs alone, and u1 is found by ENG-1.
+            let line = "Sam (sam) in ptrack is taken to be Sam (display name sam) in Linear"
+            let dry = import_linear(next, [], true)?
+            assert dry.guessed == [line.clone()]
+            assert dry.report(true).contains(line) && dry.report(true).contains("do\nanother dry run")
+            let real = import_linear(next, [], false)?
+            assert real.guessed == [line.clone()] && real.report(false).contains("This is stored now.")
+            // It is stored, so it isn't asked again.
+            next.issues.push(staffed(sample, [], [(6, other.clone())]).issues[0].clone())
+            let later = import_linear(next, [], false)?
+            assert later.issues == 1 && later.guessed.is_empty() && !later.report(false).contains("Check these")
+        }
+    }
+}
+
+test "somebody whom an import took for another person can be renamed before it" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        let _ = import_linear(staffed(sample, [("u1", "Sam"), ("u2", "Sam")], [(1, "u1"), (2, "u2")]), [], false)?
+        upgrade()?
+        rename_named(.User, sql"SELECT id FROM users WHERE name = 'Sam (sam)'".scalar<i64>()?, "Sam who left")?
+        let next = staffed(sample, [("u1", "Sam"), ("u3", "Sam")], [(1, "u1"), (3, "u3")])
+        assert import_linear(next, [], false)?.guessed.is_empty()
+        assert worker(3)? == "Sam (sam)" && get_issue("ENG-2")?.issue.assignee == .Some("Sam who left") && list_users()?.len() == 3
+    }
+}
+
+test "an import also tells about a real name that several people in Linear have" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        let _ = import_linear(staffed(sample, [("u2", "Sam")], [(1, "u2")]), [], false)?
+        upgrade()?
+        // Without ENG-1, only their order tells which of the two gets "Sam".
+        let found = import_linear(staffed(sample, [("u1", "Sam"), ("u3", "Sam")], [(2, "u1"), (3, "u3")]), [], false)?
+        assert found.guessed == ["Sam in ptrack is taken to be Sam (display name sam) in Linear"]
     }
 }
 
