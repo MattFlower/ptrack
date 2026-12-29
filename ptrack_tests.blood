@@ -785,7 +785,7 @@ test "a Linear import recognizes its files whatever the capitals before the path
         find_files("FLAGS?=--url=https://uploads.linear.app/j", mut files)
         assert files == ["https://uploads.linear.app/j"]
         files = []
-        find_files("[Ready?]:https://uploads.linear.app/k", mut files)
+        find_files("[Are you ready?]:https://uploads.linear.app/k", mut files)
         assert files == ["https://uploads.linear.app/k"]
         files = []
         find_files("[Search](/search?q=tag[image]:https://uploads.linear.app/l)", mut files)

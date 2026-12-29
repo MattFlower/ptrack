@@ -323,11 +323,13 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         // Before `next` is an address looked at already. Going back no further reads each byte once.
         let joined = start == next && next > 0
         let before = lower[start..at].clone()
-        // A link within a site has no `://`. `NAME?=` is how a Makefile sets a default, not a query.
+        // A link within a site has no `://`, but its query starts at a `?`. Not a query: a Makefile's
+        // `NAME?=`, which sets a default, and the `?]:` at the end of a Markdown reference's name.
         let query = false
-        // `[name]:` comes before where a Markdown reference leads, whatever the name has in it.
-        let reference = before.starts_with("[") && before.ends_with("]:")
-        if (try before.find("?")).ok() is .Some(q) && !reference { query = before[..q].contains("/") || !before[q + 1..].starts_with("=") }
+        if (try before.find("?")).ok() is .Some(q) {
+            let after = before[q + 1..].clone()
+            query = before[..q].contains("/") || !(after.starts_with("=") || after.starts_with("]:"))
+        }
         if !joined && !before.contains("://") && !query { return .Some(at) }
         next = at + LINEAR_FILES.len()
     }
