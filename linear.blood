@@ -323,8 +323,8 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         // Before `next` is an address looked at already. Going back no further reads each byte once.
         let joined = start == next && next > 0
         let before = lower[start..at].clone()
-        // A link within a site has no `://`.
-        let query = before.contains("?") && before.ends_with("=")
+        // A link within a site has no `://`. `NAME?=` is how a Makefile sets a default, not a query.
+        let query = before.contains("?") && before.ends_with("=") && !before.ends_with("?=")
         if !joined && !before.contains("://") && !query { return .Some(at) }
         next = at + LINEAR_FILES.len()
     }
