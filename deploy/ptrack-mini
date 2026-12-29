@@ -230,16 +230,34 @@ backup() {
   say "Backed up to $file"
 }
 
+# Ends every session in a database. A browser keeps its cookie when somebody signs out, so a session that a
+# backup brings back would sign them in again. Backups from before there were logins have none.
+end_sessions() {
+  local found
+  found="$(sqlite3 "$1" "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")" || return 1
+  [ "$found" = 0 ] || sqlite3 "$1" 'DELETE FROM sessions' || return 1
+  # Only the main file is copied, so nothing may stay in the write-ahead log.
+  sqlite3 "$1" 'PRAGMA wal_checkpoint(TRUNCATE)' >/dev/null
+}
+
 restore() {
   local file="${1:-}"
   [ -f "$file" ] || die "restore needs a backup file"
   is_sound "$file" || die "$file isn't a working database."
+  # The backup itself stays as it is.
+  COPY="$(mktemp -d)"
+  trap 'rm -rf "$COPY"' EXIT
+  cat "$file" > "$COPY/ptrack.db"
+  if ! end_sessions "$COPY/ptrack.db" || ! is_sound "$COPY/ptrack.db"; then
+    die "The sessions in $file couldn't be ended, so nothing was restored."
+  fi
   backup
   unload_agent
   remove_container
   container run --progress none --rm --interactive --user 0 --volume "$VOLUME:/data" --entrypoint sh "$IMAGE" -c \
-    'cat > /data/new.db && chown ptrack:ptrack /data/new.db && rm -f /data/ptrack.db-wal /data/ptrack.db-shm && mv /data/new.db /data/ptrack.db' < "$file"
+    'cat > /data/new.db && chown ptrack:ptrack /data/new.db && rm -f /data/ptrack.db-wal /data/ptrack.db-shm && mv /data/new.db /data/ptrack.db' < "$COPY/ptrack.db"
   start
+  say "Restored $file. Everyone has to sign in again."
 }
 
 update() {

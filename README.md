@@ -32,7 +32,7 @@ The script copies itself to `~/.ptrack/ptrack-mini`. Use that copy from then on.
 | `user add NAME` | gives someone else a login; also `user password`, `user remove` and `user list` |
 | `update` | backs up, then switches to the newest image |
 | `start`, `stop`, `status`, `logs` | what they say |
-| `backup [FILE]`, `restore FILE` | copy the database out, or put a copy back |
+| `backup [FILE]`, `restore FILE` | copy the database out, or put a copy back, after which everyone has to sign in again |
 | `import-linear` | copies your issues from Linear (see below) |
 | `uninstall` | removes the container and the login item, and keeps your issues |
 
@@ -138,7 +138,7 @@ Triage is off until you turn it on, and can't be turned off while issues wait in
 
 **Statuses.** Add, rename, reorder and delete them under Set up. Each one has a kind: backlog, not started, started, completed or canceled. The kind decides whether an issue counts as finished, so you can call them whatever you like. The status Triage is built in, and can only be renamed. New issues get the first "not started" status.
 
-**Unsaved text.** A comment or description that you haven't saved or cancelled stays with its issue while you look at other issues and pages. So does a title that couldn't be saved, for example because ptrack wasn't running. It is lost when you reload or close the tab, or when somebody else signs in with the same browser. When somebody signs in, the other tabs show nothing until ptrack has checked who it is.
+**Unsaved text.** A comment or description that you haven't saved or cancelled stays with its issue while you look at other issues and pages. So does a title that couldn't be saved, for example because ptrack wasn't running. It is lost when you reload or close the tab, or when somebody else signs in with the same browser. When somebody signs in, the other tabs show nothing until ptrack has checked who it is, and a sign-in form that is open in one of them is emptied. ptrack refuses anything they still send for the person before. After an update of ptrack, tabs that were already open can't save anything until you reload them, so copy what you haven't saved first.
 
 **Images.** Paste or drop a picture into a description or comment, or use Add image. PNG, JPEG, GIF and WebP work, up to 20 MB each. They are stored in the database with your issues, so backups include them, and only people who are signed in can see them. ptrack deletes a picture that no issue or comment has used for a week the next time it starts.
 

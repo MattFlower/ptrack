@@ -378,12 +378,14 @@ function toast(text) {
 
 async function api(method, path, body) {
   // Whoever is signed in now would be the one who sent it. If that is somebody else, it is never sent.
-  while (unsure && path !== 'revision') await unsure
+  while (unsure && path !== 'revision' && !(method === 'GET' && path === 'session')) await unsure
   let res
   try {
     const file = body instanceof Blob
-    res = await fetch('/api/' + path, { method, headers: body ? { 'Content-Type': file ? body.type : 'application/json' } : {}, body: file ? body : body ? JSON.stringify(body) : undefined })
+    res = await fetch('/api/' + path, { method, headers: { ...(login && { 'Ptrack-Login': login }), ...(body && { 'Content-Type': file ? body.type : 'application/json' }) }, body: file ? body : body ? JSON.stringify(body) : undefined })
   } catch { throw new Error("Can't reach ptrack. Is it still running?") }
+  // Somebody else signed in, and the server did nothing. This waits for the page to load again for them.
+  if (res.status === 412) { replace(); await unsure }
   const data = await res.json().catch(() => ({}))
   // The session ran out, or was ended somewhere else.
   if (res.status === 401 && ws && path !== 'password') { location.reload(); throw new Error('Sign in again.') }
@@ -448,14 +450,16 @@ async function act(work) {
   try { await work(); await refresh(); return true } catch (e) { toast(e.message); await refresh().catch(() => {}); while (pressed) await pressed; return false }
 }
 
-let wsAsked = 0, wsShown = 0
+let wsAsked = 0, wsShown = 0, wsOverlap = 0
 async function refresh() {
   const seen = ++wsAsked
   const next = await api('GET', 'workspace')
   while (pressed) await pressed
-  // An older answer that arrived late must not replace a newer workspace.
-  if (seen > wsShown) {
+  // An older request must not replace a newer one, and an overlapping one must not lower the
+  // revision. A request started after the current workspace was installed may lower it (e.g. restore).
+  if (seen > wsShown && (seen > wsOverlap || !ws || next.revision > ws.revision)) {
     wsShown = seen
+    wsOverlap = wsAsked
     // Filters somebody is still changing are left alone.
     const follow = place.page === 'view' && !viewChanged()
     ws = next
@@ -473,7 +477,11 @@ async function refresh() {
     if (detail && detail.issue.identifier === id && detail.asked < asked) {
       // It was already being opened again when this was asked, so only a new answer can be relied on.
       if (detail.opened !== opened) return refresh()
-      if (now) detail = { ...now, asked, opened, failed: detail.failed }
+      if (now) {
+        const saved = titled.get(issueKey(now.issue))
+        if (saved && asked > saved.at) titled.delete(issueKey(now.issue))
+        detail = { ...now, asked, opened, failed: detail.failed }
+      }
       // Only a deleted issue closes. Any other failure may be over soon.
       else if (!gone) detail.failed = Math.max(detail.failed, asked)
       else {
@@ -740,7 +748,7 @@ function go(next, how = 'pushState') {
   Object.assign(view, BLANK, next.page === 'view' ? fromSaved(viewOf(next.id).filters) : view.scopes[view.scope])
   if (next.team) view.open[next.team] = true
   place = next; drawer = false; query = ''
-  if (how) detail = opening = null
+  if (how) { commitTitle(); detail = opening = null }
   if ($('search')) $('search').value = ''
   selected.clear(); rangeBase = cursor = anchor = null
   if (how && location.pathname !== pathOf(place)) history[how](null, '', pathOf(place))
@@ -807,7 +815,7 @@ function renderHead() {
     place.page === 'projects' && btn(t ? 'Add project' : 'New project', () => addProject(t)),
     place.page === 'views' && btn('New view', () => newView(t)),
   ].filter(Boolean))
-  if (!detail && !opening) document.title = pageTitle()
+  if (!detail && !opening) entitle(pageTitle())
 }
 
 /** A team's front page: how much there is to do, what is under way and what changed last. */
@@ -1238,8 +1246,6 @@ function renderFilters() {
 const settled = () => opening && (!cursor || cursor === opening.id) ? opening.from : cursor
 /** Whether another issue than the one in the panel is loading, so that the panel is turned off. */
 const leaving = () => opening && (!detail || opening.id !== detail.issue.identifier)
-/** Identifies an issue even if its team is deleted and recreated with the same identifiers. */
-const issueKey = (i) => i.identifier + ' ' + i.created_at
 /**
  * Remembers what has the focus in `box`, so drawing `box` again can put it back.
  * Text boxes keep their selection too. Other controls are found by a stable key, link address,
@@ -1294,6 +1300,7 @@ function rememberFocus(el) {
  * Rows and arrows move the cursor themselves, and say in `from` where it was `settled` before.
  */
 async function openIssue(id, { push = true, keep = false, from } = {}) {
+  if (detail && id !== detail.issue.identifier) commitTitle()
   if (!keep) { selected.clear(); rangeBase = null }
   // Shortcuts and arrows work from the cursor. After Back it goes to the issue in the address at once, but
   // for a link it stays on the issue that is still open.
@@ -1318,6 +1325,10 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
     stay(mine, push)
     return
   }
+  const saved = titled.get(issueKey(loaded.issue))
+  const stale = !!saved && asked < saved.at
+  if (saved && !stale) titled.delete(issueKey(loaded.issue))
+  if (stale) { loaded.issue.title = saved.title; asked = saved.at }
   const again = detail && detail.issue.identifier === loaded.issue.identifier
   // If a refresh that was asked later already shows this issue, then this answer is out of date.
   if (!again || detail.asked < asked) detail = { ...loaded, asked, opened: mine, failed: again ? detail.failed : 0 }
@@ -1326,7 +1337,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
   render(); $('panel').scrollTop = 0
   // The second answer can be out of date as well. It shows until a refresh has a newer one, which starts
   // now, and again with the next poll if it fails.
-  if (known !== ws.revision) { detail.failed = ++asks; check() }
+  if (stale || known !== ws.revision) { detail.failed = ++asks; check() }
 }
 /** Goes back to what was there before an issue started to load that doesn't open after all. */
 function stay({ id, from }, push = true) {
@@ -1341,7 +1352,7 @@ function closeIssue(how = 'pushState') {
   render()
 }
 /** Closes the panel because somebody asked for that, so an issue that is still loading stays away too. */
-function dismiss() { opening = null; closeIssue() }
+function dismiss() { commitTitle(); opening = null; closeIssue() }
 /**
  * Closes what was opened for the page or issue that is being left, or it would still change that one.
  * A menu with ticks saves them, as it does whenever it closes. That can't wait for the close event,
@@ -1370,10 +1381,10 @@ function route(first, keep = false) {
   const name = named(), m = name !== null
   const next = placeAt(m ? (history.state && history.state.at) || '/' : location.pathname)
   // Only the issue that the address names may stay open.
-  if (m && detail && name !== detail.issue.identifier) detail = null
+  if (m && detail && name !== detail.issue.identifier) { commitTitle(); detail = null }
   opening = null
   if (first || pathOf(next) !== pathOf(place)) go(next, m ? null : 'replaceState')
-  else if (!m) closeIssue(null)
+  else if (!m) { commitTitle(); closeIssue(null) }
   if (m) openIssue(name, { push: false, keep })
 }
 
@@ -1393,11 +1404,14 @@ function turnOn() {
   if (held && document.activeElement === document.body) held.focus({ preventScroll: true })
 }
 
+const issueKey = (i) => i.identifier + ' ' + i.created_at
 /**
  * The drafts of every issue that was open, until ptrack is loaded again. They are found by when it was created
  * too, because a team that is deleted and added again starts over with the same identifiers.
  */
 const kept = {}
+/** The last title this page saved or confirmed for an issue, with its `asks` number, so an older GET on reopen can't redraw the old title. */
+const titled = new Map()
 /**
  * The drafts of an issue that opens: what was typed there before and neither saved nor cancelled. Each one
  * has its `text` and what that was `from`, so an editor in which nothing was changed is closed by now.
@@ -1415,13 +1429,23 @@ function draftsOf(i) {
 /** A title is saved when it loses the focus, so one that wasn't is dropped, unless it is still being sent or saving it `failed`. */
 function dropTitle(all) { if (all.title && !all.title.busy && !all.title.failed) delete all.title }
 
+/** Saves a title that still has the focus before leaving its issue, in every browser. */
+function commitTitle() {
+  if (!detail || leaving()) return
+  const box = boxOf(drafts, 'title')
+  if (box && document.activeElement === box) box.commit()
+}
+
+/** Whether the panel is being redrawn or cleared, so removing the focused title box must not save it. */
+let drawing = false
+
 /** Rebuilding the panel would drop text being typed, so drafts are kept and focus is restored. */
 function renderPanel() {
   const panel = $('panel')
   // An issue that is being left stays in view until the next one has loaded, or the panel would flicker.
   // It can't be used by then, because the next one is easily taken to be open already. If that one doesn't
   // load, an issue that is still open is turned on again, so this keeps what is being typed there.
-  // After Back it isn't open any more, and losing the focus must not save a title being typed.
+  // After Back it isn't open any more, and its title was already saved if it had the focus.
   // The panel itself still takes clicks, or they would reach the list that it covers on a narrow screen.
   if (leaving()) {
     if (!detail) dropTitle(drafts)
@@ -1429,16 +1453,21 @@ function renderPanel() {
     return
   }
   held = null
-  panel.hidden = !detail
-  if (!detail) { panel.replaceChildren(); panel.dataset.id = ''; return }
+  if (!detail) {
+    drawing = true
+    try { panel.hidden = true; panel.replaceChildren() } finally { drawing = false }
+    panel.dataset.id = ''
+    return
+  }
+  panel.hidden = false
   const i = detail.issue, key = issueKey(i), same = panel.dataset.id === key
   if (!same) drafts = draftsOf(i)
   const restore = same ? saveFocus(panel) : null, top = panel.scrollTop
   panel.dataset.id = key
-  document.title = i.identifier + ' ' + i.title
+  entitle(i.identifier + ' ' + i.title)
   const prop = (name, value, fn) => [h('dt', null, name), h('dd', null, h('button.prop', { 'aria-label': 'Change ' + name.toLowerCase(), onclick: () => fn(i) }, value))]
   const none = (text) => h('span.faint', null, text)
-  panel.replaceChildren(...[
+  const kids = [
     h('div.phead', null, h('span.id', null, i.identifier), i.parent && h('button.count', { onclick: () => openIssue(i.parent) }, 'part of ' + i.parent), h('div.gap'),
       h('button.btn', { onclick: () => copy(i.identifier) }, 'Copy ID'), h('button.btn.danger', { onclick: () => remove(i) }, 'Delete'), h('button.btn.close', { onclick: dismiss, 'aria-label': 'Close issue' }, 'Close')),
     inTriage(i) && reviewBox(i),
@@ -1455,7 +1484,9 @@ function renderPanel() {
       detail.relations.map((r) => link(r, RELATION[r.kind], () => act(() => api('DELETE', 'relations/' + r.id)), 'rel:' + r.id))),
     detail.attachments.length > 0 && h('section.sec', { 'data-scope': 'attachments' }, h('h3', null, 'Attachments'), detail.attachments.map(attachment)),
     h('section.sec', null, h('h3', null, 'Comments and history'), timeline(), commentBox(i)),
-  ].filter(Boolean))
+  ].filter(Boolean)
+  drawing = true
+  try { panel.replaceChildren(...kids) } finally { drawing = false }
   if (restore) restore()
   panel.scrollTop = same ? top : 0
   panel.querySelectorAll('textarea.title').forEach(grow)
@@ -1496,6 +1527,19 @@ function titleBox(i) {
     if (!mine.title.busy) sync(mine.title)
   }
   const updateNote = () => boxOf(mine, 'title')?.nextSibling.update()
+  // Updates what the panel knows about this title and advances `detail.asked`, so a detail GET started before
+  // this change can't redraw the old title over it. `detail.failed` stays ahead until a newer refresh finishes.
+  const remember = (draft, title) => {
+    const at = ++asks
+    draft.from = draft.known = title
+    draft.asked = at
+    titled.set(issueKey(i), { title, at })
+    if (drafts === mine && detail?.issue.identifier === i.identifier) {
+      detail.issue.title = title
+      detail.asked = at
+      detail.failed = ++asks
+    }
+  }
   const sendTitle = async (draft, title, again, known) => {
     const send = async (from) => {
       try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }) } catch (e) {
@@ -1510,9 +1554,7 @@ function titleBox(i) {
       if (e.status !== 409 || !again || !draft.tried?.size) throw e
       const now = (await api('GET', 'issues/' + i.identifier)).issue.title
       if (!draft.tried.has(now)) throw e
-      draft.from = draft.known = now
-      draft.asked = asks
-      if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = now
+      remember(draft, now)
       if (now === title) return
       await send(now)
     }
@@ -1556,9 +1598,7 @@ function titleBox(i) {
         draft.failed = false
         draft.tried = null
         // Shows until the issue is loaded again, or for longer if that fails.
-        draft.from = draft.known = title
-        draft.asked = asks
-        if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = title
+        remember(draft, title)
         needRefresh = true
         error = null
         if (!draft.next && draft.text === draft.sent.raw && mine.title === draft) delete mine.title
@@ -1604,10 +1644,12 @@ function titleBox(i) {
   const cancel = () => { reset(); box.blur() }
   const box = h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: mine.title?.text ?? i.title,
     oninput: () => { (mine.title ??= { from: i.title, known: i.title }).text = box.value; grow(box) },
-    // Going to the buttons under it doesn't save it, or Cancel would come too late. After Back the issue isn't
-    // open any more while the next one loads, and what is being typed must not be saved.
-    onblur: (e) => { if (boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && (detail || !opening)) commit() },
+    // Going to the buttons under it doesn't save it, or Cancel would come too late. Redrawing the panel
+    // replaces this box and fires `blur` in Chrome before it leaves the page. Leaving an issue through
+    // navigation saves a focused title first, so turning the panel off afterwards must not save again.
+    onblur: (e) => { if (!drawing && boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && detail) commit() },
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(true); box.blur() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
+  box.commit = () => commit()
   // Not every browser gives a button the focus when it is clicked, so the box keeps it then.
   const text = h('p.faint'), note = h('div.unsaved', { 'data-scope': 'title', onmousedown: (e) => e.preventDefault() }, text,
     h('div.actions', null, h('button.btn.main', { onclick: () => commit(true) }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
@@ -2401,6 +2443,8 @@ function manage() {
 
 // ---- Signing in and your account ----
 
+/** While the sign-in form waits for an answer. Loading the page again then could lose who that signs in. */
+let signingIn = false
 function gate(logins) {
   for (const id of ['bar', 'stage']) $(id).hidden = true
   $('gate').hidden = false
@@ -2416,8 +2460,15 @@ function gate(logins) {
   const button = h('button.btn.main', null, 'Sign in')
   $('gate').replaceChildren(h('form.form', { onsubmit: async (e) => {
     e.preventDefault()
-    button.disabled = true
-    try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) { wrong.textContent = e.message; button.disabled = false; password.select() }
+    // A password manager can submit what is hidden.
+    if (unsure) return
+    button.disabled = signingIn = true
+    try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) {
+      signingIn = false
+      // Somebody signed in in the meantime, which has already emptied this form.
+      if (told) { location.reload(); return }
+      wrong.textContent = e.message; button.disabled = false; password.select()
+    }
   } }, brand, h('label', null, 'Name', name), h('label', null, 'Password', password), wrong, button))
   name.focus()
 }
@@ -2625,6 +2676,12 @@ function explain(text) {
   ;(open || document.body).append(notice)
   notice.textContent = text
 }
+/** What the browser's tab says once the page shows. While the page is hidden, the tab doesn't tell what was open. */
+let entitled = document.title
+function entitle(text) {
+  entitled = text
+  document.title = unsure ? 'ptrack' : text
+}
 /** Hides everything until it is known who is signed in, because what was typed here can be somebody else's by now. */
 function hide() {
   explain('Checking who is signed in…')
@@ -2634,26 +2691,36 @@ function hide() {
   unsure = new Promise((resolve) => { keep = resolve })
   unsure.end = () => {
     unsure = null
+    entitle(entitled)
     cover.remove()
     notice.remove()
     if (document.activeElement === document.body) focused?.focus({ preventScroll: true })
     keep()
   }
+  entitle(entitled)
   document.head.append(cover)
   // Not every browser takes the focus from what is hidden, and typing would go on there.
   focused?.blur()
+}
+/** Loads the page again for somebody else who signed in. What is hidden stays hidden until then. */
+function replace() {
+  if (replaced) return
+  replaced = true
+  hide()
+  location.reload()
 }
 // Before any other listener gets the key. Escape would close an open dialog by itself.
 addEventListener('keydown', (e) => { if (unsure) { e.stopImmediatePropagation(); if (e.key === 'Escape') e.preventDefault() } }, true)
 /** Picks up changes made elsewhere, such as by an agent over MCP. */
 async function check() {
-  if (!ws || replaced) return
+  if (replaced) return
+  if (!ws) { if (!$('gate').hidden) await checkGate(); return }
   const before = told
   try {
     const now = await api('GET', 'revision')
     if (replaced) return
     // Somebody else signed in from another tab, and must not find what was being typed here.
-    if (now.login !== login) { replaced = true; hide(); location.reload(); return }
+    if (now.login !== login) { replace(); return }
     if (unsure) {
       // Somebody can have signed in after this was asked. That has been asked again.
       if (before !== told) return
@@ -2663,14 +2730,46 @@ async function check() {
     if (!dragging && !pressed && (now.revision !== ws.revision || (detail && detail.failed > detail.asked))) await refresh()
   } catch (e) { if (unsure) explain(e.message) }
 }
+/** Finds out that somebody signed in when the tab they did it in was closed before it could tell the others. */
+async function checkGate() {
+  const before = turned
+  try {
+    const { me } = await api('GET', 'session')
+    if (me) leaveGate()
+    // Somebody can have signed in while the tab was hidden, after this was asked. That is asked again.
+    // So is an answer that was cut off, which has no `me` at all.
+    else if (me === null && unsure && !replaced && before === turned) unsure.end()
+  } catch (e) { if (unsure) explain(e.message) }
+}
+/** Somebody signed in, so what was typed into the sign-in form can be somebody else's by now. It goes at once, however long loading takes. */
+function leaveGate() {
+  if (replaced) return
+  $('gate').replaceChildren()
+  if (signingIn) told++
+  else replace()
+}
 const poll = () => { if (!document.hidden) check() }
 /** Signing in tells the other tabs, which hide what they show and check at once who that was, also in the background. */
 const tabs = new BroadcastChannel('ptrack')
-tabs.onmessage = () => { told++; if (ws) { hide(); check() } }
+tabs.onmessage = () => {
+  told++
+  if (ws) { hide(); check(); return }
+  // While the page still loads, `start` looks at `told` itself.
+  if (!$('gate').hidden) leaveGate()
+}
 setInterval(poll, 2000)
-document.addEventListener('visibilitychange', poll)
+/** How often the tab was hidden or shown. */
+let turned = 0
+document.addEventListener('visibilitychange', () => {
+  turned++
+  // A hidden tab doesn't ask who is signed in. So the sign-in form goes when the tab does, and is back once it turns out that nobody is.
+  if (!ws && !$('gate').hidden && !replaced) hide()
+  poll()
+})
 async function start() {
   const session = await api('GET', 'session')
+  // Somebody can have signed in after this was asked.
+  if (!session.me && told) { location.reload(); return }
   if (!session.me) { gate(session.logins); return }
   login = session.login
   ws = await api('GET', 'workspace')
