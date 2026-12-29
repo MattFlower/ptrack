@@ -289,8 +289,9 @@ priv fn files_prefix(lower: str) -> Option<u64> {
     .None
 }
 
-/// Whether an address in a text can't go on past this byte.
-priv fn ends_url(c: u8) -> bool { c <= ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\\' }
+/// Whether an address in a text can't go on past this byte. A backtick opens and closes code in
+/// Markdown, so an address has it only percent-encoded.
+priv fn ends_url(c: u8) -> bool { c <= ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\\' || c == '`' }
 
 /// Whether the character ends an address for the page, though it is outside ASCII.
 priv fn is_gap(c: u32) -> bool { is_wide_space(c) || is_control(c) }
@@ -299,8 +300,9 @@ priv fn is_gap(c: u32) -> bool { is_wide_space(c) || is_control(c) }
 /// be, around an IPv6 host, and so can parentheses inside it. A space outside ASCII can't.
 priv fn starts_after(text: str, at: u64) -> bool {
     let c = text.byte(at - 1)
-    // Only one right before the file ends what came before it. Further back the address went on.
-    if c == ')' { return text[at..].starts_with(LINEAR_HOST) }
+    // Only one right before the file ends what came before it. Further back the address went on, as
+    // it does past a backtick that someone left unencoded in a query.
+    if c == ')' || c == '`' { return text[at..].starts_with(LINEAR_HOST) }
     // One that opens a link in Markdown, or stands by itself, follows `]` or an end. So does one after
     // the `?` of a question.
     if c == '(' { return at == 1 || text.byte(at - 2) == ']' || text.byte(at - 2) == '?' || ends_url(text.byte(at - 2)) }
@@ -475,6 +477,12 @@ priv fn imported_in() -> Map<str, i64> needs { sql.Db } fails { Error } {
     out
 }
 
+/// The attachment's subtitle as one line, if it says anything.
+priv fn subtitle_of(a: LinearAttachment) -> Option<str> {
+    let line = tidy(a.subtitle ?? "", MAX_TITLE, "")
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
 /// Splits Linear's attachments into the lines that go into issue descriptions, by the Linear id of
 /// their issue, and the links that stay attachments. Files kept at Linear go into the text, where
 /// images are copied, and so does anything else that can't be a link.
@@ -489,7 +497,8 @@ priv fn sort_attachments(attachments: [LinearAttachment]) -> (Map<str, str>, Vec
         if web && a.url.len() <= MAX_URL && files_prefix(start) is .None { links.push(a); continue }
         let list = attached.get_cloned(a.issue.id) ?? ""
         let address = if web { link_address(a.url) } else { a.url.clone() }
-        list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})\n")
+        let about = if subtitle_of(a) is .Some(s) { " — $s" } else { "" }
+        list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})$about\n")
         attached.insert(a.issue.id.clone(), list)
     }
     (attached, links)
@@ -587,7 +596,7 @@ priv fn link_address(url: str) -> str {
         if part == "?" || part == "#" { in_path = false }
         if part == "\\" && in_path { out.push("/") }
         else if in_host && (part == "[" || part == "]") { out.push(part) }
-        else if next.c <= 32 || is_wide_space(next.c) || "()<>[]{}\"\\".contains(part) { std.enc.push_percent(mut out, part, .Component) }
+        else if next.c <= 32 || is_wide_space(next.c) || "()<>[]{}\"\\`".contains(part) { std.enc.push_percent(mut out, part, .Component) }
         else { out.push(part) }
     }
     out
@@ -919,7 +928,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
         if !fresh.contains(a.issue.id) { continue }
         let id = known.get_cloned(a.issue.id) ?? 0
         let (url, title) = (a.url.clone(), tidy(a.title, MAX_TITLE, a.url))
-        let note: Option<str> = if a.subtitle is .Some(s) && !s.trim().is_empty() { .Some(tidy(s, MAX_TITLE, "")) } else { .None }
+        let note = subtitle_of(a)
         run_in(sql"INSERT OR IGNORE INTO attachments(issue_id, url, title, subtitle, creator, created_at, updated_at, uid) VALUES($id, $url, $title, $note, 'Linear', ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)})")?
     }
     // The names of everyone in Linear and in ptrack.

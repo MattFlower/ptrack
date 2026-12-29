@@ -70,7 +70,7 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 | Created, updated and completed dates | the same |
 | Comments | the same authors and dates, but replies aren't nested; someone from outside the workspace shows as `Name (via Linear)`, and a bot as `Name (via Linear bot)` |
 | Blocks, related and duplicate links | the same |
-| Attachments, such as pull requests | attachments on the issue; a file kept at Linear becomes a link in the description |
+| Attachments, such as pull requests | attachments on the issue; a file kept at Linear becomes a link in the description, followed by its subtitle |
 | Statuses | the same names; ptrack adds the ones it doesn't have, and the dry run lists them |
 | Statuses that are of another kind in ptrack | keep their kind in ptrack; but if only one of the two counts as finished, the issues get a status such as `Review started`; the dry run lists both |
 | Issues in triage | stay in triage, which is turned on for their team |
