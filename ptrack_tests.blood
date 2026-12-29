@@ -302,7 +302,7 @@ test "a patch with an old issue's uid doesn't touch a replacement with the same 
         migrate()?
         let me = ada()?
         let old = quick("Old")?
-        let old_team = workspace("ada")?.teams[0].id
+        let old_team = workspace(Actor.of("ada"))?.teams[0].id
         delete_issue(Actor.of("ada"), old.identifier)?
         delete_team(Actor.of("ada"), old_team)?
         let _ = create_team(Actor.of("ada"), "PT", "PTrack")?
@@ -2267,7 +2267,7 @@ test "issues from outside a team wait in triage until a member takes them out" {
         assert list_issues(IssueFilter { team: .Some("WEB"), include_triage: true })?.len() == 5
         assert list_issues(IssueFilter { status: ["triage"] })?.len() == 4
         assert get_issue("WEB-3")?.children.len() == 1 && list_teams()?[1].issues == 1
-        assert workspace("Ada")?.issues.len() == 6
+        assert workspace(Actor.of("Ada"))?.issues.len() == 6
 
         // People from outside can add to it, but not accept or close it.
         assert update_issue(Actor.of("Grace"), "WEB-1", IssuePatch { title: .Set("Broken link in the footer"), priority: .Set("high") })?.priority == "high"
@@ -2372,8 +2372,12 @@ test "a page that is out of date changes the team and the people it shows, or no
             for actor in [signed_in.clone(), by_key] {
                 let _ = change_team(actor, web.id, TeamPatch { remove_members: [shown.id] })?
                 assert change_team(actor, web.id, TeamPatch { join: true })?.members == ["Ada Lee"]
+                // The page looks for `me` among the members to tell whether it can offer a review.
+                let seen = workspace(actor)?
+                assert seen.me == "Ada Lee" && seen.teams[1].members == [seen.me]
             }
             assert (try change_team(Actor.program("ada"), web.id, TeamPatch { join: true })) is .Err(Error.NotFound { .. })
+            assert (try workspace(Actor { user: .Some(shown.id + 1000), ..signed_in.clone() })) is .Err(Error.Denied { .. })
 
             // Neither a person nor a team that is gone passes its place on to the next one.
             delete_named(signed_in, .User, other.id)?

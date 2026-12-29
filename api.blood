@@ -271,7 +271,7 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
         }
     }
     match req.route_id() {
-        3 => http.Response.json(200, workspace(me.name)?),
+        3 => http.Response.json(200, workspace(me)?),
         4 => http.Response.json(200, Revision { revision: revision()?, login: caller.login()? }),
         5 => http.Response.json(201, create_issue(me, body<NewIssue>(req)?)?),
         6 => {
