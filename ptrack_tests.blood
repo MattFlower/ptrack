@@ -519,6 +519,28 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
     }
 }
 
+test "a first Linear import copies and lists the files that are attached to an issue" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        // ENG-7 has an image and another file. The third issue is deleted, so its file doesn't matter.
+        data.attachments = [
+            LinearAttachment { title: "Shot", url: "\nhttps://uploads.linear.app/w/sh\not?signature=abc", issue: LinearRef { id: "i1" } },
+            LinearAttachment { title: "Plan", url: "https://uploads.linear.app/w/plan", issue: LinearRef { id: "i1" } },
+            LinearAttachment { title: "Gone", url: "https://uploads.linear.app/w/gone", issue: LinearRef { id: "i3" } },
+        ]
+        for dry_run in [true, false] {
+            let done = import_linear(data, ["ENG"], dry_run)?
+            assert done.images == 1 && done.left.len() == 1
+            assert done.left[0].starts_with("https://uploads.linear.app/w/plan: ")
+        }
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Shot](/images/$copy)\n- [Plan](https://uploads.linear.app/w/plan)"
+    }
+}
+
 test "a Linear import leaves out a parent that would close a loop" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
