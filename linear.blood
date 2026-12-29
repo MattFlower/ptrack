@@ -291,14 +291,22 @@ priv fn url_len(text: str) -> u64 {
     n
 }
 
-/// The address without its query, which only holds a signature that expires.
-priv fn file_address(url: str) -> str { url[..url.find("?") ?? url.len()].clone() }
+/// Where the next file stored by Linear starts in `text`. Capitals make no difference in the start of
+/// its address. `lower` is `text` in lower case, which has every byte in the same place.
+priv fn next_file(lower: str, from: u64) -> Option<u64> {
+    if (try lower[from..].find(LINEAR_FILES)).ok() is .Some(skip) { return .Some(from + skip) }
+    .None
+}
+
+/// The address of a file stored by Linear, without its query, which only holds a signature that
+/// expires. It starts with `LINEAR_FILES` however that was written, so one file has one address.
+priv fn file_address(url: str) -> str { "$LINEAR_FILES${url[LINEAR_FILES.len()..url.find("?") ?? url.len()]}" }
 
 /// Adds every file stored by Linear that `text` mentions to `into`, once.
 priv fn find_files(text: str, mut into: Vec<str>) {
+    let lower = std.text.ascii_lower_str(text)
     let from: u64 = 0
-    while (try text[from..].find(LINEAR_FILES)).ok() is .Some(skip) {
-        let at = from + skip
+    while next_file(lower, from) is .Some(at) {
         let end = at + url_len(text[at..])
         let file = file_address(text[at..end])
         if !into.contains(file) { into.push(file) }
@@ -308,10 +316,10 @@ priv fn find_files(text: str, mut into: Vec<str>) {
 
 /// Points files that were copied at their copies.
 priv fn use_copies(text: str, copies: Map<str, str>) -> str {
+    let lower = std.text.ascii_lower_str(text)
     let out = ""
     let from: u64 = 0
-    while (try text[from..].find(LINEAR_FILES)).ok() is .Some(skip) {
-        let at = from + skip
+    while next_file(lower, from) is .Some(at) {
         let end = at + url_len(text[at..])
         out.push(text[from..at])
         match copies.get_cloned(file_address(text[at..end])) {
@@ -376,8 +384,8 @@ priv struct TextRow { id: i64, text: str }
 
 /// Imported descriptions and comments that still mention Linear.
 priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails { Error } {
-    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(c.body, 'linear.app/') > 0" }
-        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(i.description, 'linear.app/') > 0" }
+    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(lower(c.body), 'linear.app/') > 0" }
+        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(lower(i.description), 'linear.app/') > 0" }
     q.query_as<TextRow>() catch { e => fail storage(e) }
 }
 
@@ -643,8 +651,9 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     for given in data.attachments {
         let a = given.clone()
         a.url = plain_address(given.url)
-        let web = a.url.starts_with("https://") || a.url.starts_with("http://")
-        if web && a.url.len() <= MAX_URL && !a.url.starts_with("https://uploads.linear.app/") { links.push(a); continue }
+        let start = std.text.ascii_lower_str(a.url)
+        let web = start.starts_with("https://") || start.starts_with("http://")
+        if web && a.url.len() <= MAX_URL && !start.starts_with(LINEAR_FILES) { links.push(a); continue }
         let list = attached.get_cloned(a.issue.id) ?? ""
         list.push("- [${tidy(a.title, 200, a.url).replace("[", "(").replace("]", ")")}](${a.url})\n")
         attached.insert(a.issue.id.clone(), list)
