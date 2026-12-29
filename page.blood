@@ -746,7 +746,7 @@ function go(next, how = 'pushState') {
   Object.assign(view, BLANK, next.page === 'view' ? fromSaved(viewOf(next.id).filters) : view.scopes[view.scope])
   if (next.team) view.open[next.team] = true
   place = next; drawer = false; query = ''
-  if (how) detail = opening = null
+  if (how) { commitTitle(); detail = opening = null }
   if ($('search')) $('search').value = ''
   selected.clear(); rangeBase = cursor = anchor = null
   if (how && location.pathname !== pathOf(place)) history[how](null, '', pathOf(place))
@@ -1263,6 +1263,7 @@ function redraw() {
  * Rows and arrows move the cursor themselves, and say in `from` where it was `settled` before.
  */
 async function openIssue(id, { push = true, keep = false, from } = {}) {
+  if (detail && id !== detail.issue.identifier) commitTitle()
   if (!keep) { selected.clear(); rangeBase = null }
   // Shortcuts and arrows work from the cursor. After Back it goes to the issue in the address at once, but
   // for a link it stays on the issue that is still open.
@@ -1314,7 +1315,7 @@ function closeIssue(how = 'pushState') {
   render()
 }
 /** Closes the panel because somebody asked for that, so an issue that is still loading stays away too. */
-function dismiss() { opening = null; closeIssue() }
+function dismiss() { commitTitle(); opening = null; closeIssue() }
 /**
  * Closes what was opened for the page or issue that is being left, or it would still change that one.
  * A menu with ticks saves them, as it does whenever it closes. That can't wait for the close event,
@@ -1342,16 +1343,11 @@ function named() {
 function route(first, keep = false) {
   const name = named(), m = name !== null
   const next = placeAt(m ? (history.state && history.state.at) || '/' : location.pathname)
-  // Leaving an open issue for a page saves a title that still has the focus, in every browser.
-  if (!m && detail && !leaving()) {
-    const box = boxOf(drafts, 'title')
-    if (box && document.activeElement === box) box.commit()
-  }
   // Only the issue that the address names may stay open.
-  if (m && detail && name !== detail.issue.identifier) detail = null
+  if (m && detail && name !== detail.issue.identifier) { commitTitle(); detail = null }
   opening = null
   if (first || pathOf(next) !== pathOf(place)) go(next, m ? null : 'replaceState')
-  else if (!m) closeIssue(null)
+  else if (!m) { commitTitle(); closeIssue(null) }
   if (m) openIssue(name, { push: false, keep })
 }
 
@@ -1396,6 +1392,13 @@ function draftsOf(i) {
 /** A title is saved when it loses the focus, so one that wasn't is dropped, unless it is still being sent or saving it `failed`. */
 function dropTitle(all) { if (all.title && !all.title.busy && !all.title.failed) delete all.title }
 
+/** Saves a title that still has the focus before leaving its issue, in every browser. */
+function commitTitle() {
+  if (!detail || leaving()) return
+  const box = boxOf(drafts, 'title')
+  if (box && document.activeElement === box) box.commit()
+}
+
 /** Whether the panel is being redrawn or cleared, so removing the focused title box must not save it. */
 let drawing = false
 
@@ -1405,7 +1408,7 @@ function renderPanel() {
   // An issue that is being left stays in view until the next one has loaded, or the panel would flicker.
   // It can't be used by then, because the next one is easily taken to be open already. If that one doesn't
   // load, an issue that is still open is turned on again, so this keeps what is being typed there.
-  // After Back it isn't open any more, and losing the focus must not save a title being typed.
+  // After Back it isn't open any more, and its title was already saved if it had the focus.
   // The panel itself still takes clicks, or they would reach the list that it covers on a narrow screen.
   if (leaving()) {
     if (!detail) dropTitle(drafts)
@@ -1609,8 +1612,8 @@ function titleBox(i) {
   const box = h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: mine.title?.text ?? i.title,
     oninput: () => { (mine.title ??= { from: i.title, known: i.title }).text = box.value; grow(box) },
     // Going to the buttons under it doesn't save it, or Cancel would come too late. Redrawing the panel
-    // replaces this box and fires `blur` in Chrome before it leaves the page. After Back to another issue
-    // this one isn't open any more while the next one loads, and what is being typed must not be saved.
+    // replaces this box and fires `blur` in Chrome before it leaves the page. Leaving an issue through
+    // navigation saves a focused title first, so turning the panel off afterwards must not save again.
     onblur: (e) => { if (!drawing && boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && detail) commit() },
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(true); box.blur() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
   box.commit = () => commit()
