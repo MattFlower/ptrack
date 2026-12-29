@@ -84,6 +84,8 @@ Make a personal API key in Linear under Settings > Security & access. Read acces
 
 An import happens completely or not at all. You can run it again later: it adds new issues and leaves the ones it already copied alone, so changes made in Linear after the first import don't come across. New issues go to the same people as before, even if someone was renamed in Linear or in ptrack. If an image couldn't be copied, the next run tries it again.
 
+Older versions of ptrack didn't store who the people from Linear are, so the first import after updating from one finds some of them by name. Where a name could be another person's, because the import made it up, such as `Sam (sam)`, or because several people in Linear have it, the report lists who it took for whom. Do a dry run first and check that list. If one is wrong, give that person another name in ptrack before you import.
+
 Linear can also export a CSV file (Settings > Administration > Import Export), but that has no comments or links between issues, so ptrack uses the API instead.
 
 If you make your login before importing, use the name you have in Linear, so that your imported issues belong to it. If somebody else in Linear has the same name, import first: one of you keeps it, and the other gets a name such as `Sam (sam2)`. A login that you make with such a name beforehand doesn't get their issues. If you have already imported your issues, `user add` with the name that they are assigned to gives the imported person a login. With another name you aren't in any of the imported teams; if one has issues in triage that nobody can review, its Triage page offers to join it.

@@ -221,6 +221,9 @@ pub struct ImportSummary {
     pub loops: Vec<str> = []
     /// Keys of the teams that everyone in ptrack became a member of.
     pub joined: Vec<str> = []
+    /// People from earlier imports who were found by a name that may be somebody else's, each with
+    /// who the import took them to be.
+    pub guessed: Vec<str> = []
 }
 
 /// Finds the status with the same name as Linear's, or adds it. Triage is the same thing in both,
@@ -584,6 +587,9 @@ priv fn other_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
     sql.column<str>(sql"SELECT u.name FROM users u LEFT JOIN import_assigned p ON p.user_id = u.id AND u.name = p.name WHERE p.user_id IS NULL") catch { e => fail storage(e) }
 }
 
+/// The name that somebody has in Linear, as ptrack can store it.
+priv fn linear_name(u: LinearUser) -> str { tidy(u.name, MAX_NAME, tidy(u.display_name, MAX_NAME, "Unnamed")) }
+
 /// The name each person gets in ptrack, by their Linear id. Those in `known` keep the one they have.
 /// Two people can share a name in Linear but not in ptrack, so the first one keeps it and the others
 /// get one that nobody has in Linear, nor any of the `others` who are in ptrack already. Somebody who
@@ -597,7 +603,7 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) ->
     }
     for u in users {
         if people.contains(u.id) { continue }
-        let name = tidy(u.name, MAX_NAME, tidy(u.display_name, MAX_NAME, "Unnamed"))
+        let name = linear_name(u)
         if taken.insert(std.text.ascii_lower_str(name)) { people.insert(u.id.clone(), name) }
     }
     // From here on names are made up.
@@ -615,6 +621,32 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) ->
         people.insert(u.id.clone(), name)
     }
     people
+}
+
+/// Who this run found in ptrack by name alone, among those an earlier import assigned something to,
+/// although the name doesn't tell who they are: the import made it up, or several people in Linear
+/// have it. The one it belonged to may have left Linear, or been renamed since. `earlier` is who was
+/// known before this run.
+priv fn guesses_in(users: [LinearUser], earlier: [KnownPerson], people: Map<str, str>) -> Vec<str> needs { sql.Db } fails { Error } {
+    let known: Set<str> = Set.new()
+    for k in earlier { known.insert(k.source.clone()) }
+    let seen: Set<str> = Set.new()
+    let shared: Set<str> = Set.new()
+    for u in users {
+        let name = std.text.ascii_lower_str(linear_name(u))
+        if !seen.insert(name.clone()) { shared.insert(name) }
+    }
+    let out: Vec<str> = []
+    for u in users {
+        if known.contains(u.id) { continue }
+        let .Some(given) = people.get_cloned(u.id) else { continue }
+        let real = linear_name(u)
+        if std.text.ascii_lower_str(given) == std.text.ascii_lower_str(real) && !shared.contains(std.text.ascii_lower_str(real)) { continue }
+        let source = u.id.clone()
+        let found = sql"SELECT u.name FROM import_people p JOIN import_assigned a ON a.user_id = p.user_id JOIN users u ON u.id = a.user_id AND u.name = a.name WHERE p.source = $source".scalar_opt<str>() catch { e => fail storage(e) }
+        if found is .Some(name) { out.push("$name in ptrack is taken to be $real (display name ${tidy(u.display_name, MAX_NAME, "Unnamed")}) in Linear") }
+    }
+    out
 }
 
 @derive(sql.Row)
@@ -660,7 +692,8 @@ priv fn assignee_in(source: str, people: Map<str, str>) -> Option<i64> needs { s
 priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: Map<str, str>) -> ImportSummary needs { sql.Db } fails { Error } {
     let out = ImportSummary { images: copies.len() }
     recall_people_in(data.issues)?
-    let people = name_people(data.users, known_people_in()?, other_people_in()?)
+    let earlier = known_people_in()?
+    let people = name_people(data.users, earlier, other_people_in()?)
     let projects: Map<str, LinearProject> = Map.new()
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()
@@ -779,6 +812,8 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     // This comes last, when every issue that a text may mention exists.
     rewrite_texts_in(copies)?
     run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?
+    // Only now is it known whom the import had a use for.
+    out.guessed = guesses_in(data.users, earlier, people)?
     out
 }
 
@@ -845,5 +880,15 @@ pub fn ImportSummary.report(s: ImportSummary, dry_run: bool) -> str {
     for line in s.kinds { out.push("  $line\n") }
     if !s.left.is_empty() { out.push("These files stay in Linear, so save them yourself before you close your account:\n") }
     for line in s.left { out.push("  $line\n") }
+    // This comes last, where it is seen.
+    if !s.guessed.is_empty() {
+        out.push("Check these people. An earlier import assigned issues to them without storing who they are in\nLinear, so they were found by name, which may be somebody else's by now:\n")
+        for line in s.guessed { out.push("  $line\n") }
+        if dry_run {
+            out.push("If one of them is somebody else, give that person another name in ptrack, under Set up, and do\nanother dry run. The import then adds a new person.\n")
+        } else {
+            out.push("This is stored now. If one of them is somebody else, restore a backup from before this import,\ngive that person another name in ptrack, under Set up, and import again.\n")
+        }
+    }
     out
 }

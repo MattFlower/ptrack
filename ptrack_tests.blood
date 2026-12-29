@@ -1009,6 +1009,56 @@ test "the first import after an upgrade still finds people by the names that an 
     }
 }
 
+test "an import tells whom it found by a name that may be somebody else's" {
+    for left in [true, false] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let sample = read_linear()?
+            let _ = import_linear(staffed(sample, [("u1", "Sam"), ("u2", "Sam"), ("u4", "Ada")], [(1, "u1"), (2, "u2"), (3, "u4")]), [], false)?
+            upgrade()?
+            // "Sam (sam)" was made up for u2. If they left, u3 gets that name, and nothing tells them apart.
+            let other = if left { "u3" } else { "u2" }
+            let next = staffed(sample, [("u1", "Sam"), (other.clone(), "Sam"), ("u4", "Ada")], [(1, "u1"), (4, other.clone()), (5, "u4")])
+            // Ada's name is theirs alone, and u1 is found by ENG-1.
+            let line = "Sam (sam) in ptrack is taken to be Sam (display name sam) in Linear"
+            let dry = import_linear(next, [], true)?
+            assert dry.guessed == [line.clone()]
+            assert dry.report(true).contains(line) && dry.report(true).contains("do\nanother dry run")
+            let real = import_linear(next, [], false)?
+            assert real.guessed == [line.clone()] && real.report(false).contains("This is stored now.")
+            // It is stored, so it isn't asked again.
+            next.issues.push(staffed(sample, [], [(6, other.clone())]).issues[0].clone())
+            let later = import_linear(next, [], false)?
+            assert later.issues == 1 && later.guessed.is_empty() && !later.report(false).contains("Check these")
+        }
+    }
+}
+
+test "somebody whom an import took for another person can be renamed before it" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        let _ = import_linear(staffed(sample, [("u1", "Sam"), ("u2", "Sam")], [(1, "u1"), (2, "u2")]), [], false)?
+        upgrade()?
+        rename_named(.User, sql"SELECT id FROM users WHERE name = 'Sam (sam)'".scalar<i64>()?, "Sam who left")?
+        let next = staffed(sample, [("u1", "Sam"), ("u3", "Sam")], [(1, "u1"), (3, "u3")])
+        assert import_linear(next, [], false)?.guessed.is_empty()
+        assert worker(3)? == "Sam (sam)" && get_issue("ENG-2")?.issue.assignee == .Some("Sam who left") && list_users()?.len() == 3
+    }
+}
+
+test "an import also tells about a real name that several people in Linear have" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let sample = read_linear()?
+        let _ = import_linear(staffed(sample, [("u2", "Sam")], [(1, "u2")]), [], false)?
+        upgrade()?
+        // Without ENG-1, only their order tells which of the two gets "Sam".
+        let found = import_linear(staffed(sample, [("u1", "Sam"), ("u3", "Sam")], [(2, "u1"), (3, "u3")]), [], false)?
+        assert found.guessed == ["Sam in ptrack is taken to be Sam (display name sam) in Linear"]
+    }
+}
+
 test "a Linear import stops when an identifier is already taken" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
