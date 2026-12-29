@@ -324,12 +324,11 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         let joined = start == next && next > 0
         let before = lower[start..at].clone()
         // A link within a site has no `://`, but its query starts at a `?`. Not a query: a Makefile's
-        // `NAME?=`, which sets a default, and the `?]:` at the end of a Markdown reference's name.
+        // `NAME?=`, which sets a default, and a `?` in a Markdown reference's name. Such a name ends
+        // in `]:`, and after a space in it, its `[` is no longer in `before`.
+        let reference = before.ends_with("]:") && (before.starts_with("[") || !before.contains("/"))
         let query = false
-        if (try before.find("?")).ok() is .Some(q) {
-            let after = before[q + 1..].clone()
-            query = before[..q].contains("/") || !(after.starts_with("=") || after.starts_with("]:"))
-        }
+        if (try before.find("?")).ok() is .Some(q) && !reference { query = before[..q].contains("/") || !before[q + 1..].starts_with("=") }
         if !joined && !before.contains("://") && !query { return .Some(at) }
         next = at + LINEAR_FILES.len()
     }

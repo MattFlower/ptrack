@@ -785,10 +785,13 @@ test "a Linear import recognizes its files whatever the capitals before the path
         find_files("FLAGS?=--url=https://uploads.linear.app/j", mut files)
         assert files == ["https://uploads.linear.app/j"]
         files = []
-        find_files("[Are you ready?]:https://uploads.linear.app/k", mut files)
-        assert files == ["https://uploads.linear.app/k"]
+        for name in ["Are you ready?", "ready?now", "yes/no?", "what?now", "input/output?"] {
+            files = []
+            find_files("[$name]:https://uploads.linear.app/k", mut files)
+            assert files == ["https://uploads.linear.app/k"]
+        }
         files = []
-        find_files("[Search](/search?q=tag[image]:https://uploads.linear.app/l)", mut files)
+        find_files("[Search](/search?q=tag[image]:https://uploads.linear.app/l) [b](search?]:to=https://uploads.linear.app/m)", mut files)
         assert files.is_empty()
 
         // A later run tries the lost one again.
