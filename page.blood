@@ -822,12 +822,12 @@ function renderHead() {
 function homePage(t) {
   const all = ws.issues.filter((i) => i.team === t.key), mine = all.filter((i) => !inTriage(i)), going = mine.filter((i) => statusOf(i.status).kind === 'started')
   const recent = [...mine].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 8), projects = ws.projects.filter((p) => p.teams.includes(t.key))
-  const line = (i) => h('div.item', null, h('button.go', { onclick: () => openIssue(i.identifier) }, track(i.status), h('span.id', null, i.identifier), h('span.name', null, i.title)), h('span.count', null, ago(i.updated_at)), who(i.assignee))
+  const line = (where) => (i) => h('div.item', null, h('button.go', { 'data-key': where + ':' + issueKey(i), onclick: () => openIssue(i.identifier) }, track(i.status), h('span.id', null, i.identifier), h('span.name', null, i.title)), h('span.count', null, ago(i.updated_at)), who(i.assignee))
   const tile = (tab) => { const [name, kinds] = TABS[tab]; return h('a', to({ page: 'issues', team: t.key, tab }), h('strong', null, String(mine.filter((i) => !kinds || kinds.includes(statusOf(i.status).kind)).length)), name) }
   return h('div.page', null, h('div.tiles', null, t.triage && h('a', to({ page: 'triage', team: t.key }), h('strong', null, String(all.length - mine.length)), 'Triage'), Object.keys(TABS).map(tile)),
-    going.length > 0 && [h('h2', null, 'Under way'), going.map(line)],
+    going.length > 0 && [h('h2', null, 'Under way'), going.map(line('going'))],
     projects.length > 0 && [h('h2', null, 'Projects'), projects.map((p) => projectLine(p, t))],
-    h('h2', null, 'Recently changed'), recent.length ? recent.map(line) : h('p.faint', null, 'This team has no issues yet.'))
+    h('h2', null, 'Recently changed'), recent.length ? recent.map(line('recent')) : h('p.faint', null, 'This team has no issues yet.'))
 }
 
 function projectsPage(t) {
@@ -839,8 +839,8 @@ function projectsPage(t) {
 /** A project, how far along it is, and its teams. The link opens its issues, in one team or in all. */
 function projectLine(p, t) {
   const all = ws.issues.filter((i) => i.project === p.name && !inTriage(i)), done = all.filter(finished).length
-  return h('div.item', null, h('a.go', to({ page: 'project', team: t && t.key, id: p.uid }), h('span.dot', { color: p.color }), h('span.name', null, p.name)),
-    h('button.btn', { title: 'Choose the teams of ' + p.name, onclick: () => chooseTeams(p) }, p.teams.map((k) => teamOf(k).name).join(', ') || h('span.faint', null, 'No team')),
+  return h('div.item', { 'data-scope': 'proj:' + p.uid }, h('a.go', to({ page: 'project', team: t && t.key, id: p.uid }), h('span.dot', { color: p.color }), h('span.name', null, p.name)),
+    h('button.btn', { 'data-key': 'teams', title: 'Choose the teams of ' + p.name, onclick: () => chooseTeams(p) }, p.teams.map((k) => teamOf(k).name).join(', ') || h('span.faint', null, 'No team')),
     h('progress', { max: all.length || 1, value: done, 'aria-label': 'Finished issues in ' + p.name }), h('span.count.done', null, all.length ? done + ' of ' + all.length + ' finished' : 'No issues'))
 }
 function chooseTeams(p) {
@@ -908,7 +908,7 @@ function describe(f) {
 function viewsPage(t) {
   const list = ws.views.filter((v) => v.team === t.key)
   if (!list.length) return h('div.empty', null, h('p', null, 'A view keeps a set of filters for ' + t.name + ' under a name. Everyone who uses ptrack can open it.'), h('button.btn.main', { onclick: () => newView(t) }, 'New view'))
-  return h('div.page', null, list.map((v) => h('div.item', null,
+  return h('div.page', null, list.map((v) => h('div.item', { 'data-scope': 'view:' + v.id },
     h('a.go', to({ page: 'view', team: t.key, id: v.id }), svg(IC.views), h('span.name', null, v.name), h('span.count', null, describe(v.filters))),
     h('span.count', null, String(ws.issues.filter((i) => i.team === t.key && (!inTriage(i) || v.filters.status.includes(i.status)) && fits(i, fromSaved(v.filters))).length)),
     h('button.x', { onclick: () => renameView(v) }, 'Rename'), h('button.x', { onclick: () => deleteView(v) }, 'Delete'))))
@@ -1051,14 +1051,14 @@ function selectAll() {
   render()
 }
 function scrollCursor() { const el = document.querySelector('#issues .cursor'); if (el) el.scrollIntoView({ block: 'nearest' }) }
-function blurChk() {
+function blurList() {
   const el = document.activeElement
-  if (el && el.dataset && el.dataset.chk && $('issues').contains(el)) el.blur()
+  if (el && $('issues').contains(el)) el.blur()
 }
 function shiftMove(delta) {
   const list = shown()
   if (!list.length) return
-  blurChk()
+  blurList()
   const at = list.findIndex((x) => x.identifier === cursor)
   if (at < 0) {
     const first = list[delta > 0 ? 0 : list.length - 1].identifier
@@ -1092,7 +1092,8 @@ function render() {
   renderBar(); renderSide(); renderFilters(); renderHead()
   const all = groups(), box = $('issues'), flat = all.flatMap(([, l]) => l)
   const top = box.scrollTop, lanes = [...box.querySelectorAll('.lane > div')].map((l) => l.scrollTop), left = box.scrollLeft
-  const focusedChk = document.activeElement && box.contains(document.activeElement) ? document.activeElement.dataset.chk : null
+  const page = pathOf(place), restore = box.dataset.page === page ? saveFocus(box) : null
+  box.dataset.page = page
   const visibleIds = new Set(flat.map((i) => i.identifier))
   for (const id of [...selected]) if (!visibleIds.has(id)) selected.delete(id)
   if (rangeBase) for (const id of [...rangeBase]) if (!visibleIds.has(id)) rangeBase.delete(id)
@@ -1114,10 +1115,7 @@ function render() {
   if (place.page === 'triage' && teamOf(place.team).unattended) box.prepend(joinBox(teamOf(place.team)))
   box.scrollTop = top; box.scrollLeft = left
   box.querySelectorAll('.lane > div').forEach((l, n) => { l.scrollTop = lanes[n] || 0 })
-  if (focusedChk) {
-    const nextChk = box.querySelector('[data-chk="' + CSS.escape(focusedChk) + '"]')
-    if (nextChk) nextChk.focus({ preventScroll: true })
-  }
+  if (restore) restore()
   renderSelBar()
   renderPanel()
   if (ctx) ctx.sync(visibleIds)
@@ -1125,7 +1123,7 @@ function render() {
 function heading(s, list) {
   const n = list.filter((i) => selected.has(i.identifier)).length
   const state = n === 0 ? 'false' : n === list.length ? 'true' : 'mixed'
-  return h('h2', null, list.length > 0 && checkBox(state, 'Select all in ' + nameOf(s), 'g:' + s, () => toggleGroup(list)), track(s), nameOf(s), h('span.count', null, String(list.length)), h('button.add', { title: 'New issue in ' + nameOf(s), 'aria-label': 'New issue in ' + nameOf(s), onclick: () => compose({ status: s }) }, '+'))
+  return h('h2', null, list.length > 0 && checkBox(state, 'Select all in ' + nameOf(s), 'g:' + s, () => toggleGroup(list)), track(s), nameOf(s), h('span.count', null, String(list.length)), h('button.add', { 'data-key': 'add:' + s, title: 'New issue in ' + nameOf(s), 'aria-label': 'New issue in ' + nameOf(s), onclick: () => compose({ status: s }) }, '+'))
 }
 const pick = (i) => (e) => {
   closeCtx()
@@ -1138,12 +1136,12 @@ const pick = (i) => (e) => {
   openIssue(i.identifier, { from })
 }
 const mark = (i) => (selected.has(i.identifier) ? '.selected' : '') + (i.identifier === cursor ? '.cursor' : '') + (finished(i) ? '.finished' : '')
-const small = (i, fn, kid, label) => h('button', { 'aria-label': label, onclick: (e) => { e.stopPropagation(); fn(i) } }, kid)
-const row = (i) => h('div.row' + mark(i), { 'data-id': i.identifier, onclick: pick(i), oncontextmenu: (e) => openCtx(e, i), ...drag(i) },
+const small = (i, key, fn, kid, label) => h('button', { 'data-key': key, 'aria-label': label, onclick: (e) => { e.stopPropagation(); fn(i) } }, kid)
+const row = (i) => h('div.row' + mark(i), { 'data-id': i.identifier, 'data-scope': 'i:' + issueKey(i), onclick: pick(i), oncontextmenu: (e) => openCtx(e, i), ...drag(i) },
   checkBox(selected.has(i.identifier) ? 'true' : 'false', 'Select ' + i.identifier, 'i:' + i.identifier, (e) => toggleSelect(i.identifier, e.shiftKey)),
-  small(i, choosePriority, prio(i.priority), 'Priority: ' + PRIORITY[i.priority]), h('span.id', null, i.identifier), small(i, chooseStatus, track(i.status), 'Status: ' + nameOf(i.status)),
-  h('span.name', { title: i.title }, i.title), h('span.meta', null, facts(i)), small(i, chooseAssignee, who(i.assignee), 'Assignee: ' + (i.assignee || 'nobody')))
-const card = (i) => h('div.card' + mark(i), { 'data-id': i.identifier, onclick: pick(i), oncontextmenu: (e) => openCtx(e, i), ...drag(i) },
+  small(i, 'priority', choosePriority, prio(i.priority), 'Priority: ' + PRIORITY[i.priority]), h('span.id', null, i.identifier), small(i, 'status', chooseStatus, track(i.status), 'Status: ' + nameOf(i.status)),
+  h('span.name', { title: i.title }, i.title), h('span.meta', null, facts(i)), small(i, 'assignee', chooseAssignee, who(i.assignee), 'Assignee: ' + (i.assignee || 'nobody')))
+const card = (i) => h('div.card' + mark(i), { 'data-id': i.identifier, 'data-scope': 'i:' + issueKey(i), onclick: pick(i), oncontextmenu: (e) => openCtx(e, i), ...drag(i) },
   h('div.top', null, checkBox(selected.has(i.identifier) ? 'true' : 'false', 'Select ' + i.identifier, 'i:' + i.identifier, (e) => toggleSelect(i.identifier, e.shiftKey)), prio(i.priority), h('span.id', null, i.identifier), who(i.assignee)), h('div.name', null, i.title), h('div.meta', null, facts(i)))
 function renderSelBar() {
   const bar = $('selbar'), list = shown().filter((i) => selected.has(i.identifier))
@@ -1248,17 +1246,54 @@ function renderFilters() {
 const settled = () => opening && (!cursor || cursor === opening.id) ? opening.from : cursor
 /** Whether another issue than the one in the panel is loading, so that the panel is turned off. */
 const leaving = () => opening && (!detail || opening.id !== detail.issue.identifier)
-/** Draws again, but keeps the focus on what had it, such as a link that was just used, so that Enter can try it again. */
-function redraw() {
-  const was = document.activeElement, box = [$('panel'), $('issues')].find((b) => b.contains(was))
-  // The list can have a new order and new titles by now, so a link is found by the issue it goes to. The text of
-  // what has a label in the panel can be new too, such as that of the description, which is a button as well, so
-  // that is found by its label. In the list a label can be new itself, because it says such as the priority.
-  const name = (x) => box === $('panel') && x.getAttribute('aria-label') || (x.querySelector('.id') || x).textContent
-  const alike = () => [...box.querySelectorAll('a, button, [role=button]')].filter((x) => name(x) === name(was))
-  const at = box ? alike().indexOf(was) : -1
-  render()
-  if (at >= 0 && !was.isConnected && alike()[at]) alike()[at].focus({ preventScroll: true })
+/**
+ * Remembers what has the focus in `box`, so drawing `box` again can put it back.
+ * Text boxes keep their selection too. Other controls are found by a stable key, link address,
+ * panel label or text within their `data-scope`, never by a list button's label (which holds a value).
+ */
+function focusKey(el, box) {
+  if (el.dataset.field) return 'field:' + el.dataset.field
+  if (el.dataset.chk) return 'chk:' + el.dataset.chk
+  if (el.dataset.key) return 'key:' + el.dataset.key
+  if (el.tagName === 'A' && el.hasAttribute('href')) return 'href:' + el.getAttribute('href')
+  if (box === $('panel') && el.getAttribute('aria-label')) return 'label:' + el.getAttribute('aria-label')
+  return 'text:' + (el.querySelector('.id') || el).textContent
+}
+function focusScope(el, box) {
+  const s = el.parentElement?.closest('[data-scope]')
+  return s && box.contains(s) && s !== box ? s : box
+}
+function saveFocus(box, el = document.activeElement) {
+  if (!el || !box.contains(el) || el === box) return null
+  const field = el.dataset.field, range = field && [el.selectionStart, el.selectionEnd, el.selectionDirection]
+  const scope = focusScope(el, box), scopeId = scope === box ? null : scope.dataset.scope
+  const key = focusKey(el, box), text = box === $('panel') && key.startsWith('href:') ? el.textContent : null
+  const alike = (root) => [...root.querySelectorAll('a, button, [role=button], [data-field]')].filter((x) => focusScope(x, box) === root && focusKey(x, box) === key)
+  const list = alike(scope), at = list.indexOf(el)
+  if (at < 0) return null
+  const atText = text !== null ? list.filter((x) => x.textContent === text).indexOf(el) : -1
+  return () => {
+    const root = scopeId === null ? box : box.querySelector('[data-scope="' + CSS.escape(scopeId) + '"]')
+    if (!root) return
+    const nextList = alike(root)
+    const next = (atText >= 0 && nextList.filter((x) => x.textContent === text)[atText]) || nextList[at]
+    if (!next) return
+    next.focus({ preventScroll: true })
+    if (range) try { next.setSelectionRange(...range) } catch {}
+  }
+}
+/** Remembers focus before a dialog opens, so closing it still returns focus if the page redrew meanwhile. */
+function rememberFocus(el) {
+  if (!el) return null
+  if ($('panel').contains(el)) {
+    const id = $('panel').dataset.id, restore = saveFocus($('panel'), el)
+    return restore && (() => { if (!leaving() && detail && $('panel').dataset.id === id) restore() })
+  }
+  if ($('issues').contains(el)) {
+    const page = $('issues').dataset.page, restore = saveFocus($('issues'), el)
+    return restore && (() => { if ($('issues').dataset.page === page) restore() })
+  }
+  return null
 }
 /**
  * Without `push` the address already names the issue. `keep` leaves the selected issues alone.
@@ -1271,7 +1306,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
   // for a link it stays on the issue that is still open.
   if (from === undefined && !selected.size && (!push || detail)) cursor = anchor = push ? detail.issue.identifier : id
   const mine = opening = { id, from: from === undefined ? cursor : from }
-  if (from === undefined) redraw(); else render()
+  render()
   let loaded, failed, asked, known
   // An answer can be from before a change that the list shows by now, so then this asks again. It does so
   // only once, or an issue would never open on a slow connection while others keep changing things.
@@ -1308,7 +1343,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
 function stay({ id, from }, push = true) {
   if (push && cursor === id && !selected.size) cursor = anchor = detail ? detail.issue.identifier : from
   // It took the place of an issue that the address still names, so that one loads after all.
-  if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else { if (detail) turnOn(); redraw() }
+  if (push && !detail && location.pathname.startsWith('/issue/')) route(false, true); else { if (detail) turnOn(); render() }
 }
 /** Closes the panel. `how` says in which way the address changes; without it, it stays. */
 function closeIssue(how = 'pushState') {
@@ -1425,11 +1460,10 @@ function renderPanel() {
     return
   }
   panel.hidden = false
-  const i = detail.issue, same = panel.dataset.id === i.identifier
+  const i = detail.issue, key = issueKey(i), same = panel.dataset.id === key
   if (!same) drafts = draftsOf(i)
-  const active = document.activeElement, field = same && panel.contains(active) ? active.dataset.field : null
-  const range = field && [active.selectionStart, active.selectionEnd], top = panel.scrollTop
-  panel.dataset.id = i.identifier
+  const restore = same ? saveFocus(panel) : null, top = panel.scrollTop
+  panel.dataset.id = key
   entitle(i.identifier + ' ' + i.title)
   const prop = (name, value, fn) => [h('dt', null, name), h('dd', null, h('button.prop', { 'aria-label': 'Change ' + name.toLowerCase(), onclick: () => fn(i) }, value))]
   const none = (text) => h('span.faint', null, text)
@@ -1444,19 +1478,16 @@ function renderPanel() {
       prop('Project', i.project || none('None'), chooseProject), prop('Parent', i.parent || none('None'), chooseParent),
       prop('Estimate', i.estimate === null ? none('None') : i.estimate + ' points', chooseEstimate), prop('Due', i.due_date ? due(i) : none('No date'), chooseDue)),
     description(i),
-    h('section.sec', null, h('h3', null, 'Sub-issues', i.children > 0 && h('span.count', null, '\u00a0' + i.children_done + ' of ' + i.children + ' finished'), h('button.add', { 'aria-label': 'Add sub-issue', title: 'Add sub-issue', onclick: () => compose({ parent: i.identifier, project: i.project, team: i.team }) }, '+')),
-      detail.children.map((c) => link(c))),
-    h('section.sec', null, h('h3', null, 'Links', h('button.add', { 'aria-label': 'Link an issue', title: 'Link an issue', onclick: () => chooseLink(i) }, '+')),
-      detail.relations.map((r) => link(r, RELATION[r.kind], () => act(() => api('DELETE', 'relations/' + r.id))))),
-    detail.attachments.length > 0 && h('section.sec', null, h('h3', null, 'Attachments'), detail.attachments.map(attachment)),
+    h('section.sec', { 'data-scope': 'children' }, h('h3', null, 'Sub-issues', i.children > 0 && h('span.count', null, '\u00a0' + i.children_done + ' of ' + i.children + ' finished'), h('button.add', { 'aria-label': 'Add sub-issue', title: 'Add sub-issue', onclick: () => compose({ parent: i.identifier, project: i.project, team: i.team }) }, '+')),
+      detail.children.map((c) => link(c, null, null, 'child:' + issueKey(c)))),
+    h('section.sec', { 'data-scope': 'relations' }, h('h3', null, 'Links', h('button.add', { 'aria-label': 'Link an issue', title: 'Link an issue', onclick: () => chooseLink(i) }, '+')),
+      detail.relations.map((r) => link(r, RELATION[r.kind], () => act(() => api('DELETE', 'relations/' + r.id)), 'rel:' + r.id))),
+    detail.attachments.length > 0 && h('section.sec', { 'data-scope': 'attachments' }, h('h3', null, 'Attachments'), detail.attachments.map(attachment)),
     h('section.sec', null, h('h3', null, 'Comments and history'), timeline(), commentBox(i)),
   ].filter(Boolean)
   drawing = true
   try { panel.replaceChildren(...kids) } finally { drawing = false }
-  if (field) {
-    const el = boxOf(drafts, field)
-    if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(...range) } catch {} }
-  }
+  if (restore) restore()
   panel.scrollTop = same ? top : 0
   panel.querySelectorAll('textarea.title').forEach(grow)
 }
@@ -1473,7 +1504,7 @@ function reviewBox(i) {
 function joinBox(t) {
   const join = async () => { let now; if (await act(async () => { now = await api('PATCH', 'teams/' + t.id, { join: true }) })) toast('You are now a member of ' + now.name) }
   return h('div.review', null, h('p', null, 'Nobody with a login is a member of ' + t.name + ', so nobody can review its triage. Join the team to accept or decline issues yourself.'),
-    h('div.actions', null, h('button.btn.main', { onclick: join }, 'Join ' + t.name)))
+    h('div.actions', null, h('button.btn.main', { 'data-key': 'join:' + t.id, onclick: join }, 'Join ' + t.name)))
 }
 function grow(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 2 + 'px' }
 /**
@@ -1620,7 +1651,7 @@ function titleBox(i) {
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(true); box.blur() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
   box.commit = () => commit()
   // Not every browser gives a button the focus when it is clicked, so the box keeps it then.
-  const text = h('p.faint'), note = h('div.unsaved', { onmousedown: (e) => e.preventDefault() }, text,
+  const text = h('p.faint'), note = h('div.unsaved', { 'data-scope': 'title', onmousedown: (e) => e.preventDefault() }, text,
     h('div.actions', null, h('button.btn.main', { onclick: () => commit(true) }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
   note.update = () => { note.hidden = !mine.title?.failed; text.textContent = 'Saving this title failed. The last known title is “' + (mine.title?.known ?? i.title) + '”.' }
   note.update()
@@ -1653,18 +1684,18 @@ function editor(key, start, label, onsave) {
     if (draft.text === text) { delete mine[key]; render() } else toast('Saved, except for what you typed since then.')
   }
   const cancel = () => { delete mine[key]; render() }
-  return h('div', null, box, h('div.actions', null, h('button.btn.main', { onclick: submit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel'), takeImages(box, draft), h('span.count', null, 'Markdown works here')))
+  return h('div', { 'data-scope': key }, box, h('div.actions', null, h('button.btn.main', { onclick: submit }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel'), takeImages(box, draft), h('span.count', null, 'Markdown works here')))
 }
 function description(i) {
   if (drafts.description !== undefined) return editor('description', i.description, 'Description', (text, now) => api('PATCH', 'issues/' + i.identifier, { description: text, description_from: now }))
   const edit = () => { drafts.description = { from: i.description, text: i.description }; render(); boxOf(drafts, 'description').focus() }
-  return h('div.desc', { tabindex: 0, role: 'button', 'aria-label': 'Edit description', onclick: (e) => { if (!e.target.closest('a') && !String(getSelection())) edit() }, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) { e.preventDefault(); edit() } } },
+  return h('div.desc', { 'data-scope': 'description', tabindex: 0, role: 'button', 'aria-label': 'Edit description', onclick: (e) => { if (!e.target.closest('a') && !String(getSelection())) edit() }, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) { e.preventDefault(); edit() } } },
     i.description ? markdown(i.description) : h('span.faint', null, 'Add a description'))
 }
-const link = (i, label, ondelete) => h('div.link', null, label && h('span.count', null, label), h('button.go', { onclick: () => openIssue(i.identifier) }, track(i.status), h('span.id', null, i.identifier), h('span.name', null, i.title)), ondelete && h('button.x', { 'aria-label': 'Remove link to ' + i.identifier, onclick: ondelete }, '×'))
+const link = (i, label, ondelete, scope) => h('div.link', { 'data-scope': scope }, label && h('span.count', null, label), h('button.go', { onclick: () => openIssue(i.identifier) }, track(i.status), h('span.id', null, i.identifier), h('span.name', null, i.title)), ondelete && h('button.x', { 'aria-label': 'Remove link to ' + i.identifier, onclick: ondelete }, '×'))
 /** Programs attach these. The server only takes http and https addresses, and this checks again. */
-const attachment = (a) => h('div.link', null, h('a.go', { href: /^https?:\/\//i.test(a.url) ? a.url : null, target: '_blank', rel: 'noopener noreferrer', title: a.url }, h('span.name', null, a.title), a.subtitle && h('span.count', null, a.subtitle)),
-  h('button.x', { 'aria-label': 'Remove attachment ' + a.title, onclick: () => { if (confirm('Remove “' + a.title + '” from this issue?')) act(() => api('DELETE', 'attachments/' + a.id)) } }, '×'))
+const attachment = (a) => h('div.link', { 'data-scope': 'att:' + a.id }, h('a.go', { 'data-key': 'go', href: /^https?:\/\//i.test(a.url) ? a.url : null, target: '_blank', rel: 'noopener noreferrer', title: a.url }, h('span.name', null, a.title), a.subtitle && h('span.count', null, a.subtitle)),
+  h('button.x', { 'data-key': 'remove', 'aria-label': 'Remove attachment ' + a.title, onclick: () => { if (confirm('Remove “' + a.title + '” from this issue?')) act(() => api('DELETE', 'attachments/' + a.id)) } }, '×'))
 /** The draft of an edited comment. Its number never goes to another one, even after it is deleted. */
 const noteKey = (c) => 'comment' + c.id
 function timeline() {
@@ -1676,7 +1707,7 @@ function timeline() {
 function note(c) {
   const key = noteKey(c)
   if (drafts[key] !== undefined) return editor(key, c.body, 'Edit comment', (text, now) => api('PATCH', 'comments/' + c.id, { body: text, from: now }))
-  return h('article.note', null, h('header', null, h('strong', null, c.author), ago(c.created_at), c.updated_at !== c.created_at && 'edited', h('div.gap'),
+  return h('article.note', { 'data-scope': key }, h('header', null, h('strong', null, c.author), ago(c.created_at), c.updated_at !== c.created_at && 'edited', h('div.gap'),
     h('button.x', { onclick: () => { drafts[key] = { from: c.body, text: c.body, at: c.created_at }; render(); boxOf(drafts, key).focus() } }, 'Edit'),
     h('button.x', { onclick: () => { if (confirm('Delete this comment?')) act(() => api('DELETE', 'comments/' + c.id)) } }, 'Delete')), markdown(c.body))
 }
@@ -1712,7 +1743,7 @@ function commentBox(i, key = 'new') {
     if (ok && drafts === mine) $('panel').scrollTop = $('panel').scrollHeight
   }
   const cancel = () => { delete mine[key]; render() }
-  return h('div', null, lost && h('p.faint', null, 'This comment was deleted while you were editing it. Your text isn’t saved.'), box,
+  return h('div', { 'data-scope': key }, lost && h('p.faint', null, 'This comment was deleted while you were editing it. Your text isn’t saved.'), box,
     h('div.actions', null, h('button.btn' + (lost ? '.main' : ''), { onclick: send }, lost ? 'Save as a new comment' : 'Comment'), lost && h('button.btn', { onclick: cancel }, 'Cancel'), takeImages(box, draft)))
 }
 async function copy(text, said) { try { await navigator.clipboard.writeText(text); toast(said || 'Copied ' + text) } catch { toast("The browser didn't allow copying.") } }
@@ -1743,10 +1774,25 @@ function remove(t) {
 
 // ---- Dialogs ----
 
+let dialogBack = null
 function dialog(kind, ...kids) {
   closeCtx()
-  const back = document.activeElement
-  const el = h('dialog' + kind, { onclose: () => { for (const x of [$('toast'), notice]) if (x.parentNode === el) document.body.append(x); el.remove(); if (back && back.isConnected) back.focus({ preventScroll: true }) }, onmousedown: (e) => { if (e.target === el) { const r = el.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) el.close() } } }, ...kids)
+  const inherited = dialogBack
+  dialogBack = null
+  const raw = document.activeElement
+  const back = inherited ? inherited.back : raw
+  const restore = inherited ? inherited.restore : rememberFocus(raw)
+  const mine = { back, restore }
+  const el = h('dialog' + kind, { onclose: () => {
+    for (const x of [$('toast'), notice]) if (x.parentNode === el) document.body.append(x)
+    el.remove()
+    if (dialogBack === mine) dialogBack = null
+    const top = [...document.querySelectorAll('dialog[open]')].pop()
+    if (back && back.isConnected && (!top || top.contains(back))) back.focus({ preventScroll: true })
+    else if (restore && !top && document.activeElement === document.body) restore()
+  }, onmousedown: (e) => { if (e.target === el) { const r = el.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) el.close() } } }, ...kids)
+  const close = el.close.bind(el)
+  el.close = (...args) => { if (el.open) { dialogBack = mine; Promise.resolve().then(() => { if (dialogBack === mine) dialogBack = null }) } return close(...args) }
   document.body.append(el); el.showModal()
   return el
 }
@@ -2552,7 +2598,7 @@ addEventListener('keydown', (e) => {
   const list = shown(), at = list.findIndex((i) => i.identifier === cursor), t = targets()
   const move = (n) => {
     if (!list.length) return
-    blurChk()
+    blurList()
     rangeBase = null
     const from = settled()
     cursor = list[Math.max(0, Math.min(list.length - 1, at < 0 ? 0 : at + n))].identifier
