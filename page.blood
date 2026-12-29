@@ -487,7 +487,7 @@ async function refresh() {
       else if (!now && !gone) detail.failed = Math.max(detail.failed, asked)
       else {
         // If it is being opened again, an answer from before it was deleted must not bring it back.
-        if (gone && opening && opening.id === id) opening = null
+        if (opening && opening.id === id) opening = null
         closeIssue('replaceState')
       }
     }
@@ -1372,7 +1372,7 @@ function closeMenus() {
 }
 addEventListener('popstate', () => { if (ws) { closeMenus(); route(false) } })
 // Leaving for another document (such as Back across a reload) doesn't run `popstate` or blur the title box.
-addEventListener('pagehide', () => { if (ws && !unsure && !replaced) commitTitle() })
+addEventListener('pagehide', () => { if (ws && !unsure && !replaced) commitTitle(true) })
 /** The issue that the address names, or null. The server ignores a plus and zeros in front of the number and the case of A to Z only. */
 function named() {
   const m = /^\/issue\/(.+)$/.exec(location.pathname)
@@ -1435,10 +1435,10 @@ function draftsOf(i) {
 function dropTitle(all) { if (all.title && !all.title.busy && !all.title.failed) delete all.title }
 
 /** Saves a title that still has the focus before leaving its issue, in every browser. */
-function commitTitle() {
+function commitTitle(unload = false) {
   if (!detail || leaving()) return
   const box = boxOf(drafts, 'title')
-  if (box && document.activeElement === box) box.commit()
+  if (box && document.activeElement === box) box.commit(unload)
 }
 
 /** Whether the panel is being redrawn or cleared, so removing the focused title box must not save it. */
@@ -1626,14 +1626,18 @@ function titleBox(i) {
     // Drawing the panel again could swallow the click that took the focus away, so this only updates the note.
     updateNote()
   }
-  const commit = (ask) => {
+  const commit = (ask, unload = false) => {
     const draft = mine.title, title = draft?.text.trim()
     if (!draft) return
     if (!title) { reset(); return }
     if (draft.busy) {
       if (title === draft.sent?.title) { draft.next = null; draft.sent.raw = draft.text; return }
-      if (draft.next?.title === title) { draft.next.text = draft.text; draft.next.ask ||= !!ask; return }
-      draft.next = { text: draft.text, title, ask: !!ask }
+      if (draft.next?.title === title) { draft.next.text = draft.text; draft.next.ask ||= !!ask }
+      else draft.next = { text: draft.text, title, ask: !!ask }
+      // The outgoing document may not survive until the first PATCH finishes, so send the latest title now.
+      if (unload && (!draft.failed || draft.known === draft.from || draft.tried?.has(draft.known) || title === draft.known)) {
+        api('PATCH', 'issues/' + i.identifier, { title, title_from: draft.failed ? draft.known : undefined, uid: i.uid }, { keepalive: true }).catch(() => {})
+      }
       return
     }
     if (!draft.failed && title === draft.known) { reset(); return }
@@ -1654,7 +1658,7 @@ function titleBox(i) {
     // navigation saves a focused title first, so turning the panel off afterwards must not save again.
     onblur: (e) => { if (!drawing && boxOf(mine, 'title') === box && !note.contains(e.relatedTarget) && detail) commit() },
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(true); box.blur() } if (e.key === 'Escape') { e.stopPropagation(); cancel() } } })
-  box.commit = () => commit()
+  box.commit = (unload) => commit(false, unload)
   // Not every browser gives a button the focus when it is clicked, so the box keeps it then.
   const text = h('p.faint'), note = h('div.unsaved', { 'data-scope': 'title', onmousedown: (e) => e.preventDefault() }, text,
     h('div.actions', null, h('button.btn.main', { onclick: () => commit(true) }, 'Save'), h('button.btn', { onclick: cancel }, 'Cancel')))
