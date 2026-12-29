@@ -563,7 +563,7 @@ test "a first Linear import copies and lists the files that are attached to an i
         data.comments = []
         // ENG-7 has an image and another file. The third issue is deleted, so its file doesn't matter.
         data.attachments = [
-            LinearAttachment { title: "Shot", url: "\nhttps://uploads.linear.app/w/sh\not?signature=abc", subtitle: .Some(" \n"), issue: LinearRef { id: "i1" } },
+            LinearAttachment { title: "Shot", url: "\nhttps://uploads.linear.app/w/sh\not?signature=abc", subtitle: .Some(" \n\u{7}"), issue: LinearRef { id: "i1" } },
             LinearAttachment { title: "Plan", url: "https://uploads.linear.app/w/plan", subtitle: .Some("Second\u{2028}draft"), issue: LinearRef { id: "i1" } },
             LinearAttachment { title: "Gone", url: "https://uploads.linear.app/w/gone", issue: LinearRef { id: "i3" } },
         ]
@@ -833,6 +833,11 @@ test "a Linear import recognizes its files with the port named, and keeps other 
     find_files("`https://uploads.linear.app/w/c` and `https://uploads.linear.app/w/d?signature=e`.\n```\nhttps://uploads.linear.app/w/f```", mut files)
     assert files == ["https://uploads.linear.app/w/c", "https://uploads.linear.app/w/d", "https://uploads.linear.app/w/f"]
     assert use_copies("`https://uploads.linear.app/w/c`", copies) == "`/images/42`"
+    files = []
+    find_files("`https://uploads.linear.app/w/g`,`https://uploads.linear.app/w/h` `https://uploads.linear.app/w/i`/https://uploads.linear.app/w/j", mut files)
+    assert files == ["https://uploads.linear.app/w/g", "https://uploads.linear.app/w/h", "https://uploads.linear.app/w/i", "https://uploads.linear.app/w/j"]
+    // One in an attachment's address is encoded, so the whole address is found.
+    assert link_address("https://uploads.linear.app/w/plan`v2.png") == "https://uploads.linear.app/w/plan%60v2.png"
 
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
