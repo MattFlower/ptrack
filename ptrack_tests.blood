@@ -819,6 +819,11 @@ test "a Linear import recognizes its files with the port named, and keeps other 
     files = []
     find_files("<https://example.org/c?l=https://uploads.linear.app/a&r=(https://uploads.linear.app/b)> https://example.org/w_(x)&u=https://uploads.linear.app/c /v?a=(1)&u=https://uploads.linear.app/d [v](//example.org/c?i=https://uploads.linear.app/e)", mut files)
     assert files.is_empty()
+    find_files("https://example.org/s?q=(a)b&u=https://uploads.linear.app/a https://example.org/s?q=foo+(bar)+baz&u=https://uploads.linear.app/b https://example.org/s?a=f(g(1))&u=https://uploads.linear.app/c", mut files)
+    assert files.is_empty()
+    find_files("Screenshot?(https://uploads.linear.app/i)", mut files)
+    assert files == ["https://uploads.linear.app/i"]
+    files = []
     // These open a link or stand by themselves.
     find_files("[https://a.example](https://uploads.linear.app/f) (https://uploads.linear.app/g) see(https://uploads.linear.app/h)", mut files)
     assert files == ["https://uploads.linear.app/f", "https://uploads.linear.app/g", "https://uploads.linear.app/h"]
