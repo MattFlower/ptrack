@@ -472,6 +472,30 @@ priv fn plain_address(url: str) -> str {
     out
 }
 
+/// The web address `url` as it goes into a description. The page ends a link at a space or `)`, and
+/// `url_len` at some other characters too, so those are percent-encoded. A backslash before the query
+/// becomes the `/` that a browser reads it as.
+priv fn link_address(url: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let in_path = true
+    while at < url.len() {
+        let next = std.text.decode_char(url, at)
+        let part = url[at..at + next.len]
+        at += next.len
+        if part == "?" || part == "#" { in_path = false }
+        if part == "\\" && in_path { out.push("/") }
+        else if next.c <= 32 || is_wide_space(next.c) || "()<>[]{}\"\\".contains(part) { std.enc.push_percent(mut out, part, .Component) }
+        else { out.push(part) }
+    }
+    out
+}
+
+/// Spaces outside ASCII, which end a link on the page too. `is_control` has the others.
+priv fn is_wide_space(c: u32) -> bool {
+    c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
 priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 needs { sql.Db } fails { Error } {
     let table = kind.table()
     let label = tidy(name, MAX_NAME, "Unnamed")
@@ -646,7 +670,8 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         let web = a.url.starts_with("https://") || a.url.starts_with("http://")
         if web && a.url.len() <= MAX_URL && !a.url.starts_with("https://uploads.linear.app/") { links.push(a); continue }
         let list = attached.get_cloned(a.issue.id) ?? ""
-        list.push("- [${tidy(a.title, 200, a.url).replace("[", "(").replace("]", ")")}](${a.url})\n")
+        let address = if web { link_address(a.url) } else { a.url.clone() }
+        list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})\n")
         attached.insert(a.issue.id.clone(), list)
     }
 

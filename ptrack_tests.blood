@@ -646,6 +646,39 @@ test "a Linear import stores attachment addresses that programs can send back" {
     }
 }
 
+test "a Linear import keeps the whole address in a link in a description" {
+    assert link_address("https://example.org/a-b_c.d~e?q=é%20&r=1+2#x!$'*,;:@") == "https://example.org/a-b_c.d~e?q=é%20&r=1+2#x!$'*,;:@"
+    assert link_address("https://example.org/ ()<>[]{}\"") == "https://example.org/%20%28%29%3C%3E%5B%5D%7B%7D%22"
+    assert link_address("https://example.org/a\u{a0}b\u{2009}c\u{3000}d\u{feff}") == "https://example.org/a%C2%A0b%E2%80%89c%E3%80%80d%EF%BB%BF"
+    // Browsers read a backslash as a slash, but not in the query or after it.
+    assert link_address("https://example.org\\a\\b?c=\\") == "https://example.org/a/b?c=%5C"
+    assert link_address("https://example.org/#\\") == "https://example.org/#%5C"
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        let long = "https://example.org/${"a".repeat(MAX_URL)}"
+        data.attachments = [
+            LinearAttachment { title: "File", url: "https://uploads.linear.app/w/a) b", issue: to.clone() },
+            LinearAttachment { title: "", url: "https://uploads.linear.app/w/(c)", issue: to.clone() },
+            LinearAttachment { title: "Long", url: "$long)", issue: to.clone() },
+            LinearAttachment { title: "Short", url: "https://example.org/a) b", issue: to.clone() },
+            LinearAttachment { title: "Elsewhere", url: "file:a (b)", issue: to },
+        ]
+        let _ = import_linear(data, ["ENG"], false)?
+        let top = get_issue("ENG-7")?
+        assert top.issue.description.ends_with("**Links from Linear**\n\n- [File](https://uploads.linear.app/w/a%29%20b)\n- [https://uploads.linear.app/w/%28c%29](https://uploads.linear.app/w/%28c%29)\n- [Long]($long%29)\n- [Elsewhere](file:a (b))")
+        // Attachments don't need it.
+        assert top.attachments.len() == 1 && top.attachments[0].url == "https://example.org/a) b"
+
+        // A later run looks for files to copy, and finds the whole address.
+        let files: Vec<str> = []
+        find_files(top.issue.description, mut files)
+        assert files.contains("https://uploads.linear.app/w/a%29%20b") && files.contains("https://uploads.linear.app/w/%28c%29")
+    }
+}
+
 test "a Linear import keeps people apart whose names look the same" {
     let long = "a".repeat(MAX_NAME)
     let users = [
