@@ -409,6 +409,25 @@ priv fn imported_in() -> Map<str, i64> needs { sql.Db } fails { Error } {
     out
 }
 
+/// Splits Linear's attachments into the lines that go into issue descriptions, by the Linear id of
+/// their issue, and the links that stay attachments. Files kept at Linear go into the text, where
+/// images are copied, and so does anything else that can't be a link.
+priv fn sort_attachments(attachments: [LinearAttachment]) -> (Map<str, str>, Vec<LinearAttachment>) {
+    let attached: Map<str, str> = Map.new()
+    let links: Vec<LinearAttachment> = []
+    for given in attachments {
+        let a = given.clone()
+        a.url = plain_address(given.url)
+        let web = a.url.starts_with("https://") || a.url.starts_with("http://")
+        if web && a.url.len() <= MAX_URL && !a.url.starts_with(LINEAR_FILES) { links.push(a); continue }
+        let list = attached.get_cloned(a.issue.id) ?? ""
+        let address = if web { link_address(a.url) } else { a.url.clone() }
+        list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})\n")
+        attached.insert(a.issue.id.clone(), list)
+    }
+    (attached, links)
+}
+
 /// Copies the images that the import needs and says which ptrack image each address became. This
 /// happens before the import's transaction, so that the database isn't locked while downloading.
 /// If the import then fails, a later run uses the same copies, or they are swept away.
@@ -416,10 +435,12 @@ priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, dry_run: bool
     let known = imported_in()?
     let fresh: Set<str> = Set.new()
     let files: Vec<str> = []
+    let (attached, _) = sort_attachments(data.attachments)
     for i in data.issues {
         if !teams.contains(i.team.id) || i.trashed == .Some(true) || known.contains(i.id) { continue }
         fresh.insert(i.id.clone())
         find_files(i.description ?? "", mut files)
+        find_files(attached.get_cloned(i.id) ?? "", mut files)
     }
     for c in data.comments { if c.issue is .Some(issue) && fresh.contains(issue.id) { find_files(c.body, mut files) } }
     for comments in [false, true] { for row in linear_texts_in(comments)? { find_files(row.text, mut files) } }
@@ -481,6 +502,34 @@ priv fn plain_address(url: str) -> str {
         if is_control(next.c) { std.enc.push_percent(mut out, part, .Component) } else { out.push(part) }
     }
     out
+}
+
+/// The web address `url` as it goes into a description. The page ends a link at a space or `)`, and
+/// `url_len` at some other characters too, so those are percent-encoded. A backslash before the query
+/// becomes the `/` that a browser reads it as. The brackets around an IPv6 host stay.
+priv fn link_address(url: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let in_path = true
+    let host = (url.find("://") ?? 0) + 3
+    let in_host = true
+    while at < url.len() {
+        let next = std.text.decode_char(url, at)
+        let part = url[at..at + next.len]
+        if at >= host && "/\\?#".contains(part) { in_host = false }
+        at += next.len
+        if part == "?" || part == "#" { in_path = false }
+        if part == "\\" && in_path { out.push("/") }
+        else if in_host && (part == "[" || part == "]") { out.push(part) }
+        else if next.c <= 32 || is_wide_space(next.c) || "()<>[]{}\"\\".contains(part) { std.enc.push_percent(mut out, part, .Component) }
+        else { out.push(part) }
+    }
+    out
+}
+
+/// Spaces outside ASCII, which end a link on the page too. `is_control` has the others.
+priv fn is_wide_space(c: u32) -> bool {
+    c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
 }
 
 priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 needs { sql.Db } fails { Error } {
@@ -648,18 +697,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()
     for l in data.labels { labels.insert(l.id.clone(), l.clone()) }
-    // Files kept at Linear go into the text, where images are copied. Everything else is a link.
-    let attached: Map<str, str> = Map.new()
-    let links: Vec<LinearAttachment> = []
-    for given in data.attachments {
-        let a = given.clone()
-        a.url = plain_address(given.url)
-        let web = a.url.starts_with("https://") || a.url.starts_with("http://")
-        if web && a.url.len() <= MAX_URL && !a.url.starts_with("https://uploads.linear.app/") { links.push(a); continue }
-        let list = attached.get_cloned(a.issue.id) ?? ""
-        list.push("- [${tidy(a.title, 200, a.url).replace("[", "(").replace("]", ")")}](${a.url})\n")
-        attached.insert(a.issue.id.clone(), list)
-    }
+    let (attached, links) = sort_attachments(data.attachments)
 
     // Linear id to ptrack id, for issues made now and by earlier runs.
     let known = imported_in()?
