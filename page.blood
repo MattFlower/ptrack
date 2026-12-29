@@ -376,13 +376,13 @@ function toast(text) {
   toastTimer = setTimeout(() => { $('toast').hidden = true; document.body.append($('toast')) }, 4000)
 }
 
-async function api(method, path, body) {
+async function api(method, path, body, { keepalive = false } = {}) {
   // Whoever is signed in now would be the one who sent it. If that is somebody else, it is never sent.
   while (unsure && path !== 'revision' && !(method === 'GET' && path === 'session')) await unsure
   let res
   try {
     const file = body instanceof Blob
-    res = await fetch('/api/' + path, { method, headers: { ...(login && { 'Ptrack-Login': login }), ...(body && { 'Content-Type': file ? body.type : 'application/json' }) }, body: file ? body : body ? JSON.stringify(body) : undefined })
+    res = await fetch('/api/' + path, { method, keepalive, headers: { ...(login && { 'Ptrack-Login': login }), ...(body && { 'Content-Type': file ? body.type : 'application/json' }) }, body: file ? body : body ? JSON.stringify(body) : undefined })
   } catch { throw new Error("Can't reach ptrack. Is it still running?") }
   // Somebody else signed in, and the server did nothing. This waits for the page to load again for them.
   if (res.status === 412) { replace(); await unsure }
@@ -1371,6 +1371,8 @@ function closeMenus() {
   }
 }
 addEventListener('popstate', () => { if (ws) { closeMenus(); route(false) } })
+// Leaving for another document (such as Back across a reload) doesn't run `popstate` or blur the title box.
+addEventListener('pagehide', () => { if (ws && !unsure && !replaced) commitTitle() })
 /** The issue that the address names, or null. The server ignores a plus and zeros in front of the number and the case of A to Z only. */
 function named() {
   const m = /^\/issue\/(.+)$/.exec(location.pathname)
@@ -1545,7 +1547,7 @@ function titleBox(i) {
   }
   const sendTitle = async (draft, title, again, known) => {
     const send = async (from) => {
-      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }) } catch (e) {
+      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }, { keepalive: true }) } catch (e) {
         if (!e.status || e.status >= 500) (draft.tried ??= new Set()).add(title)
         throw e
       }
