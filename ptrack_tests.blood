@@ -675,6 +675,10 @@ test "a Linear import recognizes its files whatever the capitals before the path
         assert top.issue.description.contains("- [Shot](/images/$copy)\n- [Plan](HTTPS://Uploads.Linear.App/w/plan)")
         assert top.comments[0].body == "![](/images/$copy) ![](Https://uploads.LINEAR.app/w/lost?signature=abc) $nested"
 
+        let files: Vec<str> = []
+        find_files("https://example.org/?u=https://uploads.linear.app/a&u=https://uploads.linear.app/b https://uploads.linear.app/c", mut files)
+        assert files == ["https://uploads.linear.app/c"]
+
         // A later run tries the lost one again.
         data.issues = []
         data.comments = []

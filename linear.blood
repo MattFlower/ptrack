@@ -303,8 +303,10 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
     while (try lower[next..].find(LINEAR_FILES)).ok() is .Some(skip) {
         let at = next + skip
         let start = at
-        while start > 0 && !ends_url(lower.byte(start - 1)) { start -= 1 }
-        if !lower[start..at].contains("://") { return .Some(at) }
+        while start > next && !ends_url(lower.byte(start - 1)) { start -= 1 }
+        // Before `next` is an address looked at already. Going back no further reads each byte once.
+        let joined = start == next && next > 0
+        if !joined && !lower[start..at].contains("://") { return .Some(at) }
         next = at + LINEAR_FILES.len()
     }
     .None
