@@ -2412,7 +2412,7 @@ function gate(logins) {
     button.disabled = signingIn = true
     try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) {
       signingIn = false
-      // Somebody signed in from another tab in the meantime, which has already emptied this form.
+      // Somebody signed in in the meantime, which has already emptied this form.
       if (told) { location.reload(); return }
       wrong.textContent = e.message; button.disabled = false; password.select()
     }
@@ -2645,7 +2645,8 @@ function hide() {
 addEventListener('keydown', (e) => { if (unsure) { e.stopImmediatePropagation(); if (e.key === 'Escape') e.preventDefault() } }, true)
 /** Picks up changes made elsewhere, such as by an agent over MCP. */
 async function check() {
-  if (!ws || replaced) return
+  if (replaced) return
+  if (!ws) { if (!$('gate').hidden) await checkGate(); return }
   const before = told
   try {
     const now = await api('GET', 'revision')
@@ -2661,6 +2662,18 @@ async function check() {
     if (!dragging && !pressed && (now.revision !== ws.revision || (detail && detail.failed > detail.asked))) await refresh()
   } catch (e) { if (unsure) explain(e.message) }
 }
+/** Finds out that somebody signed in when the tab they did it in was closed before it could tell the others. */
+async function checkGate() {
+  try { if ((await api('GET', 'session')).me) leaveGate() } catch { /* The next check asks again. */ }
+}
+/** Somebody signed in, so what was typed into the sign-in form can be somebody else's by now. It goes at once, however long loading takes. */
+function leaveGate() {
+  if (replaced) return
+  $('gate').replaceChildren()
+  if (signingIn) { told++; return }
+  replaced = true
+  location.reload()
+}
 const poll = () => { if (!document.hidden) check() }
 /** Signing in tells the other tabs, which hide what they show and check at once who that was, also in the background. */
 const tabs = new BroadcastChannel('ptrack')
@@ -2668,10 +2681,7 @@ tabs.onmessage = () => {
   told++
   if (ws) { hide(); check(); return }
   // While the page still loads, `start` looks at `told` itself.
-  if ($('gate').hidden) return
-  // What was typed into the sign-in form can be somebody else's by now, so it goes at once, however long loading takes.
-  $('gate').replaceChildren()
-  if (!signingIn) location.reload()
+  if (!$('gate').hidden) leaveGate()
 }
 setInterval(poll, 2000)
 document.addEventListener('visibilitychange', poll)
