@@ -804,6 +804,44 @@ test "a Linear import recognizes its files whatever the capitals before the path
     }
 }
 
+test "a Linear import recognizes its files with the port named, and keeps other text out of them" {
+    let files: Vec<str> = []
+    find_files("HTTPS://UPLOADS.LINEAR.APP:443/w/a?signature=abc https://uploads.linear.app/w/a https://uploads.linear.app:444/w/no https://uploads.linear.app.example.org/w/no", mut files)
+    assert files == ["https://uploads.linear.app/w/a"]
+    files = []
+    find_files("https://uploads.linear.app/w/b\u{2028}second https://uploads.linear.app/w/c?signature=d\u{a0}words https://uploads.linear.app/w/é\u{3000}more", mut files)
+    assert files == ["https://uploads.linear.app/w/b", "https://uploads.linear.app/w/c", "https://uploads.linear.app/w/é"]
+    let copies: Map<str, str> = Map.new()
+    copies.insert("https://uploads.linear.app/w/c", "42")
+    assert use_copies("![](https://uploads.linear.app:443/w/c?signature=d\u{a0}words", copies) == "![](/images/42\u{a0}words"
+
+    // Parentheses inside another address don't end it.
+    files = []
+    find_files("<https://example.org/c?l=https://uploads.linear.app/a&r=(https://uploads.linear.app/b)> https://example.org/w_(x)&u=https://uploads.linear.app/c /v?a=(1)&u=https://uploads.linear.app/d [v](//example.org/c?i=https://uploads.linear.app/e)", mut files)
+    assert files.is_empty()
+    find_files("https://example.org/s?q=(a)b&u=https://uploads.linear.app/a https://example.org/s?q=foo+(bar)+baz&u=https://uploads.linear.app/b https://example.org/s?a=f(g(1))&u=https://uploads.linear.app/c", mut files)
+    assert files.is_empty()
+    find_files("Screenshot?(https://uploads.linear.app/i)", mut files)
+    assert files == ["https://uploads.linear.app/i"]
+    files = []
+    // These open a link or stand by themselves.
+    find_files("[https://a.example](https://uploads.linear.app/f) (https://uploads.linear.app/g) see(https://uploads.linear.app/h)", mut files)
+    assert files == ["https://uploads.linear.app/f", "https://uploads.linear.app/g", "https://uploads.linear.app/h"]
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        data.attachments = [LinearAttachment { title: "Shot", url: "https://uploads.linear.app:443/w/shot?signature=abc", issue: to }]
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.images == 1 && get_issue("ENG-7")?.attachments.is_empty()
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Shot](/images/$copy)"
+    }
+}
+
 test "a Linear import keeps people apart whose names look the same" {
     let long = "a".repeat(MAX_NAME)
     let users = [

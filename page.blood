@@ -550,7 +550,7 @@ const plain = (text) => text.replace(/\\([!-\/:-@[-`{-~])/g, '$1')
 function inline(text) {
   const out = []
   // In order: an escaped character, code, bold, struck out, italic, a link or image, a bare address, an issue, a line break.
-  const re = /\\([!-\/:-@[-`{-~])|`([^`]+)`|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\s][^*]*)\*|(!?)\[((?:\\.|[^\]\\])*)\]\(<?(https?:\/\/[^\s)>]+|\/images\/[0-9a-f]+)>?\)|<?(https?:\/\/[^\s<>)]+)>?|\b([A-Z][A-Z0-9]*-\d+)\b|(\n)/g
+  const re = /\\([!-\/:-@[-`{-~])|`([^`]+)`|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\s][^*]*)\*|(!?)\[((?:\\.|[^\]\\])*)\]\(<?([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s)>]+|\/images\/[0-9a-f]+)>?\)|<?([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>)]+)>?|\b([A-Z][A-Z0-9]*-\d+)\b|(\n)/g
   let last = 0
   for (let m; (m = re.exec(text)); last = re.lastIndex) {
     const [, char, code, strong, struck, em, image, label, url, bare, id] = m

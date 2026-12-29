@@ -277,20 +277,37 @@ priv fn status_named(all: [Status], name: str) -> Option<Status> {
 // ---- Files and links inside texts ----
 
 priv const LINEAR_FILES: str = "https://uploads.linear.app/"
+priv const LINEAR_HOST: str = "https://uploads.linear.app"
 priv const LINEAR_SITE: str = "https://linear.app/"
+
+/// How long the start of a Linear file's address is, if `lower`, an address in lower case, is one.
+/// It can name the port that `https` has anyway.
+priv fn files_prefix(lower: str) -> Option<u64> {
+    for start in [LINEAR_FILES, "https://uploads.linear.app:443/"] {
+        if lower.starts_with(start) { return .Some(start.len()) }
+    }
+    .None
+}
 
 /// Whether an address in a text can't go on past this byte.
 priv fn ends_url(c: u8) -> bool { c <= ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\\' }
 
+/// Whether the character ends an address for the page, though it is outside ASCII.
+priv fn is_gap(c: u32) -> bool { is_wide_space(c) || is_control(c) }
+
 /// Whether what comes before `at` is no part of an address that goes on there. Square brackets can
-/// be, around an IPv6 host. A space outside ASCII can't, as the page ends a link at it.
+/// be, around an IPv6 host, and so can parentheses inside it. A space outside ASCII can't.
 priv fn starts_after(text: str, at: u64) -> bool {
     let c = text.byte(at - 1)
+    // Only one right before the file ends what came before it. Further back the address went on.
+    if c == ')' { return text[at..].starts_with(LINEAR_HOST) }
+    // One that opens a link in Markdown, or stands by itself, follows `]` or an end. So does one after
+    // the `?` of a question.
+    if c == '(' { return at == 1 || text.byte(at - 2) == ']' || text.byte(at - 2) == '?' || ends_url(text.byte(at - 2)) }
     if c < 128 { return c != '[' && c != ']' && ends_url(c) }
     let first = at - 1
     while first > 0 && text.byte(first) >= 128 && text.byte(first) < 192 { first -= 1 }
-    let last = std.text.decode_char(text, first).c
-    is_wide_space(last) || is_control(last)
+    is_gap(std.text.decode_char(text, first).c)
 }
 
 /// The length of the address that `text` starts with.
@@ -298,7 +315,7 @@ priv fn url_len(text: str) -> u64 {
     let n: u64 = 0
     while n < text.len() {
         let c = text.byte(n)
-        if ends_url(c) { break }
+        if ends_url(c) || (c >= 192 && is_gap(std.text.decode_char(text, n).c)) { break }
         n += 1
     }
     // Punctuation at the end belongs to the sentence.
@@ -316,8 +333,11 @@ priv fn url_len(text: str) -> u64 {
 /// One inside another address, such as in its query, is part of that address and not a file.
 priv fn next_file(lower: str, from: u64) -> Option<u64> {
     let next = from
-    while (try lower[next..].find(LINEAR_FILES)).ok() is .Some(skip) {
-        let at = next + skip
+    let search = from
+    while (try lower[search..].find(LINEAR_HOST)).ok() is .Some(skip) {
+        let at = search + skip
+        search = at + LINEAR_HOST.len()
+        if files_prefix(lower[at..]) is .None { continue }
         let start = at
         while start > next && !starts_after(lower, start) { start -= 1 }
         // Before `next` is an address looked at already. Going back no further reads each byte once.
@@ -330,14 +350,17 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         let query = false
         if (try before.find("?")).ok() is .Some(q) && !reference { query = before[..q].contains("/") || !before[q + 1..].starts_with("=") }
         if !joined && !before.contains("://") && !query { return .Some(at) }
-        next = at + LINEAR_FILES.len()
+        next = search
     }
     .None
 }
 
 /// The address of a file stored by Linear, without its query, which only holds a signature that
 /// expires. It starts with `LINEAR_FILES` however that was written, so one file has one address.
-priv fn file_address(url: str) -> str { "$LINEAR_FILES${url[LINEAR_FILES.len()..url.find("?") ?? url.len()]}" }
+priv fn file_address(url: str) -> str {
+    let path = files_prefix(std.text.ascii_lower_str(url)) ?? LINEAR_FILES.len()
+    "$LINEAR_FILES${url[path..url.find("?") ?? url.len()]}"
+}
 
 /// Adds every file stored by Linear that `text` mentions to `into`, once.
 priv fn find_files(text: str, mut into: Vec<str>) {
@@ -421,8 +444,8 @@ priv struct TextRow { id: i64, text: str }
 
 /// Imported descriptions and comments that still mention Linear.
 priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails { Error } {
-    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(lower(c.body), 'linear.app/') > 0" }
-        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(lower(i.description), 'linear.app/') > 0" }
+    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(lower(c.body), 'linear.app') > 0" }
+        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(lower(i.description), 'linear.app') > 0" }
     q.query_as<TextRow>() catch { e => fail storage(e) }
 }
 
@@ -463,7 +486,7 @@ priv fn sort_attachments(attachments: [LinearAttachment]) -> (Map<str, str>, Vec
         a.url = plain_address(given.url)
         let start = std.text.ascii_lower_str(a.url)
         let web = start.starts_with("https://") || start.starts_with("http://")
-        if web && a.url.len() <= MAX_URL && !start.starts_with(LINEAR_FILES) { links.push(a); continue }
+        if web && a.url.len() <= MAX_URL && files_prefix(start) is .None { links.push(a); continue }
         let list = attached.get_cloned(a.issue.id) ?? ""
         let address = if web { link_address(a.url) } else { a.url.clone() }
         list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})\n")
