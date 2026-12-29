@@ -815,7 +815,7 @@ function renderHead() {
     place.page === 'projects' && btn(t ? 'Add project' : 'New project', () => addProject(t)),
     place.page === 'views' && btn('New view', () => newView(t)),
   ].filter(Boolean))
-  if (!detail && !opening) document.title = pageTitle()
+  if (!detail && !opening) entitle(pageTitle())
 }
 
 /** A team's front page: how much there is to do, what is under way and what changed last. */
@@ -1430,7 +1430,7 @@ function renderPanel() {
   const active = document.activeElement, field = same && panel.contains(active) ? active.dataset.field : null
   const range = field && [active.selectionStart, active.selectionEnd], top = panel.scrollTop
   panel.dataset.id = i.identifier
-  document.title = i.identifier + ' ' + i.title
+  entitle(i.identifier + ' ' + i.title)
   const prop = (name, value, fn) => [h('dt', null, name), h('dd', null, h('button.prop', { 'aria-label': 'Change ' + name.toLowerCase(), onclick: () => fn(i) }, value))]
   const none = (text) => h('span.faint', null, text)
   const kids = [
@@ -2628,6 +2628,12 @@ function explain(text) {
   ;(open || document.body).append(notice)
   notice.textContent = text
 }
+/** What the browser's tab says once the page shows. While the page is hidden, the tab doesn't tell what was open. */
+let entitled = document.title
+function entitle(text) {
+  entitled = text
+  document.title = unsure ? 'ptrack' : text
+}
 /** Hides everything until it is known who is signed in, because what was typed here can be somebody else's by now. */
 function hide() {
   explain('Checking who is signed in…')
@@ -2637,11 +2643,13 @@ function hide() {
   unsure = new Promise((resolve) => { keep = resolve })
   unsure.end = () => {
     unsure = null
+    entitle(entitled)
     cover.remove()
     notice.remove()
     if (document.activeElement === document.body) focused?.focus({ preventScroll: true })
     keep()
   }
+  entitle(entitled)
   document.head.append(cover)
   // Not every browser takes the focus from what is hidden, and typing would go on there.
   focused?.blur()
