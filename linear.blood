@@ -642,13 +642,26 @@ priv fn other_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
     sql.column<str>(sql"SELECT u.name FROM users u LEFT JOIN import_assigned p ON p.user_id = u.id AND u.name = p.name WHERE p.user_id IS NULL") catch { e => fail storage(e) }
 }
 
+/// The whole name that somebody has in Linear, on one line. It can be too long for ptrack.
+priv fn full_name(u: LinearUser) -> str {
+    for name in [u.name.clone(), u.display_name.clone()] {
+        let text = spaced(name).trim()
+        if !text.is_empty() { return text.clone() }
+    }
+    "Unnamed"
+}
+
 /// The name that somebody has in Linear, as ptrack can store it.
-priv fn linear_name(u: LinearUser) -> str { tidy(u.name, MAX_NAME, tidy(u.display_name, MAX_NAME, "Unnamed")) }
+priv fn linear_name(u: LinearUser) -> str { tidy(full_name(u), MAX_NAME, "Unnamed") }
+
+/// Whether ptrack can only store a part of somebody's name, which can be all of another person's.
+priv fn is_shortened(u: LinearUser) -> bool { full_name(u).len() > MAX_NAME }
 
 /// The name each person gets in ptrack, by their Linear id. Those in `known` keep the one they have.
 /// Two people can share a name in Linear but not in ptrack, so the first one keeps it and the others
 /// get one that nobody has in Linear, nor any of the `others` who are in ptrack already. Somebody who
-/// really has the name of one of those is the same person.
+/// really has the name of one of those is the same person. A name that had to be shortened isn't
+/// really theirs, so it counts as made up.
 priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) -> Map<str, str> {
     let people: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
@@ -657,7 +670,7 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) ->
         if taken.insert(std.text.ascii_lower_str(k.name)) || k.user_id is .Some(_) { people.insert(k.source.clone(), k.name.clone()) }
     }
     for u in users {
-        if people.contains(u.id) { continue }
+        if people.contains(u.id) || is_shortened(u) { continue }
         let name = linear_name(u)
         if taken.insert(std.text.ascii_lower_str(name)) { people.insert(u.id.clone(), name) }
     }
@@ -665,7 +678,7 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) ->
     for name in others { taken.insert(std.text.ascii_lower_str(name)) }
     for u in users {
         if people.contains(u.id) { continue }
-        let base = "${u.name} (${u.display_name})"
+        let base = if is_shortened(u) { full_name(u) } else { "${u.name} (${u.display_name})" }
         let name = tidy(base, MAX_NAME, u.display_name)
         let tries: i64 = 1
         while !taken.insert(std.text.ascii_lower_str(name)) {
@@ -679,9 +692,9 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) ->
 }
 
 /// Who this run found in ptrack by name alone, among those an earlier import assigned something to,
-/// although the name doesn't tell who they are: the import made it up, or several people in Linear
-/// have it. The one it belonged to may have left Linear, or been renamed since. `earlier` is who was
-/// known before this run.
+/// although the name doesn't tell who they are: the import made it up or shortened it, or several
+/// people in Linear have it. The one it belonged to may have left Linear, or been renamed since.
+/// `earlier` is who was known before this run.
 priv fn guesses_in(users: [LinearUser], earlier: [KnownPerson], people: Map<str, str>) -> Vec<str> needs { sql.Db } fails { Error } {
     let known: Set<str> = Set.new()
     for k in earlier { known.insert(k.source.clone()) }
@@ -696,7 +709,7 @@ priv fn guesses_in(users: [LinearUser], earlier: [KnownPerson], people: Map<str,
         if known.contains(u.id) { continue }
         let .Some(given) = people.get_cloned(u.id) else { continue }
         let real = linear_name(u)
-        if std.text.ascii_lower_str(given) == std.text.ascii_lower_str(real) && !shared.contains(std.text.ascii_lower_str(real)) { continue }
+        if std.text.ascii_lower_str(given) == std.text.ascii_lower_str(real) && !shared.contains(std.text.ascii_lower_str(real)) && !is_shortened(u) { continue }
         let source = u.id.clone()
         let found = sql"SELECT u.name FROM import_people p JOIN import_assigned a ON a.user_id = p.user_id JOIN users u ON u.id = a.user_id AND u.name = a.name WHERE p.source = $source".scalar_opt<str>() catch { e => fail storage(e) }
         if found is .Some(name) { out.push("$name in ptrack is taken to be $real (display name ${tidy(u.display_name, MAX_NAME, "Unnamed")}) in Linear") }
