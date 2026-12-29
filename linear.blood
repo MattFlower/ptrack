@@ -300,8 +300,9 @@ priv fn is_gap(c: u32) -> bool { is_wide_space(c) || is_control(c) }
 /// be, around an IPv6 host, and so can parentheses inside it. A space outside ASCII can't.
 priv fn starts_after(text: str, at: u64) -> bool {
     let c = text.byte(at - 1)
-    // Only one right before the file ends what came before it. Further back the address went on.
-    if c == ')' { return text[at..].starts_with(LINEAR_HOST) }
+    // Only one right before the file ends what came before it. Further back the address went on, as
+    // it does past a backtick that someone left unencoded in a query.
+    if c == ')' || c == '`' { return text[at..].starts_with(LINEAR_HOST) }
     // One that opens a link in Markdown, or stands by itself, follows `]` or an end. So does one after
     // the `?` of a question.
     if c == '(' { return at == 1 || text.byte(at - 2) == ']' || text.byte(at - 2) == '?' || ends_url(text.byte(at - 2)) }
