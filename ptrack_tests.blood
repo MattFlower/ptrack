@@ -796,7 +796,7 @@ test "a Linear import keeps people apart whose names look the same" {
         LinearUser { id: "u7", name: long.clone(), display_name: "two" },
         LinearUser { id: "u8", name: "${long}b", display_name: "three" },
     ]
-    let people = name_people(users, [], [])
+    let people = name_people(users, [], [], [])
     let names: Vec<str> = []
     for u in users { names.push(people.get_cloned(u.id) ?? "") }
     assert names == [
@@ -811,7 +811,7 @@ test "a Linear import keeps people apart whose names look the same" {
         KnownPerson { source: "u3", name: "SAM LEE", user_id: .None },
         KnownPerson { source: "u2", name: "Sam Lee (samuel)", user_id: .None },
     ]
-    let later = name_people(users[..4], known, [])
+    let later = name_people(users[..4], known, [], [])
     assert [later.get(u.id)? for u in users[..4]] == ["Sam Lee (samuel) 2", "Sam Lee (samuel)", "Sam Lee (sam)", "sam lee"]
 
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
@@ -1049,15 +1049,55 @@ test "people from Linear never get a name that marks what a program wrote" {
     for c in cases { assert without_via(c.0) == c.1 }
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
-        let data = staffed(read_linear()?, [("u1", "Sam (via Slack)"), ("u2", "Sam via Slack")], [(1, "u1"), (2, "u2")])
+        let data = staffed(read_linear()?, [("u1", "Sam (via Slack)")], [(1, "u1")])
         data.comments.push(LinearComment { body: "Hi", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }), user: .Some(LinearRef { id: "u1" }) })
         let _ = import_linear(data, [], false)?
-        assert worker(1)? == "Sam via Slack" && worker(2)? != "Sam via Slack"
+        assert worker(1)? == "Sam via Slack"
         assert get_issue("ENG-1")?.comments[0].author == "Sam via Slack"
         // An older import may have stored the name of somebody who isn't in the list of people.
         run_in(sql"INSERT INTO import_people(source, name) VALUES('u3', 'Bea (via Slack)')")?
         let _ = import_linear(staffed(data, [("u3", "Bea")], [(3, "u3")]), [], false)?
         assert worker(3)? == "Bea via Slack"
+    }
+}
+
+test "an import never takes a name without its \"(via\" for somebody else's" {
+    for login in [false, true] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let sample = read_linear()?
+            if login { let _ = create_named(.User, "Sam via Slack", .None)? }
+            // Whoever really has the name keeps it, although they come later.
+            let people: Vec<(str, str)> = [("u1", "Sam (via Slack)"), ("u2", "Sam via Slack")]
+            let _ = import_linear(staffed(sample, people, [(1, "u1"), (2, "u2")]), [], false)?
+            assert worker(1)? == "Sam via Slack 2" && worker(2)? == "Sam via Slack"
+            // The next import still knows who is who.
+            let _ = import_linear(staffed(sample, people, [(3, "u1"), (4, "u2")]), [], false)?
+            assert worker(3)? == "Sam via Slack 2" && worker(4)? == "Sam via Slack" && list_users()?.len() == 2
+        }
+    }
+    // The other person may not be in Linear, and an older import may have stored only the name.
+    for stored in [false, true] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let _ = create_named(.User, "Sam via Slack", .None)?
+            if stored { run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', 'Sam (via Slack)')")? }
+            let _ = import_linear(staffed(read_linear()?, [("u1", "Sam (via Slack)")], [(1, "u1")]), [], false)?
+            assert worker(1)? == "Sam via Slack 2"
+        }
+    }
+}
+
+test "an import finds people who have had a \"(via\" in their name since before it was refused" {
+    for stored in [false, true] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            let id = create_named(.User, "Old", .None)?.id
+            run_in(sql"UPDATE users SET name = 'Sam (via Slack)' WHERE id = $id")?
+            if stored { run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', 'Sam (via Slack)')")? }
+            let found = import_linear(staffed(read_linear()?, [("u1", "SAM (via Slack)")], [(1, "u1")]), [], false)?
+            assert worker(1)? == "Sam (via Slack)" && list_users()?.len() == 1 && found.guessed.is_empty()
+        }
     }
 }
 
@@ -1118,7 +1158,7 @@ test "an import never takes a name that it shortened for somebody else's" {
         assert [worker(4)?, worker(5)?] == ["$cut 2", "c".repeat(MAX_NAME)] && list_users()?.len() == 3
         // The display name stands in for a missing name, and is shortened in the same way.
         let shown = [LinearUser { id: "u4", name: " ", display_name: "${whole}b" }]
-        assert name_people(shown, [], [whole.clone()]).get("u4")? == "$cut 2"
+        assert name_people(shown, [], [whole.clone()], []).get("u4")? == "$cut 2"
     }
 }
 

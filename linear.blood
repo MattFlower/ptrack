@@ -643,6 +643,14 @@ priv fn other_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
     sql.column<str>(sql"SELECT u.name FROM users u LEFT JOIN import_assigned p ON p.user_id = u.id AND u.name = p.name WHERE p.user_id IS NULL") catch { e => fail storage(e) }
 }
 
+/// Names of the people in ptrack that are refused now, because they have a "(via" in them.
+priv fn marked_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
+    let names = sql.column<str>(sql"SELECT name FROM users") catch { e => fail storage(e) }
+    let out: Vec<str> = []
+    for name in names { if has_via(name) { out.push(name.clone()) } }
+    out
+}
+
 /// `name` as a person in ptrack can have it: "Sam (via Slack)" becomes "Sam via Slack".
 priv fn without_via(name: str) -> str {
     let out = name.clone()
@@ -670,8 +678,8 @@ priv fn full_name(u: LinearUser) -> str {
     "Unnamed"
 }
 
-/// The name that somebody has in Linear, as ptrack can store it.
-priv fn linear_name(u: LinearUser) -> str { without_via(tidy(full_name(u), MAX_NAME, "Unnamed")) }
+/// The name that somebody has in Linear, as short as ptrack needs it. It can still have a "(via" in it.
+priv fn linear_name(u: LinearUser) -> str { tidy(full_name(u), MAX_NAME, "Unnamed") }
 
 /// Whether ptrack can only store a part of somebody's name, which can be all of another person's.
 priv fn is_shortened(u: LinearUser) -> bool { full_name(u).len() > MAX_NAME }
@@ -680,42 +688,59 @@ priv fn is_shortened(u: LinearUser) -> bool { full_name(u).len() > MAX_NAME }
 /// Two people can share a name in Linear but not in ptrack, so the first one keeps it and the others
 /// get one that nobody has in Linear, nor any of the `others` who are in ptrack already. Somebody who
 /// really has the name of one of those is the same person. A name that had to be shortened isn't
-/// really theirs, so it counts as made up.
-priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str]) -> Map<str, str> {
+/// really theirs, so it counts as made up. So does one without its "(via", unless it is in `marked`:
+/// the names in ptrack that have it, from before it was refused.
+priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str], marked: [str]) -> Map<str, str> {
     let people: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
+    let kept: Set<str> = Set.new()
+    for name in marked { kept.insert(std.text.ascii_lower_str(name)) }
+    // Those in `known` whose name is refused now. They may be added to ptrack's list of people yet.
+    let refused: Vec<KnownPerson> = []
+    let waiting: Set<str> = Set.new()
     for k in known {
-        // Somebody who isn't in ptrack's list of people yet may be added to it under this name.
-        let name = if k.user_id is .Some(_) { k.name.clone() } else { without_via(k.name) }
+        if k.user_id is .None && has_via(k.name) && !kept.contains(std.text.ascii_lower_str(k.name)) {
+            refused.push(k.clone())
+            waiting.insert(k.source.clone())
+            continue
+        }
         // Older imports could make one person in ptrack out of two in Linear, who then stay together.
-        if taken.insert(std.text.ascii_lower_str(name)) || k.user_id is .Some(_) { people.insert(k.source.clone(), name) }
+        if taken.insert(std.text.ascii_lower_str(k.name)) || k.user_id is .Some(_) { people.insert(k.source.clone(), k.name.clone()) }
     }
     for u in users {
-        if people.contains(u.id) || is_shortened(u) { continue }
+        if people.contains(u.id) || waiting.contains(u.id) || is_shortened(u) { continue }
         let name = linear_name(u)
+        if has_via(name) && !kept.contains(std.text.ascii_lower_str(name)) { continue }
         if taken.insert(std.text.ascii_lower_str(name)) { people.insert(u.id.clone(), name) }
     }
     // From here on names are made up.
     for name in others { taken.insert(std.text.ascii_lower_str(name)) }
+    for k in refused { people.insert(k.source.clone(), free_name(k.name, k.name, mut taken)) }
     for u in users {
         if people.contains(u.id) { continue }
-        let base = if is_shortened(u) { full_name(u) } else { "${u.name} (${u.display_name})" }
-        let name = without_via(tidy(base, MAX_NAME, u.display_name))
-        let tries: i64 = 1
-        while !taken.insert(std.text.ascii_lower_str(name)) {
-            tries += 1
-            let ending = " $tries"
-            name = "${without_via(tidy(base, MAX_NAME - ending.len(), u.display_name))}$ending"
-        }
-        people.insert(u.id.clone(), name)
+        let name = full_name(u)
+        let base = if is_shortened(u) || (has_via(name) && !taken.contains(std.text.ascii_lower_str(name))) { name } else { "${u.name} (${u.display_name})" }
+        people.insert(u.id.clone(), free_name(base, u.display_name, mut taken))
     }
     people
 }
 
+/// `base` as a person in ptrack can have it, with a number if somebody in `taken` has that already.
+priv fn free_name(base: str, fallback: str, mut taken: Set<str>) -> str {
+    let name = without_via(tidy(base, MAX_NAME, fallback))
+    let tries: i64 = 1
+    while !taken.insert(std.text.ascii_lower_str(name)) {
+        tries += 1
+        let ending = " $tries"
+        name = "${without_via(tidy(base, MAX_NAME - ending.len(), fallback))}$ending"
+    }
+    name
+}
+
 /// Who this run found in ptrack by name alone, among those an earlier import assigned something to,
-/// although the name doesn't tell who they are: the import made it up or shortened it, or several
-/// people in Linear have it. The one it belonged to may have left Linear, or been renamed since.
-/// `earlier` is who was known before this run.
+/// although the name doesn't tell who they are: the import made it up, shortened it or took a "(via"
+/// out of it, or several people in Linear have it. The one it belonged to may have left Linear, or been
+/// renamed since. `earlier` is who was known before this run.
 priv fn guesses_in(users: [LinearUser], earlier: [KnownPerson], people: Map<str, str>) -> Vec<str> needs { sql.Db } fails { Error } {
     let known: Set<str> = Set.new()
     for k in earlier { known.insert(k.source.clone()) }
@@ -783,7 +808,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
     let out = ImportSummary { images: copies.len() }
     recall_people_in(data.issues)?
     let earlier = known_people_in()?
-    let people = name_people(data.users, earlier, other_people_in()?)
+    let people = name_people(data.users, earlier, other_people_in()?, marked_people_in()?)
     let projects: Map<str, LinearProject> = Map.new()
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()
