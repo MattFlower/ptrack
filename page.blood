@@ -376,6 +376,8 @@ function toast(text) {
   toastTimer = setTimeout(() => { $('toast').hidden = true; document.body.append($('toast')) }, 4000)
 }
 
+const MIN_I64 = -9223372036854775808n, MAX_I64 = 9223372036854775807n
+
 async function api(method, path, body) {
   // Whoever is signed in now would be the one who sent it. If that is somebody else, it is never sent.
   while (unsure && path !== 'revision' && !(method === 'GET' && path === 'session')) await unsure
@@ -390,6 +392,11 @@ async function api(method, path, body) {
   // The session ran out, or was ended somewhere else.
   if (res.status === 401 && ws && path !== 'password') { location.reload(); throw new Error('Sign in again.') }
   if (!res.ok) throw Object.assign(new Error(data?.error || 'Something went wrong.'), { status: res.status })
+  const raw = res.headers?.get('Ptrack-Revision')?.trim()
+  if (raw && /^-?\d+$/.test(raw) && data && typeof data === 'object' && !Array.isArray(data) && !('revision' in data)) {
+    const rev = BigInt(raw)
+    if (rev >= MIN_I64 && rev <= MAX_I64) data.revision = rev
+  }
   return data
 }
 
@@ -451,6 +458,16 @@ async function act(work) {
   try { await work(); await refresh(); return true } catch (e) { toast(e.message); await refresh().catch(() => {}); while (pressed) await pressed; return false }
 }
 
+/**
+ * Whether an answer from server `rev` (requested at `asked`) is newer than what is shown (`curRev`,
+ * `curAsked`, `curOverlap`). A higher server revision always wins, and a `complete` snapshot at the same
+ * revision replaces a `curPartial` optimistic title update; a request started after the current value was
+ * installed may lower the revision (e.g. after a restore).
+ */
+const isNewer = (rev, asked, curRev, curAsked, curOverlap, curPartial = false, complete = true) =>
+  (rev !== undefined && curRev !== undefined && (rev > curRev || (complete && curPartial && rev === curRev)))
+  || (asked > curAsked && (rev === undefined || curRev === undefined || rev > curRev || (rev === curRev && (complete || curPartial)) || (complete && asked > curOverlap)))
+
 let wsAsked = 0, wsShown = 0, wsOverlap = 0
 async function refresh() {
   const seen = ++wsAsked
@@ -473,15 +490,17 @@ async function refresh() {
     let now, gone = false
     try { now = await api('GET', 'issues/' + id) } catch (e) { gone = e.status === 404 }
     while (pressed) await pressed
-    // Meanwhile it may have been closed, or another issue opened. If what shows was asked for later than
-    // this, by opening it again or by another refresh, then this answer is out of date.
-    if (detail && detail.issue.identifier === id && detail.asked < asked) {
+    // Meanwhile it may have been closed, or another issue opened. If what shows is already newer by
+    // revision or request order, then this answer is out of date.
+    if (detail && detail.issue.identifier === id && (now ? isNewer(now.revision, asked, detail.revision, detail.asked, detail.overlap, detail.partial) : detail.asked < asked)) {
       // It was already being opened again when this was asked, so only a new answer can be relied on.
       if (detail.opened !== opened) return refresh()
       if (now) {
         const saved = titled.get(issueKey(now.issue))
-        if (saved && asked > saved.at) titled.delete(issueKey(now.issue))
-        detail = { ...now, asked, opened, failed: detail.failed }
+        if (saved && (asked > saved.at || (now.revision !== undefined && saved.revision !== undefined && now.revision >= saved.revision))) {
+          titled.delete(issueKey(now.issue))
+        }
+        detail = { ...now, asked: Math.max(detail.asked, asked), overlap: asks, opened, failed: detail.failed }
       }
       // Only a deleted issue closes. Any other failure may be over soon.
       else if (!gone) detail.failed = Math.max(detail.failed, asked)
@@ -1329,12 +1348,14 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
     return
   }
   const saved = titled.get(issueKey(loaded.issue))
-  const stale = !!saved && asked < saved.at
+  const stale = !!saved && asked < saved.at && (loaded.revision === undefined || saved.revision === undefined || loaded.revision < saved.revision)
   if (saved && !stale) titled.delete(issueKey(loaded.issue))
-  if (stale) { loaded.issue.title = saved.title; asked = saved.at }
+  if (stale) { loaded.issue.title = saved.title; loaded.revision = saved.revision; asked = saved.at }
   const again = detail && detail.issue.identifier === loaded.issue.identifier
-  // If a refresh that was asked later already shows this issue, then this answer is out of date.
-  if (!again || detail.asked < asked) detail = { ...loaded, asked, opened: mine, failed: again ? detail.failed : 0 }
+  // If a refresh that is already newer shows this issue, then this answer is out of date.
+  if (!again || isNewer(loaded.revision, asked, detail.revision, detail.asked, detail.overlap, detail.partial, !stale)) {
+    detail = { ...loaded, asked: again ? Math.max(detail.asked, asked) : asked, overlap: asks, partial: stale, opened: mine, failed: again ? detail.failed : 0 }
+  }
   if (!selected.size) { cursor = detail.issue.identifier; anchor = cursor }
   if (push && location.pathname !== '/issue/' + detail.issue.identifier) history.pushState({ at: pathOf(place) }, '', '/issue/' + detail.issue.identifier)
   render(); $('panel').scrollTop = 0
@@ -1524,42 +1545,60 @@ function titleBox(i) {
       if (!draft.busy && !draft.next && draft.text.trim() === draft.known && mine.title === draft) delete mine.title
     }
   }
-  if (mine.title && (!mine.title.asked || detail.asked > mine.title.asked)) {
+  if (mine.title && (!mine.title.asked || isNewer(detail.revision, detail.asked, mine.title.revision, mine.title.asked, mine.title.overlap))) {
     mine.title.known = i.title
+    mine.title.revision = detail.revision
+    mine.title.asked = Math.max(mine.title.asked || 0, detail.asked)
+    mine.title.overlap = detail.overlap
     // The server can have saved a title even though its answer never came.
     if (!mine.title.busy) sync(mine.title)
   }
   const updateNote = () => boxOf(mine, 'title')?.nextSibling.update()
-  // Updates what the panel knows about this title and advances `detail.asked`, so a detail GET started before
-  // this change can't redraw the old title over it. `detail.failed` stays ahead until a newer refresh finishes.
-  const remember = (draft, title) => {
+  // Updates what the panel knows about this title from the server revision it landed at, so an older detail
+  // GET can't redraw the old title over it while a GET carrying a newer revision still wins. `detail.failed`
+  // stays ahead until a newer refresh finishes.
+  const remember = (draft, title, rev) => {
     const at = ++asks
-    draft.from = draft.known = title
-    draft.asked = at
-    titled.set(issueKey(i), { title, at })
-    if (drafts === mine && detail?.issue.identifier === i.identifier) {
+    const cur = titled.get(issueKey(i))
+    const openSame = drafts === mine && detail?.issue.identifier === i.identifier
+    const higherDetail = openSame && rev !== undefined && detail.revision !== undefined && detail.revision > rev
+    const haveDetail = higherDetail || (openSame && !detail.partial && rev !== undefined && detail.revision === rev)
+    if (!haveDetail && (!cur || rev === undefined || cur.revision === undefined || rev >= cur.revision)) {
+      titled.set(issueKey(i), { title, revision: rev, at })
+    }
+    if (!higherDetail && (rev === undefined || draft.revision === undefined || rev >= draft.revision)) {
+      draft.from = draft.known = title
+      draft.revision = rev
+      draft.asked = Math.max(draft.asked || 0, at)
+      draft.overlap = asks
+    }
+    if (openSame && !haveDetail) {
       detail.issue.title = title
-      detail.asked = at
+      detail.revision = rev
+      detail.partial = true
+      detail.asked = Math.max(detail.asked, at)
+      detail.overlap = asks
       detail.failed = ++asks
     }
   }
   const sendTitle = async (draft, title, again, known) => {
     const send = async (from) => {
-      try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }) } catch (e) {
+      try { return await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }) } catch (e) {
         if (!e.status || e.status >= 500) (draft.tried ??= new Set()).add(title)
         throw e
       }
     }
     try {
-      await send(again ? known : undefined)
+      return await send(again ? known : undefined)
     } catch (e) {
       // A previous save whose answer got lost may have succeeded, so check before treating 409 as somebody else's change.
       if (e.status !== 409 || !again || !draft.tried?.size) throw e
-      const now = (await api('GET', 'issues/' + i.identifier)).issue.title
+      const loaded = await api('GET', 'issues/' + i.identifier)
+      const now = loaded.issue.title
       if (!draft.tried.has(now)) throw e
-      remember(draft, now)
-      if (now === title) return
-      await send(now)
+      remember(draft, now, loaded.revision)
+      if (now === title) return loaded
+      return await send(now)
     }
   }
   // Saves each committed title in order. One that couldn't be saved can be old by now, so it only replaces
@@ -1587,8 +1626,9 @@ function titleBox(i) {
           break
         }
         draft.sent = { title, raw }
+        let saved
         try {
-          await sendTitle(draft, title, again, known)
+          saved = await sendTitle(draft, title, again, known)
         } catch (e) {
           draft.failed = true
           // Somebody else changed the title, or the issue can't be saved to, so stop here instead of sending over it.
@@ -1601,7 +1641,7 @@ function titleBox(i) {
         draft.failed = false
         draft.tried = null
         // Shows until the issue is loaded again, or for longer if that fails.
-        remember(draft, title)
+        remember(draft, title, saved?.revision)
         needRefresh = true
         error = null
         if (!draft.next && draft.text === draft.sent.raw && mine.title === draft) delete mine.title
@@ -1646,7 +1686,7 @@ function titleBox(i) {
   }
   const cancel = () => { reset(); box.blur() }
   const box = h('textarea.title', { rows: 1, 'data-field': 'title', 'aria-label': 'Title', value: mine.title?.text ?? i.title,
-    oninput: () => { (mine.title ??= { from: i.title, known: i.title }).text = box.value; grow(box) },
+    oninput: () => { (mine.title ??= { from: i.title, known: i.title, revision: detail.revision, overlap: detail.overlap }).text = box.value; grow(box) },
     // Going to the buttons under it doesn't save it, or Cancel would come too late. Redrawing the panel
     // replaces this box and fires `blur` in Chrome before it leaves the page. Leaving an issue through
     // navigation saves a focused title first, so turning the panel off afterwards must not save again.

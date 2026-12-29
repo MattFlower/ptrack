@@ -236,7 +236,13 @@ test "the web API creates, edits, comments on and deletes an issue" {
             assert send(me, .Get, "/", "").status == 200
             assert send(me, .Get, "/issue/PT-1", "").status == 200
             assert send(me, .Post, "/api/issues", r#"{"title":"From the web"}"#).status == 201
-            assert send(me, .Patch, "/api/issues/PT-1", r#"{"status":"in_progress"}"#).json<Issue>()?.status == "in_progress"
+            let before_rev = revision()?
+            let got = send(me, .Get, "/api/issues/PT-1", "")
+            assert got.status == 200 && (got.header("ptrack-revision") ?? "") == "$before_rev"
+            let edited = send(me, .Patch, "/api/issues/PT-1", r#"{"status":"in_progress"}"#)
+            let after_rev = revision()?
+            assert after_rev == before_rev + 1 && (edited.header("ptrack-revision") ?? "") == "$after_rev"
+            assert edited.json<Issue>()?.status == "in_progress"
             assert send(me, .Post, "/api/issues/PT-1/comments", r#"{"body":"On it"}"#).json<Comment>()?.author == "ada"
             assert send(me, .Post, "/api/users", r#"{"name":"Grace"}"#).status == 201
             assert send(me, .Get, "/api/workspace", "").json<Workspace>()?.users.len() == 2
