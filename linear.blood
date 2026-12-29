@@ -224,6 +224,8 @@ pub struct ImportSummary {
     /// People from earlier imports who were found by a name that may be somebody else's, each with
     /// who the import took them to be.
     pub guessed: Vec<str> = []
+    /// New descriptions and comments that are longer than ptrack saves.
+    pub long: Vec<str> = []
 }
 
 /// Finds the status with the same name as Linear's, or adds it. Triage is the same thing in both,
@@ -394,12 +396,39 @@ priv fn rewrite_texts_in(copies: Map<str, str>) needs { sql.Db } fails { Error }
     }
 }
 
+/// Says which descriptions and comments are longer than ptrack saves, each with its issue's id. They
+/// are kept whole, because cutting them off would lose text.
+priv fn long_texts_in() -> Vec<TextRow> needs { sql.Db } fails { Error } {
+    let max = MAX_BODY.to_i64()
+    // As bytes, which is what the limit counts.
+    sql"SELECT i.id, t.key || '-' || i.number || ': the description' AS text FROM issues i JOIN teams t ON t.id = i.team_id WHERE length(CAST(i.description AS BLOB)) > $max UNION ALL SELECT i.id, t.key || '-' || i.number || ': a comment by ' || c.author AS text FROM comments c JOIN issues i ON i.id = c.issue_id JOIN teams t ON t.id = i.team_id WHERE length(CAST(c.body AS BLOB)) > $max".query_as<TextRow>() catch { e => fail storage(e) }
+}
+
 /// Linear ids of issues made by earlier runs, with their ptrack ids.
 priv fn imported_in() -> Map<str, i64> needs { sql.Db } fails { Error } {
     let out: Map<str, i64> = Map.new()
     let rows = sql"SELECT source, issue_id FROM imports".query_as<ImportRow>() catch { e => fail storage(e) }
     for r in rows { out.insert(r.source.clone(), r.issue_id) }
     out
+}
+
+/// Splits Linear's attachments into the lines that go into issue descriptions, by the Linear id of
+/// their issue, and the links that stay attachments. Files kept at Linear go into the text, where
+/// images are copied, and so does anything else that can't be a link.
+priv fn sort_attachments(attachments: [LinearAttachment]) -> (Map<str, str>, Vec<LinearAttachment>) {
+    let attached: Map<str, str> = Map.new()
+    let links: Vec<LinearAttachment> = []
+    for given in attachments {
+        let a = given.clone()
+        a.url = plain_address(given.url)
+        let web = a.url.starts_with("https://") || a.url.starts_with("http://")
+        if web && a.url.len() <= MAX_URL && !a.url.starts_with(LINEAR_FILES) { links.push(a); continue }
+        let list = attached.get_cloned(a.issue.id) ?? ""
+        let address = if web { link_address(a.url) } else { a.url.clone() }
+        list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})\n")
+        attached.insert(a.issue.id.clone(), list)
+    }
+    (attached, links)
 }
 
 /// Copies the images that the import needs and says which ptrack image each address became. This
@@ -409,10 +438,12 @@ priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, dry_run: bool
     let known = imported_in()?
     let fresh: Set<str> = Set.new()
     let files: Vec<str> = []
+    let (attached, _) = sort_attachments(data.attachments)
     for i in data.issues {
         if !teams.contains(i.team.id) || i.trashed == .Some(true) || known.contains(i.id) { continue }
         fresh.insert(i.id.clone())
         find_files(i.description ?? "", mut files)
+        find_files(attached.get_cloned(i.id) ?? "", mut files)
     }
     for c in data.comments { if c.issue is .Some(issue) && fresh.contains(issue.id) { find_files(c.body, mut files) } }
     for comments in [false, true] { for row in linear_texts_in(comments)? { find_files(row.text, mut files) } }
@@ -427,7 +458,8 @@ priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, dry_run: bool
             let bytes = LinearApi.download(file)?
             if !dry_run { add_image(bytes, .Some(file.clone()))? }
             else if image_type(bytes) is .None { fail invalid("It isn't an image ptrack can show.") }
-            else { "0" }
+            // As long as a real id, so that a dry run finds the same texts too long.
+            else { "0".repeat(32) }
         }
         match copied {
             .Ok(id) => { out.insert(file, id) }
@@ -698,25 +730,15 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()
     for l in data.labels { labels.insert(l.id.clone(), l.clone()) }
-    // Files kept at Linear go into the text, where images are copied. Everything else is a link.
-    let attached: Map<str, str> = Map.new()
-    let links: Vec<LinearAttachment> = []
-    for given in data.attachments {
-        let a = given.clone()
-        a.url = plain_address(given.url)
-        let web = a.url.starts_with("https://") || a.url.starts_with("http://")
-        if web && a.url.len() <= MAX_URL && !a.url.starts_with("https://uploads.linear.app/") { links.push(a); continue }
-        let list = attached.get_cloned(a.issue.id) ?? ""
-        let address = if web { link_address(a.url) } else { a.url.clone() }
-        list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})\n")
-        attached.insert(a.issue.id.clone(), list)
-    }
+    let (attached, links) = sort_attachments(data.attachments)
 
     // Linear id to ptrack id, for issues made now and by earlier runs.
     let known = imported_in()?
     let last_team = sql"SELECT COALESCE(MAX(id), 0) FROM teams".scalar<i64>() catch { e => fail storage(e) }
     let fresh: Set<str> = Set.new()
     let clashes: Vec<str> = []
+    // The ptrack ids of the new issues.
+    let made: Set<i64> = Set.new()
     // Each new issue that has a parent, with its identifier and the parent's Linear id.
     let parents: Vec<(i64, str, str)> = []
 
@@ -746,6 +768,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         run_in(sql"INSERT INTO imports(source, issue_id) VALUES($source, $id)")?
         known.insert(i.id.clone(), id)
         fresh.insert(i.id.clone())
+        made.insert(id)
         if i.parent is .Some(p) { parents.push((id, "${team.key}-$number", p.id.clone())) }
         out.issues += 1
     }
@@ -811,6 +834,8 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     }
     // This comes last, when every issue that a text may mention exists.
     rewrite_texts_in(copies)?
+    // Rewriting changes how long a text is, so they are measured after it.
+    for t in long_texts_in()? { if made.contains(t.id) { out.long.push(t.text.clone()) } }
     run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?
     // Only now is it known whom the import had a use for.
     out.guessed = guesses_in(data.users, earlier, people)?
@@ -878,6 +903,8 @@ pub fn ImportSummary.report(s: ImportSummary, dry_run: bool) -> str {
     if !s.joined.is_empty() { out.push("  everyone becomes a member of: ${join(s.joined) ?? ""}\n") }
     if !s.kinds.is_empty() { out.push("These statuses are of another kind in ptrack:\n") }
     for line in s.kinds { out.push("  $line\n") }
+    if !s.long.is_empty() { out.push("These texts are longer than $MAX_BODY bytes. An import keeps them whole, but ptrack can't save a change to one unless it makes the text that short:\n") }
+    for line in s.long { out.push("  $line\n") }
     if !s.left.is_empty() { out.push("These files stay in Linear, so save them yourself before you close your account:\n") }
     for line in s.left { out.push("  $line\n") }
     // This comes last, where it is seen.
