@@ -244,26 +244,26 @@ priv fn ensure_status_in(state: LinearState, mut out: ImportSummary) -> str need
     }
     let theirs = tidy(state.name, MAX_NAME, kind)
     let all = list_statuses()?
-    // An earlier import could have stored this status with bidi controls intact. Reuse it so later
-    // imports don't split one Linear status across two local statuses.
-    let earlier = tidy_earlier(state.name, MAX_NAME, kind)
-    if has_control(earlier) {
-        let old_base = if status_key(earlier).is_empty() { kind.clone() } else { earlier.clone() }
-        let old_namesake = status_named(all, old_base)
-        let found = old_namesake.clone()
-        let tries: i64 = 0
-        while found is .Some(s) && (s.kind == "triage" || finishes(s.kind) != finishes(kind)) {
-            tries += 1
-            let ending = if tries == 1 { " $kind" } else { " $kind $tries" }
-            found = status_named(all, "${tidy_earlier(old_base, MAX_NAME - ending.len(), kind)}$ending")
-        }
-        if found is .Some(used) {
-            if old_namesake is .Some(s) && s.kind != kind {
-                let result = if used.id == s.id { "Its issues count as ${s.kind}." } else { "Its issues get \"${tidy(used.name, MAX_NAME, kind)}\" instead." }
-                let line = spaced("\"$theirs\" is ${state.kind} in Linear and ${s.kind} in ptrack. $result")
-                if !out.kinds.contains(line) { out.kinds.push(line) }
+    if has_bidi(state.name) {
+        let earlier = tidy_earlier(state.name, MAX_NAME, kind)
+        if has_bidi(earlier) {
+            let old_base = if status_key(earlier).is_empty() { kind.clone() } else { earlier.clone() }
+            let old_namesake = cleaned_status_in(all, status_key(old_base))?
+            let found = old_namesake.clone()
+            let tries: i64 = 0
+            while found is .Some(s) && (s.kind == "triage" || finishes(s.kind) != finishes(kind)) {
+                tries += 1
+                let ending = if tries == 1 { " $kind" } else { " $kind $tries" }
+                found = cleaned_status_in(all, status_key("${tidy_earlier(old_base, MAX_NAME - ending.len(), kind)}$ending"))?
             }
-            return used.key.clone()
+            if found is .Some(used) {
+                if old_namesake is .Some(s) && s.kind != kind {
+                    let result = if used.id == s.id { "Its issues count as ${s.kind}." } else { "Its issues get \"${used.name}\" instead." }
+                    let line = spaced("\"$theirs\" is ${state.kind} in Linear and ${s.kind} in ptrack. $result")
+                    if !out.kinds.contains(line) { out.kinds.push(line) }
+                }
+                return used.key.clone()
+            }
         }
     }
     let base = if status_key(theirs).is_empty() { kind.clone() } else { theirs.clone() }
@@ -293,6 +293,15 @@ priv fn ensure_status_in(state: LinearState, mut out: ImportSummary) -> str need
 priv fn status_named(all: [Status], name: str) -> Option<Status> {
     let key = status_key(name)
     for s in all { if s.key == key { return .Some(s.clone()) } }
+    .None
+}
+
+/// The cleaned status that a migrated bidi status key became, if it still exists.
+priv fn cleaned_status_in(all: [Status], old_key: str) -> Option<Status> needs { sql.Db } fails { Error } {
+    let key = fingerprint(old_key)
+    let target = sql"SELECT target_id FROM import_cleaned WHERE kind = 'status' AND source = $key".scalar_opt<i64>() catch { e => fail storage(e) }
+    let .Some(id) = target else { return .None }
+    for s in all { if s.id == id { return .Some(s.clone()) } }
     .None
 }
 
@@ -557,7 +566,7 @@ priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, attached: Map
         }
         match copied {
             .Ok(id) => { out.insert(file, id) }
-            .Err(e) => left.push("$file: ${e.message()}"),
+            .Err(e) => left.push("${plain_address(file)}: ${spaced(e.message()).trim()}"),
         }
     }
     out
@@ -639,12 +648,13 @@ priv fn is_wide_space(c: u32) -> bool {
 priv fn ensure_named_in(kind: NamedKind, name: str, color: Option<str>) -> i64 needs { sql.Db } fails { Error } {
     let table = kind.table()
     let label = tidy(name, MAX_NAME, "Unnamed")
-    if kind != .User {
-        // An earlier import could have stored this project or label with bidi controls intact.
+    if kind != .User && has_bidi(name) {
         let earlier = tidy_earlier(name, MAX_NAME, "Unnamed")
-        if has_control(earlier) {
-            let old = sql"SELECT id FROM ${sql.ident(table)} WHERE name = $earlier".scalar_opt<i64>() catch { e => fail storage(e) }
-            if old is .Some(id) { return id }
+        if has_bidi(earlier) {
+            let tag = if kind == .Project { "project" } else { "label" }
+            let key = fingerprint(std.text.ascii_lower_str(earlier))
+            let migrated = sql"SELECT t.id FROM import_cleaned c JOIN ${sql.ident(table)} t ON t.id = c.target_id WHERE c.kind = $tag AND c.source = $key".scalar_opt<i64>() catch { e => fail storage(e) }
+            if migrated is .Some(id) { return id }
         }
     }
     let found = sql"SELECT id FROM ${sql.ident(table)} WHERE name = $label".scalar_opt<i64>() catch { e => fail storage(e) }
@@ -687,7 +697,7 @@ priv fn wanted_teams(data: LinearData, only: [str]) -> Map<str, LinearTeam> fail
         teams.insert(t.id.clone(), t.clone())
     }
     for key in only {
-        if !data.teams.any({ t => t.key == std.text.ascii_upper_str(key) }) { fail not_found("Linear has no team with the key \"$key\" that this API key can see.") }
+        if !data.teams.any({ t => t.key == std.text.ascii_upper_str(key) }) { fail not_found("Linear has no team with the key \"${tidy(key, MAX_NAME, "")}\" that this API key can see.") }
     }
     teams
 }
@@ -730,12 +740,11 @@ priv fn other_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
     sql.column<str>(sql"SELECT u.name FROM users u LEFT JOIN import_assigned p ON p.user_id = u.id AND u.name = p.name WHERE p.user_id IS NULL") catch { e => fail storage(e) }
 }
 
-/// Names of the people in ptrack that are refused now, because they have a "(via" or control
-/// character in them.
+/// Names of the people in ptrack that are refused now, because they have a "(via" in them.
 priv fn marked_people_in() -> Vec<str> needs { sql.Db } fails { Error } {
     let names = sql.column<str>(sql"SELECT name FROM users") catch { e => fail storage(e) }
     let out: Vec<str> = []
-    for name in names { if has_via(name) || has_control(name) { out.push(name.clone()) } }
+    for name in names { if has_via(name) { out.push(name.clone()) } }
     out
 }
 
@@ -772,12 +781,19 @@ priv fn linear_name(u: LinearUser) -> str { tidy(full_name(u), MAX_NAME, "Unname
 /// Whether ptrack can only store a part of somebody's name, which can be all of another person's.
 priv fn is_shortened(u: LinearUser) -> bool { full_name(u).len() > MAX_NAME }
 
+/// Whether somebody's name in Linear had bidi controls removed, so the cleaned name isn't really
+/// theirs and must not claim another person's name in ptrack.
+priv fn had_bidi(u: LinearUser) -> bool {
+    if !spaced(u.name).trim().is_empty() { return has_bidi(u.name) }
+    has_bidi(u.name) || has_bidi(u.display_name)
+}
+
 /// The name each person gets in ptrack, by their Linear id. Those in `known` keep the one they have.
 /// Two people can share a name in Linear but not in ptrack, so the first one keeps it and the others
 /// get one that nobody has in Linear, nor any of the `others` who are in ptrack already. Somebody who
-/// really has the name of one of those is the same person. A name that had to be shortened isn't
-/// really theirs, so it counts as made up. So does one without its "(via", unless it is in `marked`:
-/// the names in ptrack that have it, from before it was refused.
+/// really has the name of one of those is the same person. A name that had to be shortened or had bidi
+/// controls removed isn't really theirs, so it counts as made up. So does one without its "(via",
+/// unless it is in `marked`: the names in ptrack that have it, from before it was refused.
 priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str], marked: [str]) -> Map<str, str> {
     let people: Map<str, str> = Map.new()
     let taken: Set<str> = Set.new()
@@ -796,7 +812,7 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str], ma
         if taken.insert(std.text.ascii_lower_str(k.name)) || k.user_id is .Some(_) { people.insert(k.source.clone(), k.name.clone()) }
     }
     for u in users {
-        if people.contains(u.id) || waiting.contains(u.id) || is_shortened(u) { continue }
+        if people.contains(u.id) || waiting.contains(u.id) || is_shortened(u) || had_bidi(u) { continue }
         let name = linear_name(u)
         if has_via(name) && !kept.contains(std.text.ascii_lower_str(name)) { continue }
         if taken.insert(std.text.ascii_lower_str(name)) { people.insert(u.id.clone(), name) }
@@ -807,7 +823,7 @@ priv fn name_people(users: [LinearUser], known: [KnownPerson], others: [str], ma
     for u in users {
         if people.contains(u.id) { continue }
         let name = full_name(u)
-        let base = if is_shortened(u) || (has_via(name) && !taken.contains(std.text.ascii_lower_str(name))) { name } else { "${u.name} (${u.display_name})" }
+        let base = if is_shortened(u) || had_bidi(u) || (has_via(name) && !taken.contains(std.text.ascii_lower_str(name))) { name } else { "${u.name} (${u.display_name})" }
         people.insert(u.id.clone(), free_name(base, u.display_name, mut taken))
     }
     people
@@ -848,7 +864,7 @@ priv fn guesses_in(users: [LinearUser], earlier: [KnownPerson], people: Map<str,
         if known.contains(u.id) { continue }
         let .Some(given) = people.get_cloned(u.id) else { continue }
         let real = linear_name(u)
-        if std.text.ascii_lower_str(given) == std.text.ascii_lower_str(real) && !shared.contains(std.text.ascii_lower_str(real)) && !is_shortened(u) && !renamed.contains(u.id) { continue }
+        if std.text.ascii_lower_str(given) == std.text.ascii_lower_str(real) && !shared.contains(std.text.ascii_lower_str(real)) && !is_shortened(u) && !had_bidi(u) && !renamed.contains(u.id) { continue }
         let source = u.id.clone()
         let found = sql"SELECT u.name FROM import_people p JOIN import_assigned a ON a.user_id = p.user_id JOIN users u ON u.id = a.user_id AND u.name = a.name WHERE p.source = $source".scalar_opt<str>() catch { e => fail storage(e) }
         if found is .Some(name) { out.push("$name in ptrack is taken to be $real (display name ${tidy(u.display_name, MAX_NAME, "Unnamed")}) in Linear") }
@@ -921,10 +937,10 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
         let .Some(team) = teams.get_cloned(i.team.id) else { continue }
         if i.trashed == .Some(true) { out.deleted += 1; continue }
         if known.contains(i.id) { out.already += 1; continue }
-        let team_id = ensure_team_in(team)?
+        let (team_id, team_key) = ensure_team_in(team)?
         let number = i.number.to_i64()
         let used = sql"SELECT count(*) FROM issues WHERE team_id = $team_id AND number = $number".scalar<i64>() catch { e => fail storage(e) }
-        if used > 0 { clashes.push("${team.key}-$number"); continue }
+        if used > 0 { clashes.push("$team_key-$number"); continue }
 
         let status = ensure_status_in(i.state, mut out)?
         if i.state.kind == "triage" { run_in(sql"UPDATE teams SET triage = 1 WHERE id = $team_id")? }
@@ -944,7 +960,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
         known.insert(i.id.clone(), id)
         fresh.insert(i.id.clone())
         made.insert(id)
-        if i.parent is .Some(p) { parents.push((id, "${team.key}-$number", p.id.clone())) }
+        if i.parent is .Some(p) { parents.push((id, "$team_key-$number", p.id.clone())) }
         out.issues += 1
     }
     if !clashes.is_empty() {
@@ -1002,10 +1018,25 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
     let waiting = sql"SELECT DISTINCT t.id, t.key, t.uid FROM imports m JOIN issues i ON i.id = m.issue_id JOIN teams t ON t.id = i.team_id WHERE i.status = $triage ORDER BY t.id".query_as<ImportTeamRow>() catch { e => fail storage(e) }
     for t in waiting {
         // A team that an import added has its id at Linear, where its key may have changed.
-        if !data.teams.any({ l => teams.contains(l.id) && (l.key == t.key || l.id.lower() == t.uid) }) { continue }
+        let matched: Option<LinearTeam> = .None
+        for l in data.teams {
+            if teams.contains(l.id) && (l.key == t.key || l.id.lower() == t.uid) { matched = .Some(l.clone()); break }
+        }
+        let .Some(found) = matched else { continue }
         let team = t.id
         let members = sql"SELECT count(*) FROM team_members WHERE team_id = $team".scalar<i64>() catch { e => fail storage(e) }
-        if members == 0 { add_everyone_in(t, mut out)? }
+        if members == 0 {
+            let shown = t.clone()
+            if has_control(shown.key) {
+                let key = found.key.clone()
+                let taken = sql"SELECT count(*) FROM teams WHERE key = $key AND id <> $team".scalar<i64>() catch { e => fail storage(e) }
+                if taken == 0 {
+                    run_in(sql"UPDATE teams SET key = $key WHERE id = $team")?
+                    shown.key = key
+                }
+            }
+            add_everyone_in(shown, mut out)?
+        }
     }
     // This comes last, when every issue that a text may mention exists.
     rewrite_texts_in(copies)?
@@ -1028,17 +1059,43 @@ priv struct ImportTeamRow { id: i64, key: str, uid: str }
 priv fn add_everyone_in(team: ImportTeamRow, mut out: ImportSummary) needs { sql.Db } fails { Error } {
     let id = team.id
     let count = sql"INSERT INTO team_members(team_id, user_id) SELECT $id, id FROM users".exec() catch { e => fail storage(e) }
-    if count > 0 { out.joined.push(team.key.clone()) }
+    if count > 0 { out.joined.push(spaced(team.key).trim()) }
 }
 
-priv fn ensure_team_in(team: LinearTeam) -> i64 needs { sql.Db } fails { Error } {
-    let key = team.key.clone()
-    let found = sql"SELECT id FROM teams WHERE key = $key".scalar_opt<i64>() catch { e => fail storage(e) }
-    if found is .Some(id) { return id }
-    let name = tidy(team.name, MAX_NAME, key)
+@derive(sql.Row)
+priv struct TeamKeyRow { id: i64, key: str }
+
+priv fn ensure_team_in(team: LinearTeam) -> (i64, str) needs { sql.Db } fails { Error } {
     let source = team.id.lower()
+    let key = team.key.clone()
+    let by_uid = sql"SELECT id, key FROM teams WHERE uid = $source".query_opt<TeamKeyRow>() catch { e => fail storage(e) }
+    if by_uid is .Some(row) {
+        // Adopt the clean replacement key when the stored key had a control character and the new
+        // key is free, so renaming a bad key in Linear doesn't collide on `teams.uid`.
+        let actual = row.key.clone()
+        if has_control(row.key) {
+            let id = row.id
+            let taken = sql"SELECT count(*) FROM teams WHERE key = $key AND id <> $id".scalar<i64>() catch { e => fail storage(e) }
+            if taken == 0 {
+                run_in(sql"UPDATE teams SET key = $key WHERE id = $id")?
+                actual = key
+            } else {
+                actual = spaced(row.key).trim()
+            }
+        }
+        return (row.id, actual)
+    }
+    let found = sql"SELECT id FROM teams WHERE key = $key".scalar_opt<i64>() catch { e => fail storage(e) }
+    if found is .Some(id) {
+        let migrated = sql"SELECT count(*) FROM import_cleaned WHERE kind = 'team' AND target_id = $id".scalar<i64>() catch { e => fail storage(e) }
+        if migrated > 0 {
+            fail Error.Conflict { message: "Another team already uses the key $key (cleaned from a team whose key contained hidden direction characters). Nothing was imported." }
+        }
+        return (id, key)
+    }
+    let name = tidy(team.name, MAX_NAME, key)
     let made = sql"INSERT INTO teams(key, name, uid) VALUES($key, $name, $source) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
-    made.n
+    (made.n, key)
 }
 
 priv fn insert_linear_issue_in(i: LinearIssue, team: i64, number: i64, status: str, text: str, people: Map<str, str>, projects: Map<str, LinearProject>) -> i64 needs { sql.Db } fails { Error } {

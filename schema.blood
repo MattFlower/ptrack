@@ -303,6 +303,10 @@ priv fn schema_v12() -> str {
     out
 }
 
+// Remembers projects, labels and statuses whose names had bidi controls cleaned on upgrade, so
+// later Linear imports still find the same record even when a clean namesake already existed.
+priv const SCHEMA_V13: str = "CREATE TABLE IF NOT EXISTS import_cleaned(kind TEXT NOT NULL, source TEXT NOT NULL, target_id INTEGER NOT NULL, PRIMARY KEY(kind, source))"
+
 priv fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
@@ -317,6 +321,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 10, name: "people from older imports", up: SCHEMA_V10 },
         sql.Migration { version: 11, name: "comment numbers", up: SCHEMA_V11 },
         sql.Migration { version: 12, name: "numbers of everything else", up: schema_v12() },
+        sql.Migration { version: 13, name: "cleaned bidi records", up: SCHEMA_V13 },
     ]
 }
 
@@ -327,4 +332,336 @@ pub fn migrate() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let done = try sql.migrate(migrations())
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
     let _ = done?
+    clean_bidi_in_db()?
+}
+
+priv fn has_bidi_sql(col: str) -> str {
+    "instr($col, char(8234)) > 0 OR instr($col, char(8235)) > 0 OR instr($col, char(8236)) > 0 OR instr($col, char(8237)) > 0 OR instr($col, char(8238)) > 0 OR instr($col, char(8294)) > 0 OR instr($col, char(8295)) > 0 OR instr($col, char(8296)) > 0 OR instr($col, char(8297)) > 0"
+}
+
+priv fn has_any_bidi_in_db() -> bool needs { sql.Db } fails { sql.Error } {
+    let checks: Vec<str> = [
+        "SELECT 1 FROM issues WHERE ${has_bidi_sql("title")}",
+        "SELECT 1 FROM teams WHERE ${has_bidi_sql("key")} OR ${has_bidi_sql("name")}",
+        "SELECT 1 FROM users WHERE ${has_bidi_sql("name")}",
+        "SELECT 1 FROM projects WHERE ${has_bidi_sql("name")}",
+        "SELECT 1 FROM labels WHERE ${has_bidi_sql("name")}",
+        "SELECT 1 FROM statuses WHERE ${has_bidi_sql("name")} OR ${has_bidi_sql("key")}",
+        "SELECT 1 FROM views WHERE ${has_bidi_sql("name")}",
+        "SELECT 1 FROM api_keys WHERE ${has_bidi_sql("name")}",
+        "SELECT 1 FROM attachments WHERE ${has_bidi_sql("url")} OR ${has_bidi_sql("title")} OR ${has_bidi_sql("subtitle")} OR ${has_bidi_sql("creator")}",
+        "SELECT 1 FROM comments WHERE ${has_bidi_sql("author")}",
+        "SELECT 1 FROM activity WHERE ${has_bidi_sql("actor")} OR ${has_bidi_sql("old_value")} OR ${has_bidi_sql("new_value")}",
+        "SELECT 1 FROM import_people WHERE ${has_bidi_sql("name")}",
+        "SELECT 1 FROM import_assigned WHERE ${has_bidi_sql("name")}",
+    ]
+    let q = "SELECT EXISTS(${std.text.join(checks, " UNION ALL ")})"
+    sql"${sql.frag(q)}".scalar<i64>()? > 0
+}
+
+@derive(sql.Row)
+priv struct BidiTextRow { id: i64, text: str }
+
+@derive(sql.Row)
+priv struct BidiTeamRow { id: i64, key: str, name: str }
+
+@derive(sql.Row)
+priv struct BidiStatusRow { id: i64, key: str, name: str, kind: str }
+
+@derive(sql.Row)
+priv struct BidiScopedRow { id: i64, scope: i64, name: str }
+
+@derive(sql.Row)
+priv struct BidiAttachmentRow { id: i64, issue_id: i64, url: str, title: str, subtitle: Option<str>, creator: str }
+
+@derive(sql.Row)
+priv struct BidiActivityRow { id: i64, field: str, actor: str, old_value: Option<str>, new_value: Option<str> }
+
+@derive(sql.Row)
+priv struct BidiImportPersonRow { source: str, name: str }
+
+priv fn free_tidy(base: str, max: u64, fallback: str, mut taken: Set<str>) -> str {
+    let name = tidy(base, max, fallback)
+    let tries: i64 = 1
+    while !taken.insert(std.text.ascii_lower_str(name)) {
+        tries += 1
+        let ending = " $tries"
+        name = "${tidy(base, max - ending.len(), fallback)}$ending"
+    }
+    name
+}
+
+priv fn clean_team_key(raw: str, mut taken: Set<str>) -> str {
+    let base = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let next = std.text.decode_char(raw, at)
+        if !is_control(next.c) && next.c != ' ' { base.push(raw[at..at + next.len]) }
+        at += next.len
+    }
+    if base.is_empty() { base = "TEAM" }
+    let key = base.clone()
+    let tries: i64 = 1
+    while !taken.insert(std.text.ascii_lower_str(key)) {
+        tries += 1
+        key = "$base$tries"
+    }
+    key
+}
+
+/// Escapes Markdown syntax so plain text such as an attachment subtitle renders as text in a
+/// description without creating links or formatting.
+priv fn escape_markdown(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let special = (b >= '!' && b <= '/') || (b >= ':' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~')
+        if special { out.push("\\") }
+        let next = std.text.decode_char(text, at)
+        out.push(text[at..at + next.len])
+        at += next.len
+    }
+    out
+}
+
+/// `text` without trailing ASCII whitespace, keeping any leading indentation intact.
+priv fn trim_end_space(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let b = text.byte(end - 1)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { break }
+        end -= 1
+    }
+    text[..end].clone()
+}
+/// Maps a stored author/creator/actor string through `user_renames`, preserving `"Name (key)"`
+/// suffixes when the person was renamed during bidi cleanup.
+priv fn remap_actor(raw: str, renames: Map<str, str>) -> str {
+    if renames.get_cloned(std.text.ascii_lower_str(raw)) is .Some(mapped) { return mapped }
+    if !has_via(raw) && raw.ends_with(")") {
+        if (try raw.find(" (")).ok() is .Some(open) {
+            let head = raw[..open].clone()
+            if renames.get_cloned(std.text.ascii_lower_str(head)) is .Some(mapped) {
+                let tail = raw[open + 2..raw.len() - 1].clone()
+                let suffix = spaced(tail).trim()
+                return if suffix.is_empty() { mapped } else { "$mapped ($suffix)" }
+            }
+        }
+    }
+    let clean = spaced(raw).trim()
+    if clean.is_empty() { "Unnamed" } else { clean }
+}
+
+priv fn remap_activity_value(field: str, raw: str, users: Map<str, str>, projects: Map<str, str>, labels: Map<str, str>, team_keys: Map<str, str>) -> str {
+    if field == "assignee" {
+        if users.get_cloned(std.text.ascii_lower_str(raw)) is .Some(mapped) { return mapped }
+        return spaced(raw).trim()
+    }
+    if field == "project" {
+        if projects.get_cloned(std.text.ascii_lower_str(raw)) is .Some(mapped) { return mapped }
+        return spaced(raw).trim()
+    }
+    if field == "labels" {
+        let parts = raw.split(", ")
+        let out: Vec<str> = []
+        for p in parts {
+            if labels.get_cloned(std.text.ascii_lower_str(p)) is .Some(mapped) { out.push(mapped) }
+            else { out.push(spaced(p).trim()) }
+        }
+        return std.text.join(out, ", ")
+    }
+    if field == "parent" || field == "blocks" || field == "blocked_by" || field == "related" || field == "duplicate" || field == "duplicate_of" {
+        if (try raw.find("-")).ok() is .Some(dash) {
+            let head = raw[..dash].clone()
+            if team_keys.get_cloned(std.text.ascii_lower_str(head)) is .Some(mapped) {
+                let rest = raw[dash + 1..].clone()
+                return "$mapped-${spaced(rest).trim()}"
+            }
+        }
+    }
+    spaced(raw).trim()
+}
+
+/// Removes text-direction overrides, embeddings and isolates stored by older versions of ptrack, so
+/// existing titles, names, keys, statuses, views, attachments and history can't reverse text or
+/// block adding logins.
+priv fn clean_bidi_in_db() needs { sql.Db } fails { sql.Error } {
+    if !has_any_bidi_in_db()? { return }
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        let user_renames: Map<str, str> = Map.new()
+        let project_renames: Map<str, str> = Map.new()
+        let label_renames: Map<str, str> = Map.new()
+        let team_key_renames: Map<str, str> = Map.new()
+
+        for r in sql"SELECT id, title AS text FROM issues WHERE ${sql.frag(has_bidi_sql("title"))} ORDER BY id".query_as<BidiTextRow>()? {
+            let (id, next) = (r.id, tidy(r.text, MAX_TITLE, "Untitled"))
+            let _ = sql"UPDATE issues SET title = $next WHERE id = $id".exec()?
+        }
+        let bidi_teams = sql"SELECT id, key, name FROM teams WHERE ${sql.frag(has_bidi_sql("key"))} OR ${sql.frag(has_bidi_sql("name"))} ORDER BY id".query_as<BidiTeamRow>()?
+        if !bidi_teams.is_empty() {
+            let taken: Set<str> = Set.new()
+            for k in sql.column<str>(sql"SELECT key FROM teams")? { taken.insert(std.text.ascii_lower_str(k)) }
+            for r in bidi_teams {
+                let id = r.id
+                let next_key = if has_bidi(r.key) {
+                    let k = clean_team_key(r.key, mut taken)
+                    team_key_renames.insert(std.text.ascii_lower_str(r.key), k.clone())
+                    let src = fingerprint(std.text.ascii_lower_str(r.key))
+                    let _ = sql"INSERT OR IGNORE INTO import_cleaned(kind, source, target_id) VALUES('team', $src, $id)".exec()?
+                    k
+                } else { r.key.clone() }
+                let next_name = if has_bidi(r.name) { tidy(r.name, MAX_NAME, next_key) } else { r.name.clone() }
+                let _ = sql"UPDATE teams SET key = $next_key, name = $next_name WHERE id = $id".exec()?
+            }
+        }
+        // Users first, reserving both `users` and `import_people` names so a cleaned user never
+        // takes a name already held by a separate comment-only author.
+        let bidi_users = sql"SELECT id, name AS text FROM users WHERE ${sql.frag(has_bidi_sql("name"))} ORDER BY id".query_as<BidiTextRow>()?
+        if !bidi_users.is_empty() {
+            let taken: Set<str> = Set.new()
+            for n in sql.column<str>(sql"SELECT name FROM users")? { taken.insert(std.text.ascii_lower_str(n)) }
+            for n in sql.column<str>(sql"SELECT name FROM import_people")? { taken.insert(std.text.ascii_lower_str(n)) }
+            for r in bidi_users {
+                let (id, old, next) = (r.id, r.text.clone(), free_name(r.text, "Unnamed", mut taken))
+                user_renames.insert(std.text.ascii_lower_str(old), next.clone())
+                let _ = sql"UPDATE users SET name = $next WHERE id = $id".exec()?
+                let _ = sql"UPDATE import_people SET name = $next WHERE user_id = $id".exec()?
+                let _ = sql"UPDATE import_people SET name = $next WHERE user_id IS NULL AND name = $old COLLATE NOCASE".exec()?
+                let _ = sql"UPDATE import_assigned SET name = $next WHERE user_id = $id AND name = $old COLLATE NOCASE".exec()?
+            }
+        }
+        // Any remaining bidi rows in `import_assigned` belong to users who were already renamed
+        // before upgrade, so they no longer match `users.name` and are removed.
+        let _ = sql"DELETE FROM import_assigned WHERE ${sql.frag(has_bidi_sql("name"))}".exec()?
+        // Clean remaining comment-only `import_people` before comments/attachments/activity so
+        // historical records get the exact suffixed author name.
+        let bidi_people = sql"SELECT source, name FROM import_people WHERE ${sql.frag(has_bidi_sql("name"))} ORDER BY rowid".query_as<BidiImportPersonRow>()?
+        if !bidi_people.is_empty() {
+            let taken: Set<str> = Set.new()
+            for n in sql.column<str>(sql"SELECT name FROM users")? { taken.insert(std.text.ascii_lower_str(n)) }
+            for n in sql.column<str>(sql"SELECT name FROM import_people")? { taken.insert(std.text.ascii_lower_str(n)) }
+            for r in bidi_people {
+                let (source, old) = (r.source.clone(), r.name.clone())
+                let next = free_name(r.name, "Unnamed", mut taken)
+                if !user_renames.contains(std.text.ascii_lower_str(old)) {
+                    user_renames.insert(std.text.ascii_lower_str(old), next.clone())
+                }
+                let _ = sql"UPDATE import_people SET name = $next WHERE source = $source".exec()?
+            }
+        }
+        for table in ["projects", "labels"] {
+            let kind_tag = if table == "projects" { "project" } else { "label" }
+            let rows = sql"SELECT id, name AS text FROM ${sql.ident(table)} WHERE ${sql.frag(has_bidi_sql("name"))} ORDER BY id".query_as<BidiTextRow>()?
+            if rows.is_empty() { continue }
+            let taken: Set<str> = Set.new()
+            for n in sql.column<str>(sql"SELECT name FROM ${sql.ident(table)}")? { taken.insert(std.text.ascii_lower_str(n)) }
+            for r in rows {
+                let (id, old, next) = (r.id, r.text.clone(), free_tidy(r.text, MAX_NAME, "Unnamed", mut taken))
+                if table == "projects" { project_renames.insert(std.text.ascii_lower_str(old), next.clone()) }
+                else { label_renames.insert(std.text.ascii_lower_str(old), next.clone()) }
+                let key = fingerprint(std.text.ascii_lower_str(old))
+                let _ = sql"INSERT OR IGNORE INTO import_cleaned(kind, source, target_id) VALUES($kind_tag, $key, $id)".exec()?
+                let _ = sql"UPDATE ${sql.ident(table)} SET name = $next WHERE id = $id".exec()?
+            }
+        }
+        // Statuses before activity, so status key renames keep issues and activity consistent.
+        let bidi_statuses = sql"SELECT id, key, name, kind FROM statuses WHERE ${sql.frag(has_bidi_sql("name"))} OR ${sql.frag(has_bidi_sql("key"))} ORDER BY id".query_as<BidiStatusRow>()?
+        if !bidi_statuses.is_empty() {
+            let taken: Set<str> = Set.new()
+            for k in sql.column<str>(sql"SELECT key FROM statuses")? { taken.insert(k.clone()) }
+            for r in bidi_statuses {
+                let base = tidy(r.name, MAX_NAME, r.kind)
+                if status_key(base).is_empty() { base = r.kind.clone() }
+                let name = base.clone()
+                let key = status_key(name)
+                let tries: i64 = 1
+                while key != r.key && !taken.insert(key.clone()) {
+                    tries += 1
+                    let ending = " $tries"
+                    name = "${tidy(base, MAX_NAME - ending.len(), r.kind)}$ending"
+                    key = status_key(name)
+                }
+                let id = r.id
+                let src = fingerprint(r.key)
+                let _ = sql"INSERT OR IGNORE INTO import_cleaned(kind, source, target_id) VALUES('status', $src, $id)".exec()?
+                let _ = sql"UPDATE statuses SET key = $key, name = $name WHERE id = $id".exec()?
+                if key != r.key {
+                    let old = r.key.clone()
+                    let _ = sql"UPDATE issues SET status = $key WHERE status = $old".exec()?
+                    let _ = sql"UPDATE activity SET old_value = $key WHERE field = 'status' AND old_value = $old".exec()?
+                    let _ = sql"UPDATE activity SET new_value = $key WHERE field = 'status' AND new_value = $old".exec()?
+                }
+            }
+        }
+        for r in sql"SELECT id, team_id AS scope, name FROM views WHERE ${sql.frag(has_bidi_sql("name"))} ORDER BY id".query_as<BidiScopedRow>()? {
+            let (id, team) = (r.id, r.scope)
+            let taken: Set<str> = Set.new()
+            for n in sql.column<str>(sql"SELECT name FROM views WHERE team_id = $team")? { taken.insert(std.text.ascii_lower_str(n)) }
+            let next = free_tidy(r.name, MAX_NAME, "View", mut taken)
+            let _ = sql"UPDATE views SET name = $next WHERE id = $id".exec()?
+        }
+        for r in sql"SELECT id, account_id AS scope, name FROM api_keys WHERE ${sql.frag(has_bidi_sql("name"))} ORDER BY id".query_as<BidiScopedRow>()? {
+            let (id, account) = (r.id, r.scope)
+            let taken: Set<str> = Set.new()
+            for n in sql.column<str>(sql"SELECT name FROM api_keys WHERE account_id = $account")? { taken.insert(std.text.ascii_lower_str(n)) }
+            let next = free_tidy(r.name, MAX_NAME, "Key", mut taken)
+            let _ = sql"UPDATE api_keys SET name = $next WHERE id = $id".exec()?
+        }
+        for r in sql"SELECT id, issue_id, url, title, subtitle, creator FROM attachments WHERE ${sql.frag(has_bidi_sql("url"))} OR ${sql.frag(has_bidi_sql("title"))} OR ${sql.frag(has_bidi_sql("subtitle"))} OR ${sql.frag(has_bidi_sql("creator"))} ORDER BY id".query_as<BidiAttachmentRow>()? {
+            let (id, issue) = (r.id, r.issue_id)
+            let clean_url = plain_address(r.url)
+            let subtitle: Option<str> = match r.subtitle {
+                .Some(s) => {
+                    let t = tidy(s, MAX_TITLE, "")
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None,
+            }
+            let title = tidy(r.title, MAX_TITLE, clean_url)
+            let creator = remap_actor(r.creator, user_renames)
+            if clean_url != r.url && clean_url.len() > MAX_URL {
+                // Percent-encoding pushed the URL past MAX_URL; move it into the issue description
+                // so the link isn't lost and no attachment exceeds the API limit.
+                let address = link_address(clean_url)
+                let about = if subtitle is .Some(s) { " — ${escape_markdown(s)}" } else { "" }
+                let line = "- [${tidy(title, 200, address).replace("[", "(").replace("]", ")")}](${address})$about"
+                let desc = sql"SELECT description FROM issues WHERE id = $issue".scalar<str>()?
+                let joined = if desc.trim().is_empty() { line } else { "${trim_end_space(desc)}\n\n$line" }
+                let _ = sql"UPDATE issues SET description = $joined, updated_at = ${sql.frag(NOW)} WHERE id = $issue".exec()?
+                let _ = sql"DELETE FROM attachments WHERE id = $id".exec()?
+                continue
+            }
+            if clean_url != r.url {
+                let clash = sql"SELECT count(*) FROM attachments WHERE issue_id = $issue AND url = $clean_url AND id <> $id".scalar<i64>()?
+                if clash > 0 {
+                    // The percent-encoded URL is already attached to this issue; drop the raw duplicate.
+                    let _ = sql"DELETE FROM attachments WHERE id = $id".exec()?
+                    continue
+                }
+            }
+            let _ = sql"UPDATE attachments SET url = $clean_url, title = $title, subtitle = $subtitle, creator = $creator WHERE id = $id".exec()?
+        }
+        for r in sql"SELECT id, author AS text FROM comments WHERE ${sql.frag(has_bidi_sql("author"))} ORDER BY id".query_as<BidiTextRow>()? {
+            let (id, author) = (r.id, remap_actor(r.text, user_renames))
+            let _ = sql"UPDATE comments SET author = $author WHERE id = $id".exec()?
+        }
+        for r in sql"SELECT id, field, actor, old_value, new_value FROM activity WHERE ${sql.frag(has_bidi_sql("actor"))} OR ${sql.frag(has_bidi_sql("old_value"))} OR ${sql.frag(has_bidi_sql("new_value"))} ORDER BY id".query_as<BidiActivityRow>()? {
+            let id = r.id
+            let actor = remap_actor(r.actor, user_renames)
+            let old_val: Option<str> = match r.old_value {
+                .Some(v) => .Some(remap_activity_value(r.field, v, user_renames, project_renames, label_renames, team_key_renames)),
+                .None => .None,
+            }
+            let new_val: Option<str> = match r.new_value {
+                .Some(v) => .Some(remap_activity_value(r.field, v, user_renames, project_renames, label_renames, team_key_renames)),
+                .None => .None,
+            }
+            let _ = sql"UPDATE activity SET actor = $actor, old_value = $old_val, new_value = $new_val WHERE id = $id".exec()?
+        }
+        let _ = sql"UPDATE meta SET revision = revision + 1".exec()?
+    }
+    sql.Db.commit(tx)?
 }
