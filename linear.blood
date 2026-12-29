@@ -761,7 +761,8 @@ priv fn free_name(base: str, fallback: str, mut taken: Set<str>) -> str {
 /// renamed since. `earlier` is who was known before this run.
 priv fn guesses_in(users: [LinearUser], earlier: [KnownPerson], people: Map<str, str>) -> Vec<str> needs { sql.Db } fails { Error } {
     let known: Set<str> = Set.new()
-    for k in earlier { known.insert(k.source.clone()) }
+    // Somebody whose earlier name is refused now got another one in this run, so they count as new.
+    for k in earlier { if people.get_cloned(k.source) == .Some(k.name.clone()) { known.insert(k.source.clone()) } }
     let seen: Set<str> = Set.new()
     let shared: Set<str> = Set.new()
     for u in users {

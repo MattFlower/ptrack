@@ -1110,6 +1110,20 @@ test "an import never takes a name without its \"(via\" for somebody else's" {
     }
 }
 
+test "an import tells whom it found by a name without its \"(via\", even if it knew the name with it" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = create_named(.User, "Sam via Slack", .None)?
+        let id = create_named(.User, "Sam via Slack 2", .None)?.id
+        run_in(sql"INSERT INTO import_assigned(user_id, name) VALUES($id, 'Sam via Slack 2')")?
+        run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', 'Sam (via Slack)')")?
+        let data = staffed(read_linear()?, [("u1", "Sam (via Slack)")], [(1, "u1")])
+        assert import_linear(data, [], false)?.guessed == ["Sam via Slack 2 in ptrack is taken to be Sam (via Slack) (display name sam) in Linear"]
+        // It is stored now, so the next import doesn't have to guess.
+        assert import_linear(staffed(data, [("u1", "Sam (via Slack)")], [(2, "u1")]), [], false)?.guessed.is_empty()
+    }
+}
+
 test "an import finds people who have had a \"(via\" in their name since before it was refused" {
     for stored in [false, true] {
         provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
