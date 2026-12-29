@@ -5,9 +5,15 @@ priv fn quick(title: str) -> Issue needs { sql.Db } fails { Error } {
     create_issue(Actor.of("ada"), NewIssue { title: title.clone() })?
 }
 
-/// Sends a request from a browser signed in with `token`.
-priv fn send(token: str, method: http.Method, path: str, json: str) -> http.TestRes needs { http.App } {
-    http.call_req(http.TestReq.new(method, path).host("localhost:7878").header("Cookie", "ptrack_session=$token").body_json(json))
+/// Sends a request from a browser signed in with `token`, on a page that was loaded for the same login.
+priv fn send(token: str, method: http.Method, path: str, json: str) -> http.TestRes needs { http.App, sql.Db } {
+    let req = http.TestReq.new(method, path).host("localhost:7878").header("Cookie", "ptrack_session=$token").body_json(json)
+    http.call_req(if login_of(token) is .Some(login) { req.header("Ptrack-Login", login) } else { req })
+}
+
+priv fn login_of(token: str) -> Option<str> needs { sql.Db } {
+    let .Ok(caller) = try session_caller(token) else { return .None }
+    (try caller.login()).ok() ?? .None
 }
 
 /// Makes a login for "ada" and signs in.
@@ -371,7 +377,7 @@ test "other websites cannot reach the web API" {
         migrate()?
         let me = ada()?
         provide { Web(["mini.local"]) } {
-            let post = http.TestReq.post("/api/issues").header("Cookie", "ptrack_session=$me").body_json(r#"{"title":"x"}"#)
+            let post = http.TestReq.post("/api/issues").header("Cookie", "ptrack_session=$me").header("Ptrack-Login", login_of(me) ?? "").body_json(r#"{"title":"x"}"#)
             assert http.call_req(post.clone().host("localhost:7878").header("Origin", "https://evil.example")).status == 403
             assert http.call_req(post.clone().host("evil.example")).status == 403
             assert http.call_req(post.clone().host("localhost:7878").header("Origin", "http://localhost:7878")).status == 201
@@ -1391,14 +1397,16 @@ test "signing in, changing the password and signing out" {
             assert send(other, .Get, "/api/workspace", "").status == 401
             assert (try sign_in("ada", "correct horse")).is_err()
 
-            assert send(me, .Delete, "/api/session", "").status == 200
+            // The answer leaves the cookie alone, because it could arrive after somebody else signed in.
+            let out = send(me, .Delete, "/api/session", "")
+            assert out.status == 200 && out.header("set-cookie") is .None
             assert send(me, .Get, "/api/workspace", "").status == 401
         }
     }
 }
 
 /// The login that a page is told it has.
-priv fn login_seen(token: str) -> str needs { http.App } fails { std.Malformed, std.json.Bad } {
+priv fn login_seen(token: str) -> str needs { http.App, sql.Db } fails { std.Malformed, std.json.Bad } {
     let now = std.json.decode<Revision>(send(token, .Get, "/api/revision", "").body_text()?)?
     let page = std.json.decode<SessionInfo>(send(token, .Get, "/api/session", "").body_text()?)?
     assert now.login.is_some() && now.login == page.login
@@ -1453,6 +1461,17 @@ test "what a page sends after somebody else signed in is refused" {
             assert send(grace, .Get, "/api/workspace", "").status == 200
             let ask = http.TestReq.new(.Get, "/api/revision").host("localhost:7878").header("Ptrack-Login", mine).header("Cookie", "ptrack_session=$grace")
             assert http.call_req(ask).status == 200
+            // A page from before an update doesn't say who it was loaded for. It can read, but not change anything.
+            let old = http.TestReq.post("/api/issues/$issue/comments").host("localhost:7878").header("Cookie", "ptrack_session=$grace").body_json(r#"{"body":"Mine"}"#)
+            assert http.call_req(old).status == 428
+            assert http.call_req(http.TestReq.new(.Get, "/api/workspace").host("localhost:7878").header("Cookie", "ptrack_session=$grace")).status == 200
+            assert revision()? == before
+            // A sign-in form that is still open can't replace who signed in since.
+            let form = http.TestReq.post("/api/session").host("localhost:7878").body_json(r#"{"name":"ada","password":"correct horse"}"#)
+            let late = http.call_req(form.clone().header("Cookie", "ptrack_session=$grace"))
+            assert late.status == 412 && late.header("set-cookie") is .None
+            // A session that is over doesn't stand in the way.
+            assert http.call_req(form.header("Cookie", "ptrack_session=0000")).status == 200
             // Without a session it is still the answer that asks to sign in.
             assert http.call_req(comment.clone()).status == 401
             // An API key says by itself who it is for.
@@ -1661,7 +1680,7 @@ test "images are stored once uploaded and shown only to people who are signed in
         provide { Web([]) } {
             let post = http.TestReq.post("/api/images").host("localhost").body_bytes(PNG)
             assert http.call_req(post.clone()).status == 401
-            let made = http.call_req(post.header("Cookie", "ptrack_session=$me"))
+            let made = http.call_req(post.header("Cookie", "ptrack_session=$me").header("Ptrack-Login", login_of(me) ?? ""))
             assert made.status == 201
             let url = made.json<NewImage>()?.url
             assert url.len() == 40
