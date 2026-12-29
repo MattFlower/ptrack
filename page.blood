@@ -378,7 +378,7 @@ function toast(text) {
 
 async function api(method, path, body) {
   // Whoever is signed in now would be the one who sent it. If that is somebody else, it is never sent.
-  while (unsure && path !== 'revision') await unsure
+  while (unsure && path !== 'revision' && !(method === 'GET' && path === 'session')) await unsure
   let res
   try {
     const file = body instanceof Blob
@@ -2414,6 +2414,8 @@ function gate(logins) {
   const button = h('button.btn.main', null, 'Sign in')
   $('gate').replaceChildren(h('form.form', { onsubmit: async (e) => {
     e.preventDefault()
+    // A password manager can submit what is hidden.
+    if (unsure) return
     button.disabled = signingIn = true
     try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) {
       signingIn = false
@@ -2676,15 +2678,21 @@ async function check() {
 }
 /** Finds out that somebody signed in when the tab they did it in was closed before it could tell the others. */
 async function checkGate() {
-  try { if ((await api('GET', 'session')).me) leaveGate() } catch { /* The next check asks again. */ }
+  const before = turned
+  try {
+    const { me } = await api('GET', 'session')
+    if (me) leaveGate()
+    // Somebody can have signed in while the tab was hidden, after this was asked. That is asked again.
+    // So is an answer that was cut off, which has no `me` at all.
+    else if (me === null && unsure && !replaced && before === turned) unsure.end()
+  } catch (e) { if (unsure) explain(e.message) }
 }
 /** Somebody signed in, so what was typed into the sign-in form can be somebody else's by now. It goes at once, however long loading takes. */
 function leaveGate() {
   if (replaced) return
   $('gate').replaceChildren()
-  if (signingIn) { told++; return }
-  replaced = true
-  location.reload()
+  if (signingIn) told++
+  else replace()
 }
 const poll = () => { if (!document.hidden) check() }
 /** Signing in tells the other tabs, which hide what they show and check at once who that was, also in the background. */
@@ -2696,7 +2704,14 @@ tabs.onmessage = () => {
   if (!$('gate').hidden) leaveGate()
 }
 setInterval(poll, 2000)
-document.addEventListener('visibilitychange', poll)
+/** How often the tab was hidden or shown. */
+let turned = 0
+document.addEventListener('visibilitychange', () => {
+  turned++
+  // A hidden tab doesn't ask who is signed in. So the sign-in form goes when the tab does, and is back once it turns out that nobody is.
+  if (!ws && !$('gate').hidden && !replaced) hide()
+  poll()
+})
 async function start() {
   const session = await api('GET', 'session')
   // Somebody can have signed in after this was asked.
