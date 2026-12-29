@@ -33,6 +33,7 @@ pub const RELATION_KINDS: [str; 4] = ["blocks", "blocked_by", "related", "duplic
 @derive(std.Json, Eq, Show)
 pub struct Issue {
     pub identifier: str
+    pub uid: str
     pub team: str
     pub title: str
     pub description: str
@@ -162,6 +163,9 @@ pub struct NewIssue {
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields)
 pub struct IssuePatch {
+    /// The uid of the issue the change is meant for. If another issue has taken its identifier since,
+    /// the change is refused.
+    pub uid: Option<str> = .None
     pub title: std.FieldPatch<str> = .Unchanged
     /// The title that the new one was meant to replace. If the issue has another one by now, the change
     /// is refused.
