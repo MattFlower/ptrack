@@ -771,6 +771,11 @@ test "a Linear import recognizes its files whatever the capitals before the path
         let files: Vec<str> = []
         find_files("https://example.org/?u=https://uploads.linear.app/a&u=https://uploads.linear.app/b https://uploads.linear.app/c", mut files)
         assert files == ["https://uploads.linear.app/c"]
+        files = []
+        find_files("[a](https://[::1]/v?u=https://uploads.linear.app/a) [b](/v?u=https://uploads.linear.app/b)", mut files)
+        assert files.is_empty()
+        find_files("https://example.org/a\u{a0}https://uploads.linear.app/c https://example.org/\u{3000}https://uploads.linear.app/d", mut files)
+        assert files == ["https://uploads.linear.app/c", "https://uploads.linear.app/d"]
 
         // A later run tries the lost one again.
         data.issues = []
