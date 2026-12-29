@@ -64,11 +64,14 @@ pub struct Comment {
 }
 
 /// Who does something. The name goes on comments and history, and may be anything that a program
-/// calls itself. Only `person` says whose rights it has.
+/// calls itself. Only `person` says whose rights it has, or `user` if they are signed in or use an API
+/// key: that is still them when somebody renames them before the work is done.
 @derive(Eq, Show)
 pub struct Actor {
     pub name: str
     pub person: Option<str>
+    /// Their number in `users`.
+    pub user: Option<i64> = .None
 }
 
 /// A person, under their own name.

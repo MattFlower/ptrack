@@ -306,11 +306,17 @@ pub fn get_issue(identifier: str) -> IssueDetail needs { sql.Db } fails { Error 
     IssueDetail { issue, children, relations, attachments, comments, activity }
 }
 
+/// All of it is from the same moment, because its parts refer to each other by name.
 pub fn workspace(me: str) -> Workspace needs { sql.Db } fails { Error } {
-    // Read the revision first: if a write lands in between, the next poll simply refreshes again.
-    let revision = revision()?
+    let tx = sql.Db.begin(sql.TxMode.Deferred) catch { e => fail storage(e) }
+    // Nothing was written, so there is nothing to keep.
+    defer rollback(tx)
+    provide { sql.InTx(tx) } { workspace_in(me)? }
+}
+
+priv fn workspace_in(me: str) -> Workspace needs { sql.Db } fails { Error } {
     Workspace {
-        revision,
+        revision: revision()?,
         me: me.clone(),
         teams: list_teams()?,
         users: list_users()?,

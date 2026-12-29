@@ -16,6 +16,11 @@ priv fn ada() -> str needs { sql.Db, std.sys.Random } fails { Error } {
     sign_in("ada", "correct horse")?
 }
 
+priv fn id_of(name: str) -> i64 needs { sql.Db } fails { Error } {
+    for u in list_users()? { if u.name == name { return u.id } }
+    fail not_found("no person $name")
+}
+
 test "issues are numbered per team and start with sensible defaults" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
@@ -665,6 +670,41 @@ test "a Linear import stores attachment addresses that programs can send back" {
         // Sending the address back finds the same attachment.
         let (id, fresh) = attach_in(issue_id_in("ENG-7")?, "ada", link.url, .None, .None, "{}", false)?
         assert id == link.id && !fresh
+    }
+}
+
+test "a Linear import keeps the whole address in a link in a description" {
+    assert link_address("https://example.org/a-b_c.d~e?q=é%20&r=1+2#x!$'*,;:@") == "https://example.org/a-b_c.d~e?q=é%20&r=1+2#x!$'*,;:@"
+    assert link_address("https://example.org/ ()<>[]{}\"") == "https://example.org/%20%28%29%3C%3E%5B%5D%7B%7D%22"
+    assert link_address("https://example.org/a\u{a0}b\u{2009}c\u{3000}d\u{feff}") == "https://example.org/a%C2%A0b%E2%80%89c%E3%80%80d%EF%BB%BF"
+    assert link_address("http://[::1]:80/[a]?[b]") == "http://[::1]:80/%5Ba%5D?%5Bb%5D"
+    assert link_address("http://[::1]\\[a]") == "http://[::1]/%5Ba%5D"
+    // Browsers read a backslash as a slash, but not in the query or after it.
+    assert link_address("https://example.org\\a\\b?c=\\") == "https://example.org/a/b?c=%5C"
+    assert link_address("https://example.org/#\\") == "https://example.org/#%5C"
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        let long = "https://example.org/${"a".repeat(MAX_URL)}"
+        data.attachments = [
+            LinearAttachment { title: "File", url: "https://uploads.linear.app/w/a) b", issue: to.clone() },
+            LinearAttachment { title: "", url: "https://uploads.linear.app/w/(c)", issue: to.clone() },
+            LinearAttachment { title: "Long", url: "$long)", issue: to.clone() },
+            LinearAttachment { title: "Short", url: "https://example.org/a) b", issue: to.clone() },
+            LinearAttachment { title: "Elsewhere", url: "file:a (b)", issue: to },
+        ]
+        let _ = import_linear(data, ["ENG"], false)?
+        let top = get_issue("ENG-7")?
+        assert top.issue.description.ends_with("**Links from Linear**\n\n- [File](https://uploads.linear.app/w/a%29%20b)\n- [https://uploads.linear.app/w/%28c%29](https://uploads.linear.app/w/%28c%29)\n- [Long]($long%29)\n- [Elsewhere](file:a (b))")
+        // Attachments don't need it.
+        assert top.attachments.len() == 1 && top.attachments[0].url == "https://example.org/a) b"
+
+        // A later run looks for files to copy, and finds the whole address.
+        let files: Vec<str> = []
+        find_files(top.issue.description, mut files)
+        assert files.contains("https://uploads.linear.app/w/a%29%20b") && files.contains("https://uploads.linear.app/w/%28c%29")
     }
 }
 
@@ -1598,10 +1638,10 @@ test "teams have members" {
             let web = send(me, .Post, "/api/teams", r#"{"key":"WEB","name":"Website"}"#).json<Team>()?
             assert web.members == ["ada"]
             let path = "/api/teams/${web.id}"
-            assert send(me, .Patch, path, r#"{"add_members":["grace","Sam","Sam"]}"#).json<Team>()?.members == ["ada", "Grace", "Sam"]
-            let changed = send(me, .Patch, path, r#"{"name":"Web","remove_members":["SAM"]}"#).json<Team>()?
+            assert send(me, .Patch, path, "{\"add_members\":[${id_of("Grace")?},${id_of("Sam")?},${id_of("Sam")?}]}").json<Team>()?.members == ["ada", "Grace", "Sam"]
+            let changed = send(me, .Patch, path, "{\"name\":\"Web\",\"remove_members\":[${id_of("Sam")?}]}").json<Team>()?
             assert changed.name == "Web" && changed.members == ["ada", "Grace"]
-            assert send(me, .Patch, path, r#"{"name":"Other","add_members":["Nobody"]}"#).status == 404
+            assert send(me, .Patch, path, "{\"name\":\"Other\",\"add_members\":[999]}").status == 404
             assert send(me, .Patch, path, r#"{"name":" "}"#).status == 422
             assert send(me, .Patch, path, r#"{"members":["Sam"]}"#).status == 422
             assert send(me, .Patch, "/api/teams/99", r#"{"triage":true}"#).status == 404
@@ -1611,9 +1651,9 @@ test "teams have members" {
 
             // Someone has to be able to review.
             assert send(me, .Patch, path, r#"{"triage":true}"#).status == 200
-            assert send(me, .Patch, path, r#"{"remove_members":["ada"]}"#).status == 409
-            assert send(me, .Patch, path, r#"{"add_members":["Sam"],"remove_members":["ada"]}"#).json<Team>()?.members == ["Sam"]
-            assert send(me, .Patch, path, r#"{"triage":false,"remove_members":["Sam"]}"#).json<Team>()?.members.is_empty()
+            assert send(me, .Patch, path, "{\"remove_members\":[${id_of("ada")?}]}").status == 409
+            assert send(me, .Patch, path, "{\"add_members\":[${id_of("Sam")?}],\"remove_members\":[${id_of("ada")?}]}").json<Team>()?.members == ["Sam"]
+            assert send(me, .Patch, path, "{\"triage\":false,\"remove_members\":[${id_of("Sam")?}]}").json<Team>()?.members.is_empty()
 
             // The team that every installation starts with has no members until someone needs them.
             assert list_teams()?[0].members.is_empty()
@@ -1621,6 +1661,44 @@ test "teams have members" {
             assert quick("Mine")?.status == "todo"
             // A team made by a program with nobody behind it has none either.
             assert create_team(Actor.program("claude-code"), "BOT", "Bots")?.members.is_empty()
+        }
+    }
+}
+
+test "a page that is out of date changes the team and the people it shows, or nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let web = create_team(Actor.program("bot"), "WEB", "Website")?
+        let signed_in = session_caller(me)?.actor()
+        let by_key = key_caller(key_for("laptop", [], .None)?)?.actor()
+        provide { Web([]) } {
+            let path = "/api/teams/${web.id}"
+            let shown = send(me, .Get, "/api/workspace", "").json<Workspace>()?.users[0]
+            rename_named(.User, shown.id, "Ada Lee")?
+            let other = create_named(.User, "ada", .None)?
+            assert shown.name == other.name
+
+            // Joining is for whoever is signed in, and everybody goes by what stays the same.
+            assert send(me, .Patch, path, r#"{"join":true}"#).json<Team>()?.members == ["Ada Lee"]
+            assert send(me, .Patch, path, "{\"remove_members\":[${shown.id}]}").json<Team>()?.members.is_empty()
+            assert send(me, .Patch, path, "{\"add_members\":[${shown.id}]}").json<Team>()?.members == ["Ada Lee"]
+            assert send(me, .Patch, path, r#"{"add_members":["ada"]}"#).status == 422
+            // That also holds for requests that had already got in when the name changed hands.
+            for actor in [signed_in.clone(), by_key] {
+                let _ = change_team(actor, web.id, TeamPatch { remove_members: [shown.id] })?
+                assert change_team(actor, web.id, TeamPatch { join: true })?.members == ["Ada Lee"]
+            }
+            assert (try change_team(Actor.program("ada"), web.id, TeamPatch { join: true })) is .Err(Error.NotFound { .. })
+
+            // Neither a person nor a team that is gone passes its place on to the next one.
+            delete_named(signed_in, .User, other.id)?
+            let _ = create_named(.User, "ada", .None)?
+            for change in ["add", "remove"] { assert send(me, .Patch, path, "{\"${change}_members\":[${other.id}]}").status == 404 }
+            assert send(me, .Delete, path, "").status == 200
+            let next = create_team(Actor.program("bot"), "OPS", "Operations")?
+            for change in [r#"{"join":true}"#, r#"{"name":"Mine"}"#, r#"{"triage":true}"#] { assert send(me, .Patch, path, change).status == 404 }
+            assert send(me, .Delete, path, "").status == 404 && list_teams()?[1] == next
         }
     }
 }
@@ -1639,20 +1717,20 @@ test "only members change a team that uses triage" {
             assert send(grace, .Patch, path, r#"{"name":"Site"}"#).status == 200
             assert send(me, .Patch, path, r#"{"triage":true}"#).status == 200
             let before = list_teams()?[1]
-            for change in [r#"{"add_members":["Grace"]}"#, r#"{"remove_members":["ada"],"add_members":["Grace"]}"#, r#"{"triage":false}"#, r#"{"name":"Mine"}"#] {
+            for change in ["{\"add_members\":[${id_of("Grace")?}]}", "{\"remove_members\":[${id_of("ada")?}],\"add_members\":[${id_of("Grace")?}]}", r#"{"triage":false}"#, r#"{"name":"Mine"}"#] {
                 let refused = send(grace, .Patch, path, change)
                 assert refused.status == 403 && refused.body_text()?.contains("only its members can change it")
                 assert http.call_req(http.TestReq.new(.Patch, path).host("localhost:7878").header("Authorization", "Bearer $by_key").body_json(change)).status == 403
             }
             assert list_teams()?[1] == before
 
-            assert send(me, .Patch, path, r#"{"add_members":["Grace"]}"#).status == 200
-            assert send(grace, .Patch, path, r#"{"name":"Ours","remove_members":["Grace"]}"#).status == 200
-            assert send(grace, .Patch, path, r#"{"add_members":["Grace"]}"#).status == 403
+            assert send(me, .Patch, path, "{\"add_members\":[${id_of("Grace")?}]}").status == 200
+            assert send(grace, .Patch, path, "{\"name\":\"Ours\",\"remove_members\":[${id_of("Grace")?}]}").status == 200
+            assert send(grace, .Patch, path, "{\"add_members\":[${id_of("Grace")?}]}").status == 403
 
             // Nobody is left who could let her in.
             remove_login("ada")?
-            assert send(grace, .Patch, path, r#"{"add_members":["Grace"]}"#).json<Team>()?.members == ["ada", "Grace"]
+            assert send(grace, .Patch, path, "{\"add_members\":[${id_of("Grace")?}]}").json<Team>()?.members == ["ada", "Grace"]
         }
     }
 }
@@ -1665,7 +1743,7 @@ test "only members delete what waits in triage, their team, or each other" {
         let grace = sign_in("Grace", "correct horse")?
         let sam = create_named(.User, "Sam", .None)?
         let web = create_team(Actor.of("ada"), "WEB", "Website")?
-        let _ = change_team(Actor.of("ada"), web.id, TeamPatch { triage: .Some(true), add_members: ["Sam"] })?
+        let _ = change_team(Actor.of("ada"), web.id, TeamPatch { triage: .Some(true), add_members: [id_of("Sam")?] })?
         for title in ["One", "Two", "Three"] { let _ = report(Actor.of("Grace"), title)? }
         let _ = quick("Elsewhere")?
         let _ = report(Actor.of("ada"), "Accepted")?
@@ -1690,11 +1768,11 @@ test "only members delete what waits in triage, their team, or each other" {
             // A person's memberships go with them.
             let gone = "/api/users/${sam.id}"
             assert send(grace, .Delete, gone, "").status == 403 && list_teams()?[1].members == ["ada", "Sam"]
-            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { remove_members: ["ada"] })?
+            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { remove_members: [id_of("ada")?] })?
             // Sam has no login, so everyone may change this team now, but someone has to stay.
             let last = send(me, .Delete, gone, "")
             assert last.status == 409 && last.body_text()?.contains("Sam is the only member of Website")
-            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: ["ada"] })?
+            let _ = change_team(Actor.of("ada"), web.id, TeamPatch { add_members: [id_of("ada")?] })?
             assert send(me, .Delete, gone, "").status == 200 && list_teams()?[1].members == ["ada"]
 
             assert send(me, .Delete, "/api/issues/WEB-1", "").status == 200
@@ -1835,7 +1913,7 @@ test "an older database keeps everything when its tables get numbers that are ne
         let by = Actor.of("ada")
         for name in ["Grace", "Gone"] { let _ = create_named(.User, name, .None)? }
         let web = create_team(by, "WEB", "Website")?
-        let _ = change_team(by, web.id, TeamPatch { triage: .Some(true), add_members: ["Grace"] })?
+        let _ = change_team(by, web.id, TeamPatch { triage: .Some(true), add_members: [id_of("Grace")?] })?
         let launch = create_project("Launch", .None, ["WEB"])?
         // With foreign keys on, everyone would leave their teams here, so it has to fail.
         assert (try sql.migrate(migrations())) is .Err(sql.Error.ForeignKeyViolation)
@@ -1933,10 +2011,10 @@ test "whoever gets a login after an import can join a team that nobody can revie
             assert send(me, .Post, "/api/issues/review", accept).status == 403
             // What the page sends to join.
             let path = "/api/teams/${team.id}"
-            let joined = send(me, .Patch, path, r#"{"add_members":["ada"]}"#).json<Team>()?
+            let joined = send(me, .Patch, path, r#"{"join":true}"#).json<Team>()?
             assert joined.members.contains("ada") && !joined.unattended
             // From then on she decides who else joins.
-            assert send(grace, .Patch, path, r#"{"add_members":["Grace"]}"#).status == 403
+            assert send(grace, .Patch, path, "{\"add_members\":[${id_of("Grace")?}]}").status == 403
             assert send(me, .Post, "/api/issues/review", accept).status < 300
             assert get_issue("ENG-7")?.issue.status == "todo"
         }

@@ -1376,7 +1376,7 @@ function reviewBox(i) {
 }
 /** Says that nobody can review what waits in a team's triage. The server lets anyone who can sign in join such a team. */
 function joinBox(t) {
-  const join = async () => { if (await act(() => api('PATCH', 'teams/' + t.id, { add_members: [ws.me] }))) toast('You are now a member of ' + t.name) }
+  const join = async () => { let now; if (await act(async () => { now = await api('PATCH', 'teams/' + t.id, { join: true }) })) toast('You are now a member of ' + now.name) }
   return h('div.review', null, h('p', null, 'Nobody with a login is a member of ' + t.name + ', so nobody can review its triage. Join the team to accept or decline issues yourself.'),
     h('div.actions', null, h('button.btn.main', { onclick: join }, 'Join ' + t.name)))
 }
@@ -2138,11 +2138,14 @@ function compose(start = {}) {
   title.focus()
 }
 
-function chooseMembers(t, change) {
-  menu('Members of ' + t.name + ', then press Escape', ws.users.map((u) => ({ text: u.name, icon: who(u.name), on: t.members.includes(u.name) })), {
+function chooseMembers(id, change) {
+  // Set up may have been drawn from older data, in which a name could be somebody else's.
+  const t = ws.teams.find((x) => x.id === id)
+  if (!t) { toast('That team no longer exists.'); return }
+  menu('Members of ' + t.name + ', then press Escape', ws.users.map((u) => ({ text: u.name, id: u.id, icon: who(u.name), on: t.members.includes(u.name) })), {
     multi: true,
     done: (all) => {
-      const changed = (on) => all.filter((o) => o.on === on && t.members.includes(o.text) !== on).map((o) => o.text)
+      const changed = (on) => all.filter((o) => o.on === on && t.members.includes(o.text) !== on).map((o) => o.id)
       const add_members = changed(true), remove_members = changed(false)
       if (add_members.length || remove_members.length) change(() => api('PATCH', 'teams/' + t.id, { add_members, remove_members }))
     },
@@ -2162,7 +2165,7 @@ function manage() {
       keyed && h('p.faint', null, 'With triage, issues from people who aren’t members of the team wait until a member accepts them. Only members can change such a team, unless none of them has a login.'),
       list.map((x) => h('div.link', null, x.color ? h('span.tag', { color: x.color }, x.name) : h('span', null, x.key + ' ' + x.name), h('span.count', null, String(x.issues)), h('div.gap'),
         keyed && [h('label.tick', null, h('input', { type: 'checkbox', checked: x.triage, 'aria-label': 'Triage in ' + x.name, onchange: (e) => change(() => api('PATCH', path + '/' + x.id, { triage: e.target.checked })) }), 'Triage'),
-          h('button.x.folk', { title: x.members.join(', '), 'aria-label': 'Choose the members of ' + x.name, onclick: () => chooseMembers(x, change) }, x.members.length === 1 ? '1 member' : x.members.length + ' members')],
+          h('button.x.folk', { title: x.members.join(', '), 'aria-label': 'Choose the members of ' + x.name, onclick: () => chooseMembers(x.id, change) }, x.members.length === 1 ? '1 member' : x.members.length + ' members')],
         h('button.x', { onclick: () => { const to = prompt('Rename ' + x.name + ' to:', x.name); if (to && to !== x.name) change(() => api('PATCH', path + '/' + x.id, { name: to })) } }, 'Rename'),
         h('button.x', { onclick: () => { if (confirm('Delete ' + x.name + '?' + (x.issues && x.color ? ' It will be removed from ' + x.issues + ' issue(s).' : '') + (keyed ? (views(x) ? ' Its ' + views(x) + ' saved view(s) will be deleted too.' : '') : losing(views(x))))) change(() => api('DELETE', path + '/' + x.id)) } }, 'Delete'))),
       h('form', { onsubmit: (e) => { e.preventDefault(); change(() => api('POST', path, keyed ? { key: key.value, name: input.value } : { name: input.value })) } }, key, input, h('button.btn', null, 'Add')))

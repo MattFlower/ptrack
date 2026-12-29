@@ -20,10 +20,10 @@ pub const API_KEY_PREFIX: str = "ptk_"
 pub enum Caller {
     Nobody
     /// Someone signed in with a browser.
-    Person { account: i64, name: str, session: str }
+    Person { account: i64, user: i64, name: str, session: str }
     /// A program using an API key. It can work on issues but can't manage keys or passwords, so a
     /// leaked key can't be used to make more of them.
-    Key { account: i64, name: str, key_name: str, access: Access }
+    Key { account: i64, user: i64, name: str, key_name: str, access: Access }
 }
 
 /// What a key may do. These are the permissions Linear has for its keys.
@@ -77,9 +77,9 @@ pub struct Login { pub name: str, pub created_at: str, pub keys: i64 }
 @derive(sql.Row)
 priv struct AccountRow { id: i64, name: str, salt: str, hash: str, locked: bool }
 @derive(sql.Row)
-priv struct CallerRow { id: i64, account: i64, name: str, label: str }
+priv struct CallerRow { id: i64, account: i64, user: i64, name: str, label: str }
 @derive(sql.Row)
-priv struct KeyRow { id: i64, account: i64, person: str, name: str, hint: str, scopes: str, all_teams: bool, teams: Option<str>, team_ids: Option<str>, created_at: str, last_used_at: Option<str> }
+priv struct KeyRow { id: i64, account: i64, user: i64, person: str, name: str, hint: str, scopes: str, all_teams: bool, teams: Option<str>, team_ids: Option<str>, created_at: str, last_used_at: Option<str> }
 
 /// A request for a new key. Without `scopes` it can do everything its owner can.
 @derive(std.Json, Eq, Show)
@@ -224,9 +224,9 @@ pub fn sign_out(caller: Caller) needs { sql.Db } fails { Error } {
 
 pub fn session_caller(token: str) -> Caller needs { sql.Db } fails { Error } {
     let stored = fingerprint(token)
-    let row = sql"SELECT 0 AS id, a.id AS account, u.name, '' AS label FROM sessions s JOIN accounts a ON a.id = s.account_id JOIN users u ON u.id = a.user_id WHERE s.token = $stored AND s.expires_at > ${sql.frag(NOW)}".query_opt<CallerRow>() catch { e => fail storage(e) }
+    let row = sql"SELECT 0 AS id, a.id AS account, u.id AS user, u.name, '' AS label FROM sessions s JOIN accounts a ON a.id = s.account_id JOIN users u ON u.id = a.user_id WHERE s.token = $stored AND s.expires_at > ${sql.frag(NOW)}".query_opt<CallerRow>() catch { e => fail storage(e) }
     let .Some(r) = row else { return .Nobody }
-    Caller.Person { account: r.account, name: r.name.clone(), session: stored }
+    Caller.Person { account: r.account, user: r.user, name: r.name.clone(), session: stored }
 }
 
 // ---- API keys ----
@@ -244,10 +244,10 @@ pub fn key_caller(secret: str) -> Caller needs { sql.Db } fails { Error } {
         for part in (r.team_ids ?? "").split(",") { if (try std.num.parse_i64(part)).ok() is .Some(n) { ids.push(n) } }
         teams = .Some(ids)
     }
-    Caller.Key { account: r.account, name: r.person.clone(), key_name: r.name.clone(), access: Access { scopes: r.scopes.split(","), teams } }
+    Caller.Key { account: r.account, user: r.user, name: r.person.clone(), key_name: r.name.clone(), access: Access { scopes: r.scopes.split(","), teams } }
 }
 
-priv const KEY_COLUMNS: str = "SELECT k.id, k.account_id AS account, u.name AS person, k.name, k.hint, k.scopes, k.all_teams, (SELECT group_concat(t.key) FROM api_key_teams x JOIN teams t ON t.id = x.team_id WHERE x.key_id = k.id) AS teams, (SELECT group_concat(x.team_id) FROM api_key_teams x WHERE x.key_id = k.id) AS team_ids, k.created_at, k.last_used_at FROM api_keys k JOIN accounts a ON a.id = k.account_id JOIN users u ON u.id = a.user_id"
+priv const KEY_COLUMNS: str = "SELECT k.id, k.account_id AS account, u.id AS user, u.name AS person, k.name, k.hint, k.scopes, k.all_teams, (SELECT group_concat(t.key) FROM api_key_teams x JOIN teams t ON t.id = x.team_id WHERE x.key_id = k.id) AS teams, (SELECT group_concat(x.team_id) FROM api_key_teams x WHERE x.key_id = k.id) AS team_ids, k.created_at, k.last_used_at FROM api_keys k JOIN accounts a ON a.id = k.account_id JOIN users u ON u.id = a.user_id"
 
 priv fn account_of(caller: Caller) -> i64 fails { Error } {
     match caller {
@@ -308,8 +308,8 @@ pub fn revoke_key(caller: Caller, id: i64) needs { sql.Db } fails { Error } {
 pub fn Caller.actor(c: Caller) -> Actor {
     match c {
         .Nobody => Actor.program(""),
-        .Person { name, .. } => Actor.of(name),
-        .Key { name, key_name, .. } => Actor { name: "$name ($key_name)", person: .Some(name.clone()) },
+        .Person { user, name, .. } => Actor { name: name.clone(), person: .Some(name.clone()), user: .Some(user) },
+        .Key { user, name, key_name, .. } => Actor { name: "$name ($key_name)", person: .Some(name.clone()), user: .Some(user) },
     }
 }
 

@@ -8,15 +8,18 @@
 /// never has issues in it, because nothing would show them.
 namespace ptrack
 
-/// Changes to a team. Members go by name, and the ones that aren't mentioned stay as they are, so
-/// that people who change them at the same time don't undo each other's work.
+/// Changes to a team. Members go by number, because a name may be somebody else's by the time the
+/// request arrives. The ones that aren't mentioned stay as they are, so that people who change them at
+/// the same time don't undo each other's work.
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields)
 pub struct TeamPatch {
     pub name: Option<str> = .None
     pub triage: Option<bool> = .None
-    pub add_members: Vec<str> = []
-    pub remove_members: Vec<str> = []
+    /// Adds whoever sends this.
+    pub join: bool = false
+    pub add_members: Vec<i64> = []
+    pub remove_members: Vec<i64> = []
 }
 
 pub fn change_team(actor: Actor, id: i64, patch: TeamPatch) -> Team needs { sql.Db } fails { Error } {
@@ -28,9 +31,13 @@ pub fn change_team(actor: Actor, id: i64, patch: TeamPatch) -> Team needs { sql.
             let label = clean("A team name", raw, MAX_NAME)?
             run_in(sql"UPDATE teams SET name = $label WHERE id = $id")?
         }
-        for name in patch.add_members { join_team_in(id, named_id_in("users", "person", name)?)? }
-        for name in patch.remove_members {
-            let person = named_id_in("users", "person", name)?
+        if patch.join { join_team_in(id, person_id_in(actor)? ?? fail no_person())? }
+        for person in patch.add_members {
+            check_person_in(person)?
+            join_team_in(id, person)?
+        }
+        for person in patch.remove_members {
+            check_person_in(person)?
             run_in(sql"DELETE FROM team_members WHERE team_id = $id AND user_id = $person")?
         }
         if patch.triage is .Some(on) { set_triage_in(actor, id, on)? }
@@ -76,6 +83,13 @@ priv fn team_by_id_in(id: i64) -> Team needs { sql.Db } fails { Error } {
     fail not_found("That team no longer exists.")
 }
 
+priv fn check_person_in(id: i64) needs { sql.Db } fails { Error } {
+    let found = sql"SELECT id FROM users WHERE id = $id".scalar_opt<i64>() catch { e => fail storage(e) }
+    if found is .None { fail no_person() }
+}
+
+priv fn no_person() -> Error { not_found("That person no longer exists.") }
+
 priv fn join_team_in(team: i64, person: i64) needs { sql.Db } fails { Error } {
     run_in(sql"INSERT OR IGNORE INTO team_members(team_id, user_id) VALUES($team, $person)")?
 }
@@ -94,6 +108,9 @@ priv fn set_triage_in(actor: Actor, team: i64, on: bool) needs { sql.Db } fails 
 }
 
 priv fn person_id_in(actor: Actor) -> Option<i64> needs { sql.Db } fails { Error } {
+    if actor.user is .Some(user) {
+        return sql"SELECT id FROM users WHERE id = $user".scalar_opt<i64>() catch { e => fail storage(e) }
+    }
     let .Some(name) = actor.person.clone() else { return .None }
     sql"SELECT id FROM users WHERE name = $name".scalar_opt<i64>() catch { e => fail storage(e) }
 }
