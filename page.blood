@@ -382,8 +382,10 @@ async function api(method, path, body) {
   let res
   try {
     const file = body instanceof Blob
-    res = await fetch('/api/' + path, { method, headers: body ? { 'Content-Type': file ? body.type : 'application/json' } : {}, body: file ? body : body ? JSON.stringify(body) : undefined })
+    res = await fetch('/api/' + path, { method, headers: { ...(login && { 'Ptrack-Login': login }), ...(body && { 'Content-Type': file ? body.type : 'application/json' }) }, body: file ? body : body ? JSON.stringify(body) : undefined })
   } catch { throw new Error("Can't reach ptrack. Is it still running?") }
+  // Somebody else signed in, and the server did nothing. This waits for the page to load again for them.
+  if (res.status === 412) { replace(); await unsure }
   const data = await res.json().catch(() => ({}))
   // The session ran out, or was ended somewhere else.
   if (res.status === 401 && ws && path !== 'password') { location.reload(); throw new Error('Sign in again.') }
@@ -2641,6 +2643,13 @@ function hide() {
   // Not every browser takes the focus from what is hidden, and typing would go on there.
   focused?.blur()
 }
+/** Loads the page again for somebody else who signed in. What is hidden stays hidden until then. */
+function replace() {
+  if (replaced) return
+  replaced = true
+  hide()
+  location.reload()
+}
 // Before any other listener gets the key. Escape would close an open dialog by itself.
 addEventListener('keydown', (e) => { if (unsure) { e.stopImmediatePropagation(); if (e.key === 'Escape') e.preventDefault() } }, true)
 /** Picks up changes made elsewhere, such as by an agent over MCP. */
@@ -2651,7 +2660,7 @@ async function check() {
     const now = await api('GET', 'revision')
     if (replaced) return
     // Somebody else signed in from another tab, and must not find what was being typed here.
-    if (now.login !== login) { replaced = true; hide(); location.reload(); return }
+    if (now.login !== login) { replace(); return }
     if (unsure) {
       // Somebody can have signed in after this was asked. That has been asked again.
       if (before !== told) return
