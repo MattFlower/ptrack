@@ -201,11 +201,16 @@ test "bad values are refused with a reason" {
         let _ = quick("A")?
         assert (try quick("   ")) is .Err(Error.Invalid { .. })
         assert (try quick("Two\nlines")) is .Err(Error.Invalid { .. })
-        for bad in ["Release\u{7f}Notes", "Release\u{80}Notes", "Release\u{85}Notes", "Release\u{9f}Notes", "Release\u{2028}Notes", "Release\u{2029}Notes"] {
+        for bad in [
+            "Release\u{7f}Notes", "Release\u{80}Notes", "Release\u{85}Notes", "Release\u{9f}Notes",
+            "Release\u{2028}Notes", "Release\u{2029}Notes",
+            "\u{202a}SPO", "\u{202b}SPO", "SPO\u{202c}", "\u{202d}SPO", "\u{202e}SPO\u{202c}",
+            "\u{2066}SPO\u{2069}", "\u{2067}SPO", "\u{2068}SPO", "SPO\u{2069}",
+        ] {
             assert (try quick(bad)) is .Err(Error.Invalid { .. })
         }
-        // Next to the characters above, or written with some of the same bytes.
-        for good in ["Release~Notés", "Release\u{a0}Notes", "£5 at 20°", "Àß", "“Release‧Notes” – draft…"] { assert quick(good)?.title == good }
+        // Next to the characters above, or written with some of the same bytes, and directional marks.
+        for good in ["Release~Notés", "Release\u{a0}Notes", "£5 at 20°", "Àß", "“Release‧Notes” – draft…", "10\u{202f}ms", "שלום\u{200f}!", "A\u{200e}B", "مرحبا\u{061c}!"] { assert quick(good)?.title == good }
         assert (try update_issue(Actor.of("a"), "PT-1", IssuePatch { due_date: .Set("2026-02-30") })) is .Err(Error.Invalid { .. })
         assert (try update_issue(Actor.of("a"), "PT-1", IssuePatch { estimate: .Set(-1) })) is .Err(Error.Invalid { .. })
         assert (try get_issue("PT-99")) is .Err(Error.NotFound { .. })
@@ -608,14 +613,14 @@ test "a Linear import stores no control characters in names and titles" {
         migrate()?
         let kept = create_named(.Label, "Release Notes", .None)?.id
         let data = read_linear()?
-        for i in 0..data.teams.len() { if data.teams[i].id == "t1" { data.teams[i].name = "Engi\u{7f}neering" } }
+        for i in 0..data.teams.len() { if data.teams[i].id == "t1" { data.teams[i].name = "\u{202e}Engi\u{7f}neering\u{202c}" } }
         for i in 0..data.users.len() {
             // Without a name, the name they are shown with counts.
-            if data.users[i].id == "u1" { data.users[i].name = "\u{7f}"; data.users[i].display_name = "Sam\u{1f}Lee" }
-            if data.users[i].id == "u2" { data.users[i].name = "Zoë\u{1}Lee" }
+            if data.users[i].id == "u1" { data.users[i].name = "\u{7f}\u{202e}\u{202c}"; data.users[i].display_name = "Sam\u{1f}Lee" }
+            if data.users[i].id == "u2" { data.users[i].name = "\u{2066}Zoë\u{1}Lee\u{2069}" }
         }
         data.users.push(LinearUser { id: "u3", name: "", display_name: "\u{1}" })
-        data.projects[0].name = "Lau\u{85}nch"
+        data.projects[0].name = "\u{202e}Lau\u{85}nch\u{202c}"
         for i in 0..data.labels.len() {
             if data.labels[i].id == "l1" { data.labels[i].name = "Release\u{7f}Notes" }
             // Label lists are read with this one between the names.
@@ -654,16 +659,20 @@ test "a Linear import stores no control characters in names and titles" {
     }
 }
 
-test "a Linear import refuses a team key that could add lines to its messages" {
+test "a Linear import refuses a team key that could add lines or reorder text" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
         let data = read_linear()?
-        data.teams = [LinearTeam { id: "t1", key: "ENG", name: "Engi\nneering" }, LinearTeam { id: "t2", key: "OPS", name: "Ops" }]
-        for key in ["ENG\n  1 images", "\nENG", "ENG\r", "E\u{1b}NG", "ENG\u{85}", "E\u{2028}NG"] {
+        data.teams = [LinearTeam { id: "t1", key: "ENG", name: "\u{202e}Engi\nneering\u{202c}" }, LinearTeam { id: "t2", key: "OPS", name: "Ops" }]
+        for key in ["ENG\n  1 images", "\nENG", "ENG\r", "E\u{1b}NG", "ENG\u{85}", "E\u{2028}NG", "\u{202e}SPO\u{202c}", "E\u{202a}NG", "E\u{2066}NG", "E\u{2069}NG"] {
             data.teams[0].key = key.clone()
             let refused = (try import_linear(data, [], false)).err()
             assert refused == .Some(Error.Invalid { message: "The key of the Linear team \"Engi neering\" contains a line break or control character. Nothing was imported. Change the key in Linear, or name the other teams with --team." })
         }
+        // A team named with a right-to-left override doesn't read as another team in the error.
+        data.teams[0] = LinearTeam { id: "t1", key: "ENG\n", name: "\u{202e}SPO\u{202c}" }
+        assert (try import_linear(data, [], false)).err() == .Some(Error.Invalid { message: "The key of the Linear team \"SPO\" contains a line break or control character. Nothing was imported. Change the key in Linear, or name the other teams with --team." })
+        data.teams[0].name = "Engineering"
         assert list_teams()?.len() == 1
         assert sql"SELECT count(*) FROM images".scalar<i64>()? == 0
         // It doesn't matter for an import that leaves the team out.
@@ -678,7 +687,7 @@ test "a Linear import refuses a team key that could add lines to its messages" {
 test "a Linear import stores attachment addresses that programs can send back" {
     assert plain_address("https://example.org/a b?q=é%20#x") == "https://example.org/a b?q=é%20#x"
     assert plain_address("https://example.org/release\u{85}notes") == "https://example.org/release%C2%85notes"
-    assert plain_address("https://example.org/\u{0}\u{1f}\u{7f}\u{2028}\u{2029}") == "https://example.org/%00%1F%7F%E2%80%A8%E2%80%A9"
+    assert plain_address("https://example.org/\u{0}\u{1f}\u{7f}\u{2028}\u{2029}\u{202e}\u{2066}\u{2069}") == "https://example.org/%00%1F%7F%E2%80%A8%E2%80%A9%E2%80%AE%E2%81%A6%E2%81%A9"
     // Browsers ignore these.
     assert plain_address("\u{0} https://exam\r\nple.org/\ta\n") == "https://example.org/a"
     assert plain_address(" \n") == ""
@@ -842,6 +851,23 @@ test "a Linear import recognizes its files with the port named, and keeps other 
     assert files.is_empty()
     // One in an attachment's address is encoded, so the whole address is found.
     assert link_address("https://uploads.linear.app/w/plan`v2.png") == "https://uploads.linear.app/w/plan%60v2.png"
+
+    // A bidi control doesn't end an address on the page, so it doesn't cut a file address short.
+    files = []
+    find_files("https://uploads.linear.app/w/shot\u{2066}draft.png", mut files)
+    assert files == ["https://uploads.linear.app/w/shot\u{2066}draft.png"]
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.issues[0].description = .Some("https://uploads.linear.app/w/shot\u{2066}draft.png")
+        data.comments = []
+        data.attachments = []
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.images == 0 && done.left.len() == 1
+        assert get_issue("ENG-9")?.issue.description == "https://uploads.linear.app/w/shot\u{2066}draft.png"
+    }
 
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
@@ -1187,6 +1213,85 @@ test "an import finds people who have had a \"(via\" in their name since before 
             let found = import_linear(staffed(read_linear()?, [("u1", "SAM (via Slack)")], [(1, "u1")]), [], false)?
             assert worker(1)? == "Sam (via Slack)" && list_users()?.len() == 1 && found.guessed.is_empty()
         }
+    }
+}
+
+test "a later import keeps earlier bidi-named records together and off other people" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        // Existing clean records alongside ones an earlier import stored with bidi controls.
+        let bidi_project = "\u{202e}Launch\u{202c}"
+        let bidi_label = "\u{202e}Release\u{202c}"
+        let bidi_status_key = "\u{202e}review\u{202c}"
+        let bidi_status_name = "\u{202e}Review\u{202c}"
+        let clean_project = create_named(.Project, "Launch", .None)?.id
+        let old_project = create_named(.Project, "OldP", .None)?.id
+        run_in(sql"UPDATE projects SET name = $bidi_project WHERE id = $old_project")?
+        let clean_label = create_named(.Label, "Release", .None)?.id
+        let old_label = create_named(.Label, "OldL", .None)?.id
+        run_in(sql"UPDATE labels SET name = $bidi_label WHERE id = $old_label")?
+        let _ = create_status("Review", "started")?
+        let old_status = create_status("OldS", "started")?.id
+        run_in(sql"UPDATE statuses SET key = $bidi_status_key, name = $bidi_status_name WHERE id = $old_status")?
+
+        let data = read_linear()?
+        data.projects[0].name = bidi_project.clone()
+        for i in 0..data.labels.len() { if data.labels[i].id == "l1" { data.labels[i].name = bidi_label.clone() } }
+        for i in 0..data.issues.len() {
+            if data.issues[i].id == "i1" { data.issues[i].state = LinearState { name: bidi_status_name.clone(), kind: "started" } }
+        }
+        let done = import_linear(data, ["ENG"], false)?
+        assert !done.statuses.contains("Review") && !done.statuses.contains(bidi_status_name)
+        let top = get_issue("ENG-7")?
+        assert top.issue.project == .Some(bidi_project)
+        assert top.issue.labels.contains(bidi_label)
+        assert top.issue.status == bidi_status_key
+        assert sql"SELECT count(*) FROM projects".scalar<i64>()? == 2
+        assert sql"SELECT project_id FROM issues WHERE number = 7".scalar<i64>()? == old_project && old_project != clean_project
+        assert sql"SELECT count(*) FROM labels WHERE name LIKE '%Release%'".scalar<i64>()? == 2
+        assert clean_label != old_label
+    }
+
+    // A bidi control cut off by the byte limit doesn't make an import match a shorter clean project.
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let prefix = "A".repeat(MAX_NAME - 2)
+        let shorter = create_named(.Project, prefix, .None)?.id
+        let exact = create_named(.Project, "$prefix Z", .None)?.id
+        let data = read_linear()?
+        data.projects[0].name = "$prefix\u{202e}Z"
+        let _ = import_linear(data, ["ENG"], false)?
+        assert sql"SELECT project_id FROM issues WHERE number = 7".scalar<i64>()? == exact && exact != shorter
+    }
+
+    // A previously comment-only author with bidi controls doesn't take over a local user's account.
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let bidi_sam = "\u{202e}Sam\u{202c}"
+        let bidi_only = "\u{202e}\u{202c}"
+        let local_sam = create_named(.User, "Sam", .None)?.id
+        run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', $bidi_sam)")?
+        run_in(sql"INSERT INTO import_people(source, name) VALUES('u2', $bidi_only)")?
+        let data = staffed(read_linear()?, [("u1", bidi_sam.clone()), ("u2", bidi_only.clone())], [(1, "u1"), (2, "u2")])
+        let _ = import_linear(data, [], false)?
+        assert worker(1)? == "Sam 2" && worker(2)? == "Unnamed"
+        assert sql"SELECT user_id FROM import_people WHERE source = 'u1'".scalar<i64>()? != local_sam
+        assert list_users()?.len() == 3
+    }
+
+    // If an older version already stored a user with that bidi name, the author links to them.
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let bidi_sam = "\u{202e}Sam\u{202c}"
+        let _ = create_named(.User, "Sam", .None)?.id
+        let old_sam = create_named(.User, "Old", .None)?.id
+        run_in(sql"UPDATE users SET name = $bidi_sam WHERE id = $old_sam")?
+        run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', $bidi_sam)")?
+        let data = staffed(read_linear()?, [("u1", bidi_sam.clone())], [(1, "u1")])
+        let _ = import_linear(data, [], false)?
+        assert worker(1)? == bidi_sam
+        assert sql"SELECT user_id FROM import_people WHERE source = 'u1'".scalar<i64>()? == old_sam
+        assert list_users()?.len() == 2
     }
 }
 
