@@ -450,14 +450,16 @@ async function act(work) {
   try { await work(); await refresh(); return true } catch (e) { toast(e.message); await refresh().catch(() => {}); while (pressed) await pressed; return false }
 }
 
-let wsAsked = 0, wsShown = 0
+let wsAsked = 0, wsShown = 0, wsOverlap = 0
 async function refresh() {
   const seen = ++wsAsked
   const next = await api('GET', 'workspace')
   while (pressed) await pressed
-  // An older answer that arrived late must not replace a newer workspace.
-  if (seen > wsShown) {
+  // An older request must not replace a newer one, and an overlapping one must not lower the
+  // revision. A request started after the current workspace was installed may lower it (e.g. restore).
+  if (seen > wsShown && (seen > wsOverlap || !ws || next.revision > ws.revision)) {
     wsShown = seen
+    wsOverlap = wsAsked
     // Filters somebody is still changing are left alone.
     const follow = place.page === 'view' && !viewChanged()
     ws = next
@@ -475,7 +477,11 @@ async function refresh() {
     if (detail && detail.issue.identifier === id && detail.asked < asked) {
       // It was already being opened again when this was asked, so only a new answer can be relied on.
       if (detail.opened !== opened) return refresh()
-      if (now) detail = { ...now, asked, opened, failed: detail.failed }
+      if (now) {
+        const saved = titled.get(issueKey(now.issue))
+        if (saved && asked > saved.at) titled.delete(issueKey(now.issue))
+        detail = { ...now, asked, opened, failed: detail.failed }
+      }
       // Only a deleted issue closes. Any other failure may be over soon.
       else if (!gone) detail.failed = Math.max(detail.failed, asked)
       else {
@@ -1283,6 +1289,10 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
     stay(mine, push)
     return
   }
+  const saved = titled.get(issueKey(loaded.issue))
+  const stale = !!saved && asked < saved.at
+  if (saved && !stale) titled.delete(issueKey(loaded.issue))
+  if (stale) { loaded.issue.title = saved.title; asked = saved.at }
   const again = detail && detail.issue.identifier === loaded.issue.identifier
   // If a refresh that was asked later already shows this issue, then this answer is out of date.
   if (!again || detail.asked < asked) detail = { ...loaded, asked, opened: mine, failed: again ? detail.failed : 0 }
@@ -1291,7 +1301,7 @@ async function openIssue(id, { push = true, keep = false, from } = {}) {
   render(); $('panel').scrollTop = 0
   // The second answer can be out of date as well. It shows until a refresh has a newer one, which starts
   // now, and again with the next poll if it fails.
-  if (known !== ws.revision) { detail.failed = ++asks; check() }
+  if (stale || known !== ws.revision) { detail.failed = ++asks; check() }
 }
 /** Goes back to what was there before an issue started to load that doesn't open after all. */
 function stay({ id, from }, push = true) {
@@ -1363,11 +1373,14 @@ function turnOn() {
   if (held && document.activeElement === document.body) held.focus({ preventScroll: true })
 }
 
+const issueKey = (i) => i.identifier + ' ' + i.created_at
 /**
  * The drafts of every issue that was open, until ptrack is loaded again. They are found by when it was created
  * too, because a team that is deleted and added again starts over with the same identifiers.
  */
 const kept = {}
+/** The last title this page saved or confirmed for an issue, with its `asks` number, so an older GET on reopen can't redraw the old title. */
+const titled = new Map()
 /**
  * The drafts of an issue that opens: what was typed there before and neither saved nor cancelled. Each one
  * has its `text` and what that was `from`, so an editor in which nothing was changed is closed by now.
@@ -1376,7 +1389,7 @@ const kept = {}
  * couldn't be saved, because the issue can have another one by now.
  */
 function draftsOf(i) {
-  const all = kept[i.identifier + ' ' + i.created_at] ??= {}
+  const all = kept[issueKey(i)] ??= {}
   dropTitle(all)
   for (const [key, draft] of Object.entries(all)) if (draft.text === draft.from && !draft.busy && !draft.failed) delete all[key]
   return all
@@ -1480,6 +1493,19 @@ function titleBox(i) {
     if (!mine.title.busy) sync(mine.title)
   }
   const updateNote = () => boxOf(mine, 'title')?.nextSibling.update()
+  // Updates what the panel knows about this title and advances `detail.asked`, so a detail GET started before
+  // this change can't redraw the old title over it. `detail.failed` stays ahead until a newer refresh finishes.
+  const remember = (draft, title) => {
+    const at = ++asks
+    draft.from = draft.known = title
+    draft.asked = at
+    titled.set(issueKey(i), { title, at })
+    if (drafts === mine && detail?.issue.identifier === i.identifier) {
+      detail.issue.title = title
+      detail.asked = at
+      detail.failed = ++asks
+    }
+  }
   const sendTitle = async (draft, title, again, known) => {
     const send = async (from) => {
       try { await api('PATCH', 'issues/' + i.identifier, { title, title_from: from }) } catch (e) {
@@ -1494,9 +1520,7 @@ function titleBox(i) {
       if (e.status !== 409 || !again || !draft.tried?.size) throw e
       const now = (await api('GET', 'issues/' + i.identifier)).issue.title
       if (!draft.tried.has(now)) throw e
-      draft.from = draft.known = now
-      draft.asked = asks
-      if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = now
+      remember(draft, now)
       if (now === title) return
       await send(now)
     }
@@ -1540,9 +1564,7 @@ function titleBox(i) {
         draft.failed = false
         draft.tried = null
         // Shows until the issue is loaded again, or for longer if that fails.
-        draft.from = draft.known = title
-        draft.asked = asks
-        if (drafts === mine && detail?.issue.identifier === i.identifier) detail.issue.title = title
+        remember(draft, title)
         needRefresh = true
         error = null
         if (!draft.next && draft.text === draft.sent.raw && mine.title === draft) delete mine.title
@@ -2372,6 +2394,8 @@ function manage() {
 
 // ---- Signing in and your account ----
 
+/** While the sign-in form waits for an answer. Loading the page again then could lose who that signs in. */
+let signingIn = false
 function gate(logins) {
   for (const id of ['bar', 'stage']) $(id).hidden = true
   $('gate').hidden = false
@@ -2387,8 +2411,13 @@ function gate(logins) {
   const button = h('button.btn.main', null, 'Sign in')
   $('gate').replaceChildren(h('form.form', { onsubmit: async (e) => {
     e.preventDefault()
-    button.disabled = true
-    try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) { wrong.textContent = e.message; button.disabled = false; password.select() }
+    button.disabled = signingIn = true
+    try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) {
+      signingIn = false
+      // Somebody signed in from another tab in the meantime, which has already emptied this form.
+      if (told) { location.reload(); return }
+      wrong.textContent = e.message; button.disabled = false; password.select()
+    }
   } }, brand, h('label', null, 'Name', name), h('label', null, 'Password', password), wrong, button))
   name.focus()
 }
@@ -2644,11 +2673,21 @@ async function check() {
 const poll = () => { if (!document.hidden) check() }
 /** Signing in tells the other tabs, which hide what they show and check at once who that was, also in the background. */
 const tabs = new BroadcastChannel('ptrack')
-tabs.onmessage = () => { told++; if (ws) { hide(); check() } }
+tabs.onmessage = () => {
+  told++
+  if (ws) { hide(); check(); return }
+  // While the page still loads, `start` looks at `told` itself.
+  if ($('gate').hidden) return
+  // What was typed into the sign-in form can be somebody else's by now, so it goes at once, however long loading takes.
+  $('gate').replaceChildren()
+  if (!signingIn) location.reload()
+}
 setInterval(poll, 2000)
 document.addEventListener('visibilitychange', poll)
 async function start() {
   const session = await api('GET', 'session')
+  // Somebody can have signed in after this was asked.
+  if (!session.me && told) { location.reload(); return }
   if (!session.me) { gate(session.logins); return }
   login = session.login
   ws = await api('GET', 'workspace')
