@@ -323,6 +323,44 @@ test "the number of a deleted comment never goes to another one" {
     }
 }
 
+test "the number of something deleted never goes to another one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        for title in ["A", "B", "C", "D"] { let _ = quick(title)? }
+        provide { Web([]) } {
+            // Whoever is behind still has the number of the first one, and there is a second one by then.
+            for (kind, table, rest) in [("users", "users", ""), ("projects", "projects", ""), ("labels", "labels", ""), ("teams", "teams", r#","key":"NAME""#), ("statuses", "statuses", r#","kind":"backlog""#), ("keys", "api_keys", r#","scopes":["full"]"#)] {
+                let input = "{\"name\":\"NAME\"$rest}"
+                assert send(me, .Post, "/api/$kind", input.replace("NAME", "ONE")).status == 201
+                let first = newest_in(table)?
+                assert send(me, .Delete, "/api/$kind/$first", "").status == 200
+                assert send(me, .Post, "/api/$kind", input.replace("NAME", "TWO")).status == 201
+                let second = newest_in(table)?
+                assert second > first
+                if kind != "keys" { assert send(me, .Patch, "/api/$kind/$first", r#"{"name":"Other"}"#).status == 404 }
+                assert send(me, .Delete, "/api/$kind/$first", "").status == 404
+                assert sql"SELECT name FROM ${sql.ident(table)} WHERE id = $second".scalar<str>()? == "TWO"
+            }
+
+            add_relation("ada", "PT-1", "blocks", "PT-2")?
+            let link = get_issue("PT-1")?.relations[0].id
+            delete_relation(link)?
+            add_relation("ada", "PT-3", "blocks", "PT-4")?
+            assert send(me, .Delete, "/api/relations/$link", "").status == 404
+            assert (try call_tool(Actor.of("ada"), "unlink_issues", "{\"relation_id\":$link}")) is .Err(Error.NotFound { .. })
+            assert get_issue("PT-3")?.relations.len() == 1
+
+            let web = "https://example.com"
+            let attached = attach_in(1, "ada", web, .None, .None, "{}", false)?.0
+            remove_attachment("ada", attached)?
+            let _ = attach_in(3, "ada", web, .None, .None, "{}", false)?
+            assert send(me, .Delete, "/api/attachments/$attached", "").status == 404
+            assert get_issue("PT-3")?.attachments.len() == 1
+        }
+    }
+}
+
 test "other websites cannot reach the web API" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
@@ -690,7 +728,7 @@ priv fn worker(number: i64) -> str needs { sql.Db } fails { Error } {
 
 /// Makes earlier imports look like those of older versions, which didn't store who people became, and
 /// then upgrades the database.
-priv fn upgrade() needs { sql.Db } fails { Error, sql.Error } {
+priv fn upgrade() needs { sql.Db, sql.sqlite.Sqlite } fails { Error, sql.Error } {
     for table in ["import_people", "import_assigned"] { run_in(sql"DROP TABLE ${sql.ident(table)}")? }
     run_in(sql"DELETE FROM schema_migrations WHERE version > 8")?
     migrate()?
@@ -1374,7 +1412,7 @@ test "a project belongs to the teams it was added to and to those with issues in
             assert send(me, .Delete, path, "").status == 200
             assert list_projects()?.len() == 1
 
-            // Another project may get its number, but never what addresses use.
+            // Addresses use this, and another project never gets it either.
             let next = create_project("Next", .None, [])?
             assert next.uid != launch.uid && is_uuid(next.uid)
         }
@@ -1759,6 +1797,64 @@ test "comments in an older database keep their numbers, and new ones get higher 
         // They still go away with their issue.
         delete_issue(Actor.of("Ada"), "PT-1")?
         assert sql"SELECT count(*) FROM comments".scalar<i64>()? == 0
+    }
+}
+
+/// What a query finds, with every column that there is.
+priv fn found(query: str) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, query, [], 0)? else { fail sql.Error.Internal }
+    rows
+}
+
+test "an older database keeps everything when its tables get numbers that are never reused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations()[..11])?
+        let me = ada()?
+        let by = Actor.of("ada")
+        for name in ["Grace", "Gone"] { let _ = create_named(.User, name, .None)? }
+        let web = create_team(by, "WEB", "Website")?
+        let _ = change_team(by, web.id, TeamPatch { triage: .Some(true), add_members: ["Grace"] })?
+        let launch = create_project("Launch", .None, ["WEB"])?
+        // With foreign keys on, everyone would leave their teams here, so it has to fail.
+        assert (try sql.migrate(migrations())) is .Err(sql.Error.ForeignKeyViolation)
+        assert list_teams()?[1].members == ["ada", "Grace"]
+        for title in ["A", "B", "C"] { let _ = create_issue(by, NewIssue { title: title.clone(), assignee: .Some("Grace"), project: .Some("Launch"), labels: ["Bug", "Chore"], team: .Some("WEB") })? }
+        add_relation("ada", "WEB-1", "blocks", "WEB-2")?
+        add_relation("ada", "WEB-3", "duplicate_of", "WEB-1")?
+        let _ = attach_in(1, "ada", "https://example.com", .None, .Some("Build"), r#"{"n":1}"#, false)?
+        let _ = create_view(NewView { team: "WEB", name: "Mine", filters: ViewFilters { status: ["todo", "done"], assignee: .Some("Grace"), project: .Some("Launch"), label: .Some("Bug") } })?
+        let _ = key_for("laptop", ["read"], .Some(["WEB"]))?
+        let _ = add_comment("ada", "WEB-1", "Hello")?
+        run_in(sql"INSERT INTO imports(source, issue_id) SELECT 'l' || id, id FROM issues")?
+        run_in(sql"INSERT INTO import_people(source, name, user_id) SELECT 'l' || id, name, id FROM users")?
+        run_in(sql"INSERT INTO import_assigned(user_id, name) SELECT id, name FROM users")?
+        // A page can still show these after the update.
+        let person = newest_in("users")?
+        delete_named(by, .User, person)?
+        let link = newest_in("relations")?
+        delete_relation(link)?
+
+        let tables = ["meta", "teams", "users", "projects", "labels", "statuses", "issues", "issue_labels", "relations", "comments", "activity", "imports", "accounts", "sessions", "api_keys", "api_key_teams", "attachments", "project_teams", "views", "view_statuses", "team_members", "import_people", "import_assigned"]
+        let before = [found("SELECT * FROM $t ORDER BY rowid")? for t in tables]
+        for rows in before { assert !rows.is_empty() }
+        migrate()?
+        for i in 0..tables.len() { assert found("SELECT * FROM ${tables[i]} ORDER BY rowid")? == before[i] }
+        assert found("PRAGMA foreign_key_check")?.is_empty()
+
+        assert create_named(.User, "Next", .None)?.id > person
+        add_relation("ada", "WEB-2", "related", "WEB-3")?
+        assert newest_in("relations")? > link
+        // Names are still taken whatever their case, and rows still go away with what they belong to.
+        assert (try create_named(.User, "GRACE", .None)) is .Err(Error.Conflict { .. })
+        assert (try create_team(by, "web", "Other")) is .Err(Error.Conflict { .. })
+        delete_named(by, .User, sql"SELECT id FROM users WHERE name = 'Grace'".scalar<i64>()?)?
+        delete_named(by, .Project, launch.id)?
+        let left = get_issue("WEB-1")?.issue
+        assert left.assignee == .None && left.project == .None && list_views()?.is_empty() && list_teams()?[1].members == ["ada"]
+        delete_issue(by, "WEB-1")?
+        assert sql"SELECT count(*) FROM relations WHERE kind = 'blocks'".scalar<i64>()? == 0 && sql"SELECT count(*) FROM attachments".scalar<i64>()? == 0
+        remove_login("ada")?
+        assert found("SELECT * FROM api_keys")?.is_empty() && found("SELECT * FROM api_key_teams")?.is_empty() && session_caller(me)? is .Nobody
     }
 }
 
