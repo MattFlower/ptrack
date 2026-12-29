@@ -514,6 +514,42 @@ test "a Linear import keeps identifiers, dates, people, links and comments" {
     }
 }
 
+test "a Linear import keeps a text that is too long to save, and lists it" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        // The limit counts bytes, and "é" takes two.
+        let fits = "é".repeat(MAX_BODY / 2)
+        let long = "${fits}x"
+        // With the address of the copy this gets longer than the limit, though Linear's text isn't.
+        let image = "![](https://uploads.linear.app/w/shot) "
+        let grows = "$image${"x".repeat(MAX_BODY - image.len())}"
+        for i in 0..data.issues.len() {
+            if data.issues[i].id == "i1" { data.issues[i].description = .Some(grows.clone()) }
+            if data.issues[i].id == "i2" { data.issues[i].description = .Some(fits.clone()) }
+            if data.issues[i].id == "i4" { data.issues[i].description = .Some(long.clone()) }
+        }
+        for i in 0..data.comments.len() {
+            if data.comments[i].bot_actor is .Some(_) { data.comments[i].body = long.clone() }
+        }
+        let expected = ["ENG-7: the description", "OPS-1: the description", "ENG-7: a comment by GitHub (via Linear bot)"]
+        for dry_run in [true, false] {
+            let done = import_linear(data, [], dry_run)?
+            assert done.long.len() == expected.len()
+            for line in expected { assert done.long.contains(line.clone()) && done.report(dry_run).contains("  $line\n") }
+        }
+        assert get_issue("OPS-1")?.issue.description == long
+        assert get_issue("ENG-7")?.comments[1].body == long
+        assert get_issue("ENG-7")?.issue.description.len() > MAX_BODY
+        // Only what a run adds is listed.
+        assert import_linear(data, [], false)?.long.is_empty()
+
+        // Such a text can be replaced by a shorter one.
+        let _ = update_issue(Actor.of("ada"), "OPS-1", IssuePatch { description: .Set(fits.clone()), description_from: .Some(long.clone()) })?
+        assert get_issue("OPS-1")?.issue.description == fits
+    }
+}
+
 test "a Linear import leaves out a parent that would close a loop" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?

@@ -221,6 +221,8 @@ pub struct ImportSummary {
     pub loops: Vec<str> = []
     /// Keys of the teams that everyone in ptrack became a member of.
     pub joined: Vec<str> = []
+    /// New descriptions and comments that are longer than ptrack saves.
+    pub long: Vec<str> = []
 }
 
 /// Finds the status with the same name as Linear's, or adds it. Triage is the same thing in both,
@@ -391,6 +393,14 @@ priv fn rewrite_texts_in(copies: Map<str, str>) needs { sql.Db } fails { Error }
     }
 }
 
+/// Says which descriptions and comments are longer than ptrack saves, each with its issue's id. They
+/// are kept whole, because cutting them off would lose text.
+priv fn long_texts_in() -> Vec<TextRow> needs { sql.Db } fails { Error } {
+    let max = MAX_BODY.to_i64()
+    // As bytes, which is what the limit counts.
+    sql"SELECT i.id, t.key || '-' || i.number || ': the description' AS text FROM issues i JOIN teams t ON t.id = i.team_id WHERE length(CAST(i.description AS BLOB)) > $max UNION ALL SELECT i.id, t.key || '-' || i.number || ': a comment by ' || c.author AS text FROM comments c JOIN issues i ON i.id = c.issue_id JOIN teams t ON t.id = i.team_id WHERE length(CAST(c.body AS BLOB)) > $max".query_as<TextRow>() catch { e => fail storage(e) }
+}
+
 /// Linear ids of issues made by earlier runs, with their ptrack ids.
 priv fn imported_in() -> Map<str, i64> needs { sql.Db } fails { Error } {
     let out: Map<str, i64> = Map.new()
@@ -424,7 +434,8 @@ priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, dry_run: bool
             let bytes = LinearApi.download(file)?
             if !dry_run { add_image(bytes, .Some(file.clone()))? }
             else if image_type(bytes) is .None { fail invalid("It isn't an image ptrack can show.") }
-            else { "0" }
+            // As long as a real id, so that a dry run finds the same texts too long.
+            else { "0".repeat(32) }
         }
         match copied {
             .Ok(id) => { out.insert(file, id) }
@@ -655,6 +666,8 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     let last_team = sql"SELECT COALESCE(MAX(id), 0) FROM teams".scalar<i64>() catch { e => fail storage(e) }
     let fresh: Set<str> = Set.new()
     let clashes: Vec<str> = []
+    // The ptrack ids of the new issues.
+    let made: Set<i64> = Set.new()
     // Each new issue that has a parent, with its identifier and the parent's Linear id.
     let parents: Vec<(i64, str, str)> = []
 
@@ -684,6 +697,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
         run_in(sql"INSERT INTO imports(source, issue_id) VALUES($source, $id)")?
         known.insert(i.id.clone(), id)
         fresh.insert(i.id.clone())
+        made.insert(id)
         if i.parent is .Some(p) { parents.push((id, "${team.key}-$number", p.id.clone())) }
         out.issues += 1
     }
@@ -749,6 +763,8 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, copies: 
     }
     // This comes last, when every issue that a text may mention exists.
     rewrite_texts_in(copies)?
+    // Rewriting changes how long a text is, so they are measured after it.
+    for t in long_texts_in()? { if made.contains(t.id) { out.long.push(t.text.clone()) } }
     run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?
     out
 }
@@ -814,6 +830,8 @@ pub fn ImportSummary.report(s: ImportSummary, dry_run: bool) -> str {
     if !s.joined.is_empty() { out.push("  everyone becomes a member of: ${join(s.joined) ?? ""}\n") }
     if !s.kinds.is_empty() { out.push("These statuses are of another kind in ptrack:\n") }
     for line in s.kinds { out.push("  $line\n") }
+    if !s.long.is_empty() { out.push("These texts are longer than $MAX_BODY bytes. An import keeps them whole, but ptrack can't save a change to one unless it makes the text that short:\n") }
+    for line in s.long { out.push("  $line\n") }
     if !s.left.is_empty() { out.push("These files stay in Linear, so save them yourself before you close your account:\n") }
     for line in s.left { out.push("  $line\n") }
     out
