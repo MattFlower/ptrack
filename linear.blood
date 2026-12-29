@@ -324,7 +324,9 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         let joined = start == next && next > 0
         let before = lower[start..at].clone()
         // A link within a site has no `://`. `NAME?=` is how a Makefile sets a default, not a query.
-        let query = before.contains("?") && before.ends_with("=") && !before.ends_with("?=")
+        let query = false
+        // After `]:` is where a Markdown reference leads, whatever its name has in it.
+        if (try before.find("?")).ok() is .Some(q) && !before.ends_with("]:") { query = before[..q].contains("/") || !before[q + 1..].starts_with("=") }
         if !joined && !before.contains("://") && !query { return .Some(at) }
         next = at + LINEAR_FILES.len()
     }
