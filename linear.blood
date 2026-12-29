@@ -274,12 +274,15 @@ priv fn status_named(all: [Status], name: str) -> Option<Status> {
 priv const LINEAR_FILES: str = "https://uploads.linear.app/"
 priv const LINEAR_SITE: str = "https://linear.app/"
 
+/// Whether an address in a text can't go on past this byte.
+priv fn ends_url(c: u8) -> bool { c <= ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\\' }
+
 /// The length of the address that `text` starts with.
 priv fn url_len(text: str) -> u64 {
     let n: u64 = 0
     while n < text.len() {
         let c = text.byte(n)
-        if c <= ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\\' { break }
+        if ends_url(c) { break }
         n += 1
     }
     // Punctuation at the end belongs to the sentence.
@@ -293,8 +296,17 @@ priv fn url_len(text: str) -> u64 {
 
 /// Where the next file stored by Linear starts in `text`. Capitals make no difference in the start of
 /// its address. `lower` is `text` in lower case, which has every byte in the same place.
+///
+/// One inside another address, such as in its query, is part of that address and not a file.
 priv fn next_file(lower: str, from: u64) -> Option<u64> {
-    if (try lower[from..].find(LINEAR_FILES)).ok() is .Some(skip) { return .Some(from + skip) }
+    let next = from
+    while (try lower[next..].find(LINEAR_FILES)).ok() is .Some(skip) {
+        let at = next + skip
+        let start = at
+        while start > 0 && !ends_url(lower.byte(start - 1)) { start -= 1 }
+        if !lower[start..at].contains("://") { return .Some(at) }
+        next = at + LINEAR_FILES.len()
+    }
     .None
 }
 

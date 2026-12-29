@@ -661,7 +661,9 @@ test "a Linear import recognizes its files whatever the capitals before the path
             LinearAttachment { title: "Plan", url: "HTTPS://Uploads.Linear.App/w/plan", issue: to.clone() },
             LinearAttachment { title: "Page", url: "HTTPS://Example.com/Page", issue: to },
         ]
-        data.comments[1].body = "![](https://UPLOADS.LINEAR.APP/w/shot) ![](Https://uploads.LINEAR.app/w/lost?signature=abc)"
+        // Inside another address, it is only a part of that one.
+        let nested = "[open](https://example.org/view?target=HTTPS://UPLOADS.LINEAR.APP/w/shot?signature=abc&mode=full)"
+        data.comments[1].body = "![](https://UPLOADS.LINEAR.APP/w/shot) ![](Https://uploads.LINEAR.app/w/lost?signature=abc) $nested"
         let done = import_linear(data, ["ENG"], false)?
         // Each file is copied or listed once, however its address was written.
         assert done.images == 1 && done.left.len() == 2 && done.links == 1
@@ -671,7 +673,7 @@ test "a Linear import recognizes its files whatever the capitals before the path
         assert top.attachments.len() == 1 && top.attachments[0].url == "HTTPS://Example.com/Page"
         let copy = sql"SELECT id FROM images".scalar<str>()?
         assert top.issue.description.contains("- [Shot](/images/$copy)\n- [Plan](HTTPS://Uploads.Linear.App/w/plan)")
-        assert top.comments[0].body == "![](/images/$copy) ![](Https://uploads.LINEAR.app/w/lost?signature=abc)"
+        assert top.comments[0].body == "![](/images/$copy) ![](Https://uploads.LINEAR.app/w/lost?signature=abc) $nested"
 
         // A later run tries the lost one again.
         data.issues = []
