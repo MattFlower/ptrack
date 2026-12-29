@@ -1431,6 +1431,37 @@ test "a page can tell when somebody else signs in" {
     }
 }
 
+test "what a page sends after somebody else signed in is refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        add_login("grace", "correct horse")?
+        let grace = sign_in("grace", "correct horse")?
+        let issue = quick("Ship")?.identifier
+        provide { Web([]) } {
+            let mine = login_seen(me)?
+            let comment = http.TestReq.post("/api/issues/$issue/comments").host("localhost:7878").header("Ptrack-Login", mine).body_json(r#"{"body":"Mine"}"#)
+            assert http.call_req(comment.clone().header("Cookie", "ptrack_session=$me")).status == 201
+            let before = revision()?
+            // The page was loaded for ada, but the browser has grace's cookie by now.
+            assert http.call_req(comment.clone().header("Cookie", "ptrack_session=$grace")).status == 412
+            assert revision()? == before
+            assert sql"SELECT count(*) FROM comments".scalar<i64>()? == 1
+            // That doesn't sign her out either, and the page can still ask who is signed in.
+            let hers = http.TestReq.new(.Delete, "/api/session").host("localhost:7878").header("Ptrack-Login", mine).header("Cookie", "ptrack_session=$grace")
+            assert http.call_req(hers).status == 412
+            assert send(grace, .Get, "/api/workspace", "").status == 200
+            let ask = http.TestReq.new(.Get, "/api/revision").host("localhost:7878").header("Ptrack-Login", mine).header("Cookie", "ptrack_session=$grace")
+            assert http.call_req(ask).status == 200
+            // Without a session it is still the answer that asks to sign in.
+            assert http.call_req(comment.clone()).status == 401
+            // An API key says by itself who it is for.
+            let key = create_key(session_caller(grace)?, NewKey { name: "agent" })?.key
+            assert http.call_req(comment.bearer(key)).status == 201
+        }
+    }
+}
+
 test "wrong passwords lock a login for a minute" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?

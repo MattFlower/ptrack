@@ -34,6 +34,8 @@ priv struct PasswordBody { current: str, password: str }
 priv struct SessionInfo { me: Option<str>, login: Option<str>, logins: bool }
 
 priv const COOKIE: str = "ptrack_session"
+/// The header in which a page says which login it was loaded for.
+priv const LOGIN_HEADER: str = "ptrack-login"
 
 priv const ROUTES: [(http.Method, str); 50] = [
     (.Get, "/"),
@@ -246,6 +248,11 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
         _ => (),
     }
     if caller is .Nobody { fail denied("Sign in first.") }
+    // The browser can have somebody else's cookie by now, and what the page sends isn't theirs. The page
+    // asks for the revision to find out who is signed in, so that one is always answered.
+    if caller is .Person { .. } && req.route_id() != 4 && req.header(LOGIN_HEADER) is .Some(login) && caller.login()? != .Some(login) {
+        return failure(412, "Somebody else is signed in now. Reload the page.")
+    }
     let me = caller.actor()
     if caller is .Key { access, .. } && !access.is_full() {
         match req.route_id() {
