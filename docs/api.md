@@ -105,7 +105,7 @@ A key without Read gets back only what it needs to refer to what it made: ids, t
 
 Limited keys work with `/graphql`. With `/mcp` they need Read and all teams, and each tool then checks its own permission. They don't work with the rest of `/api`, apart from images. A key can never create other keys or change a password.
 
-Every change is recorded as `Your Name (key name)`. A program that acts for other people can pass `createAsUser` when it creates something, and ptrack then shows `That Name (via key name)`. No person can have ` (via ` in their name, so such a name is never taken for a person. Somebody who got one from an older version of ptrack counts as a program until they are renamed, and what they wrote before that still does afterwards.
+Every change is recorded as `Your Name (key name)`. A program that acts for other people can pass `createAsUser` when it creates something, and ptrack then shows `That Name (via key name)`. No person can have ` (via ` in their name, so such a name is never taken for a person. Somebody may still have one from an older version of ptrack. What they wrote before ptrack stored who writes something counts as written by a program, even after they are renamed.
 
 ## What there is
 

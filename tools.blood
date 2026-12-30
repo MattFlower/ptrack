@@ -137,11 +137,11 @@ pub fn call_tool(actor: Actor, name: str, raw: str) -> str needs { sql.Db, std.s
         }
         "add_comment" => {
             let a = args<CommentArgs>(raw)?
-            std.json.encode(add_comment(actor.name, a.issue, a.body)?)
+            std.json.encode(add_comment(actor, a.issue, a.body)?)
         }
         "link_issues" => {
             let a = args<LinkArgs>(raw)?
-            add_relation(actor.name, a.issue, a.relation, a.other)?
+            add_relation(actor, a.issue, a.relation, a.other)?
             "{\"linked\":true}"
         }
         "unlink_issues" => {
