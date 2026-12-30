@@ -307,6 +307,17 @@ priv fn schema_v12() -> str {
 // later Linear imports still find the same record even when a clean namesake already existed.
 priv const SCHEMA_V13: str = "CREATE TABLE IF NOT EXISTS import_cleaned(kind TEXT NOT NULL, source TEXT NOT NULL, target_id INTEGER NOT NULL, PRIMARY KEY(kind, source))"
 
+// Until now only a name told who wrote something, and "Sam (laptop)" can be Sam with a key called
+// "laptop" or somebody with that whole name. This is their number in `users`. It is empty for what
+// programs write in nobody's name, for what is imported, and for everything from before. It doesn't
+// refer to `users`, so that it stays when they are deleted: then it is nobody's, and not of whoever gets
+// that name next.
+priv const SCHEMA_V14: str = r#"
+ALTER TABLE comments ADD COLUMN author_id INTEGER;
+ALTER TABLE activity ADD COLUMN actor_id INTEGER;
+ALTER TABLE attachments ADD COLUMN creator_id INTEGER;
+"#
+
 priv fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: SCHEMA_V1 },
@@ -322,6 +333,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 11, name: "comment numbers", up: SCHEMA_V11 },
         sql.Migration { version: 12, name: "numbers of everything else", up: schema_v12() },
         sql.Migration { version: 13, name: "cleaned bidi records", up: SCHEMA_V13 },
+        sql.Migration { version: 14, name: "numbers of authors", up: SCHEMA_V14 },
     ]
 }
 

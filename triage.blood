@@ -181,8 +181,8 @@ pub fn review_issues(actor: Actor, input: Review) needs { sql.Db } fails { Error
             let i = issue_by_id_in(id)?
             if i.status != triage { fail Error.Conflict { message: "${i.identifier} isn't in triage any more. Someone may have reviewed it already." } }
             let _ = update_issue_in(actor, i.identifier, IssuePatch { status: .Set(status.clone()) })?
-            if input.duplicate_of is .Some(other) { let _ = link_in(actor.name, id, "duplicate_of", issue_id_in(other)?)? }
-            if input.comment is .Some(text) && !text.trim().is_empty() { let _ = add_comment_in(actor.name, i.identifier, text)? }
+            if input.duplicate_of is .Some(other) { let _ = link_in(actor, id, "duplicate_of", issue_id_in(other)?)? }
+            if input.comment is .Some(text) && !text.trim().is_empty() { let _ = add_comment_in(actor, i.identifier, text)? }
         }
     }
     commit(tx)?

@@ -123,11 +123,11 @@ test "links read correctly from both sides and block until finished" {
         migrate()?
         let _ = quick("A")?
         let _ = quick("B")?
-        add_relation("ada", "PT-2", "blocked_by", "PT-1")?
+        add_relation(Actor.of("ada"), "PT-2", "blocked_by", "PT-1")?
         assert get_issue("PT-1")?.relations[0].kind == "blocks"
         assert get_issue("PT-2")?.relations[0].kind == "blocked_by"
         assert get_issue("PT-2")?.issue.blocked_by == 1
-        assert (try add_relation("ada", "PT-1", "blocks", "PT-2")) is .Err(Error.Conflict { .. })
+        assert (try add_relation(Actor.of("ada"), "PT-1", "blocks", "PT-2")) is .Err(Error.Conflict { .. })
         let _ = update_issue(Actor.of("ada"), "PT-1", IssuePatch { status: .Set("done") })?
         assert get_issue("PT-2")?.issue.blocked_by == 0
         delete_relation(get_issue("PT-1")?.relations[0].id)?
@@ -140,7 +140,7 @@ test "several issues are linked to the same one completely or not at all" {
         migrate()?
         let me = ada()?
         for title in ["One", "Two", "Three", "Four"] { let _ = quick(title)? }
-        add_relation("ada", "PT-1", "blocked_by", "PT-4")?
+        add_relation(Actor.of("ada"), "PT-1", "blocked_by", "PT-4")?
         provide { Web([]) } {
             let batch = "/api/issues/batch"
             // The link that PT-1 already has stays as it is, and isn't logged again.
@@ -261,7 +261,7 @@ test "a text that somebody else changed meanwhile isn't replaced" {
         migrate()?
         let me = ada()?
         let _ = quick("A")?
-        let _ = add_comment("ada", "PT-1", "First")?
+        let _ = add_comment(Actor.of("ada"), "PT-1", "First")?
         provide { Web([]) } {
             let issue = "/api/issues/PT-1"
             assert send(me, .Patch, issue, r#"{"description":"One","description_from":""}"#).status == 200
@@ -322,7 +322,7 @@ test "saving a comment again with the same text is no edit" {
         migrate()?
         let me = ada()?
         let _ = quick("A")?
-        let id = add_comment("ada", "PT-1", "First")?.id
+        let id = add_comment(Actor.of("ada"), "PT-1", "First")?.id
         let (wrote, edited) = ("2025-01-01T00:00:00.000Z", "2025-02-01T00:00:00.000Z")
         run_in(sql"UPDATE comments SET created_at = $wrote, updated_at = $wrote")?
         provide { Web([]) } {
@@ -348,12 +348,12 @@ test "the number of a deleted comment never goes to another one" {
         migrate()?
         let me = ada()?
         for title in ["A", "B", "C"] { let _ = quick(title)? }
-        let first = add_comment("ada", "PT-1", "Pending")?.id
-        let second = add_comment("ada", "PT-2", "Pending")?.id
+        let first = add_comment(Actor.of("ada"), "PT-1", "Pending")?.id
+        let second = add_comment(Actor.of("ada"), "PT-2", "Pending")?.id
         // A page that hasn't refreshed yet can still show both. One goes by itself, one with its issue.
         delete_issue(Actor.of("ada"), "PT-2")?
         delete_comment(first)?
-        let _ = add_comment("ada", "PT-3", "Pending")?
+        let _ = add_comment(Actor.of("ada"), "PT-3", "Pending")?
         provide { Web([]) } {
             for id in [first, second] {
                 assert send(me, .Patch, "/api/comments/$id", r#"{"body":"Done","from":"Pending"}"#).status == 404
@@ -385,18 +385,18 @@ test "the number of something deleted never goes to another one" {
                 assert sql"SELECT name FROM ${sql.ident(table)} WHERE id = $second".scalar<str>()? == "TWO"
             }
 
-            add_relation("ada", "PT-1", "blocks", "PT-2")?
+            add_relation(Actor.of("ada"), "PT-1", "blocks", "PT-2")?
             let link = get_issue("PT-1")?.relations[0].id
             delete_relation(link)?
-            add_relation("ada", "PT-3", "blocks", "PT-4")?
+            add_relation(Actor.of("ada"), "PT-3", "blocks", "PT-4")?
             assert send(me, .Delete, "/api/relations/$link", "").status == 404
             assert (try call_tool(Actor.of("ada"), "unlink_issues", "{\"relation_id\":$link}")) is .Err(Error.NotFound { .. })
             assert get_issue("PT-3")?.relations.len() == 1
 
             let web = "https://example.com"
-            let attached = attach_in(1, "ada", web, .None, .None, "{}", false)?.0
-            remove_attachment("ada", attached)?
-            let _ = attach_in(3, "ada", web, .None, .None, "{}", false)?
+            let attached = attach_in(1, Actor.of("ada"), web, .None, .None, "{}", false)?.0
+            remove_attachment(Actor.of("ada"), attached)?
+            let _ = attach_in(3, Actor.of("ada"), web, .None, .None, "{}", false)?
             assert send(me, .Delete, "/api/attachments/$attached", "").status == 404
             assert get_issue("PT-3")?.attachments.len() == 1
         }
@@ -748,7 +748,7 @@ test "a Linear import stores attachment addresses that programs can send back" {
         assert top.issue.description.ends_with("**Links from Linear**\n\n- [File](https://uploads.linear.app/w/fi%E2%80%A8le)\n- [Hidden file](https://uploads.linear.app/w/hidden)\n- [Long]($long%C2%85)")
 
         // Sending the address back finds the same attachment.
-        let (id, fresh) = attach_in(issue_id_in("ENG-7")?, "ada", link.url, .None, .None, "{}", false)?
+        let (id, fresh) = attach_in(issue_id_in("ENG-7")?, Actor.of("ada"), link.url, .None, .None, "{}", false)?
         assert id == link.id && !fresh
     }
 }
@@ -1058,6 +1058,7 @@ priv fn worker(number: i64) -> str needs { sql.Db } fails { Error } {
 /// then upgrades the database.
 priv fn upgrade() needs { sql.Db, sql.sqlite.Sqlite } fails { Error, sql.Error } {
     for table in ["import_people", "import_assigned"] { run_in(sql"DROP TABLE ${sql.ident(table)}")? }
+    for (table, column) in [("comments", "author_id"), ("activity", "actor_id"), ("attachments", "creator_id")] { run_in(sql"ALTER TABLE ${sql.ident(table)} DROP COLUMN ${sql.ident(column)}")? }
     run_in(sql"DELETE FROM schema_migrations WHERE version > 8")?
     migrate()?
 }
@@ -1331,9 +1332,9 @@ test "migrate cleans previously stored bidi controls across tables" {
         run_in(sql"UPDATE teams SET name = $bidi_spo WHERE key = 'PT'")?
         let view_id = create_view(NewView { team: "PT", name: "OldV", filters: ViewFilters {} })?.id
         run_in(sql"UPDATE views SET name = $bidi_spo WHERE id = $view_id")?
-        let _ = attach_in(1, "ada", "https://example.org/ok", .Some("T"), .Some("S"), "{}", false)?
+        let _ = attach_in(1, Actor.of("ada"), "https://example.org/ok", .Some("T"), .Some("S"), "{}", false)?
         run_in(sql"UPDATE attachments SET url = $bidi_url, title = $bidi_spo, subtitle = $bidi_spo, creator = $bidi_sam WHERE issue_id = 1")?
-        let comment = add_comment("ada", made.identifier, "Hi")?.id
+        let comment = add_comment(Actor.of("ada"), made.identifier, "Hi")?.id
         run_in(sql"UPDATE comments SET author = $bidi_sam WHERE id = $comment")?
         run_in(sql"UPDATE activity SET actor = $bidi_sam WHERE issue_id = 1")?
         run_in(sql"INSERT INTO import_people(source, name) VALUES('u_old', $bidi_spo)")?
@@ -1396,9 +1397,9 @@ test "migrate cleans previously stored bidi controls across tables" {
         run_in(sql"UPDATE statuses SET key = $bidi_review_key, name = $bidi_review_name WHERE id = $old_status")?
         let made = create_issue(Actor.of("Sam"), NewIssue { title: "Check", project: .Some("Launch"), status: .Some(bidi_review_key.clone()) })?
         let _ = update_issue(Actor.of("Sam"), made.identifier, IssuePatch { project: .Set(bidi_launch.clone()), assignee: .Set(bidi_sam.clone()), labels: .Set(["Release", bidi_release.clone()]) })?
-        let comment = add_comment("Sam", made.identifier, "Mine")?.id
+        let comment = add_comment(Actor.of("Sam"), made.identifier, "Mine")?.id
         run_in(sql"UPDATE comments SET author = $bidi_sam WHERE id = $comment")?
-        let _ = attach_in(1, "Sam", "https://example.org/dup", .Some("T"), .None, "{}", false)?
+        let _ = attach_in(1, Actor.of("Sam"), "https://example.org/dup", .Some("T"), .None, "{}", false)?
         run_in(sql"UPDATE attachments SET creator = $bidi_sam WHERE issue_id = 1")?
         run_in(sql"UPDATE activity SET actor = $bidi_sam WHERE issue_id = 1 AND field = 'created'")?
         // Duplicate raw + percent-encoded URLs, and a 4000-byte URL that expands past MAX_URL.
@@ -2098,7 +2099,7 @@ test "images nobody uses are removed after a week" {
         let said = add_image(PNG, .None)?
         let lost = add_image(PNG, .None)?
         let _ = create_issue(Actor.of("ada"), NewIssue { title: "A", description: .Some("![](/images/$used)") })?
-        let _ = add_comment("ada", "PT-1", "![](/images/$said)")?
+        let _ = add_comment(Actor.of("ada"), "PT-1", "![](/images/$said)")?
         sweep_images()?
         assert read_image(lost)?.mime == "image/png"
         run_in(sql"UPDATE images SET created_at = '0001-01-01T00:00:00.000Z'")?
@@ -2577,7 +2578,7 @@ test "a review happens completely or not at all" {
         }
 
         // A link the other way round says the opposite.
-        add_relation("ada", "WEB-4", "duplicate_of", "WEB-3")?
+        add_relation(Actor.of("ada"), "WEB-4", "duplicate_of", "WEB-3")?
         assert (try review_issues(by, Review { issues: ["WEB-3"], status: "canceled", duplicate_of: .Some("WEB-4") })) is .Err(Error.Conflict { .. })
         assert get_issue("WEB-3")?.issue.status == "triage"
         // The same link again is no reason to leave the issue open.
@@ -2633,10 +2634,10 @@ test "comments in an older database keep their numbers, and new ones get higher 
         migrate()?
         assert before.len() == 2 && get_issue("PT-1")?.comments == before
         assert sql"SELECT uid FROM comments WHERE id = 7".scalar<str>()? == "c7"
-        let next = add_comment("Ada", "PT-1", "Three")?.id
+        let next = add_comment(Actor.of("Ada"), "PT-1", "Three")?.id
         assert next > 9
         delete_comment(next)?
-        assert add_comment("Ada", "PT-1", "Four")?.id == next + 1
+        assert add_comment(Actor.of("Ada"), "PT-1", "Four")?.id == next + 1
         // They still go away with their issue.
         delete_issue(Actor.of("Ada"), "PT-1")?
         assert sql"SELECT count(*) FROM comments".scalar<i64>()? == 0
@@ -2661,13 +2662,19 @@ test "an older database keeps everything when its tables get numbers that are ne
         // With foreign keys on, everyone would leave their teams here, so it has to fail.
         assert (try sql.migrate(migrations())) is .Err(sql.Error.ForeignKeyViolation)
         assert list_teams()?[1].members == ["ada", "Grace"]
-        for title in ["A", "B", "C"] { let _ = create_issue(by, NewIssue { title: title.clone(), assignee: .Some("Grace"), project: .Some("Launch"), labels: ["Bug", "Chore"], team: .Some("WEB") })? }
-        add_relation("ada", "WEB-1", "blocks", "WEB-2")?
-        add_relation("ada", "WEB-3", "duplicate_of", "WEB-1")?
-        let _ = attach_in(1, "ada", "https://example.com", .None, .Some("Build"), r#"{"n":1}"#, false)?
+        // What is written now also says who wrote it, which these tables have no place for yet.
+        let (team, grace, project) = (web.id, id_of("Grace")?, launch.id)
+        for n in [1i64, 2, 3] {
+            run_in(sql"INSERT INTO issues(id, team_id, number, title, description, status, priority, assignee_id, project_id, sort_order, created_at, updated_at, uid) VALUES($n, $team, $n, 'Old', '', 'todo', 'none', $grace, $project, 0, '2025', '2025', ${"i$n"})")?
+            run_in(sql"INSERT INTO issue_labels(issue_id, label_id) SELECT $n, id FROM labels WHERE name IN ('Bug', 'Chore')")?
+            run_in(sql"INSERT INTO activity(issue_id, actor, field, created_at) VALUES($n, 'ada', 'created', '2025')")?
+        }
+        run_in(sql"UPDATE teams SET next_number = 4 WHERE id = $team")?
+        run_in(sql"INSERT INTO relations(issue_id, kind, other_id, uid) VALUES(1, 'blocks', 2, 'r1'), (3, 'duplicate', 1, 'r2')")?
+        run_in(sql"INSERT INTO attachments(issue_id, url, title, subtitle, metadata, creator, created_at, updated_at, uid) VALUES(1, 'https://example.com', 'Example', 'Build', '{\"n\":1}', 'ada', '2025', '2025', 'a1')")?
         let _ = create_view(NewView { team: "WEB", name: "Mine", filters: ViewFilters { status: ["todo", "done"], assignee: .Some("Grace"), project: .Some("Launch"), label: .Some("Bug") } })?
         let _ = key_for("laptop", ["read"], .Some(["WEB"]))?
-        let _ = add_comment("ada", "WEB-1", "Hello")?
+        run_in(sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at, uid) VALUES(1, 'ada', 'Hello', '2025', '2025', 'c1')")?
         run_in(sql"INSERT INTO imports(source, issue_id) SELECT 'l' || id, id FROM issues")?
         run_in(sql"INSERT INTO import_people(source, name, user_id) SELECT 'l' || id, name, id FROM users")?
         run_in(sql"INSERT INTO import_assigned(user_id, name) SELECT id, name FROM users")?
@@ -2677,15 +2684,20 @@ test "an older database keeps everything when its tables get numbers that are ne
         let link = newest_in("relations")?
         delete_relation(link)?
 
-        let tables = ["meta", "teams", "users", "projects", "labels", "statuses", "issues", "issue_labels", "relations", "comments", "activity", "imports", "accounts", "sessions", "api_keys", "api_key_teams", "attachments", "project_teams", "views", "view_statuses", "team_members", "import_people", "import_assigned"]
-        let before = [found("SELECT * FROM $t ORDER BY rowid")? for t in tables]
+        let tables = ["meta", "teams", "users", "projects", "labels", "statuses", "issues", "issue_labels", "relations", "imports", "accounts", "sessions", "api_keys", "api_key_teams", "project_teams", "views", "view_statuses", "team_members", "import_people", "import_assigned"]
+        let queries = ["SELECT * FROM $t ORDER BY rowid" for t in tables]
+        // These get another column, which stays empty.
+        let widened = [("comments", "id, issue_id, author, body, created_at, updated_at, uid", "author_id"), ("activity", "id, issue_id, actor, field, old_value, new_value, created_at", "actor_id"), ("attachments", "id, issue_id, url, title, subtitle, metadata, creator, created_at, updated_at, uid", "creator_id")]
+        for w in widened { queries.push("SELECT ${w.1} FROM ${w.0} ORDER BY rowid") }
+        let before = [found(q)? for q in queries]
         for rows in before { assert !rows.is_empty() }
         migrate()?
-        for i in 0..tables.len() { assert found("SELECT * FROM ${tables[i]} ORDER BY rowid")? == before[i] }
+        for i in 0..queries.len() { assert found(queries[i])? == before[i] }
+        for w in widened { assert found("SELECT 1 FROM ${w.0} WHERE ${w.2} IS NOT NULL")?.is_empty() }
         assert found("PRAGMA foreign_key_check")?.is_empty()
 
         assert create_named(.User, "Next", .None)?.id > person
-        add_relation("ada", "WEB-2", "related", "WEB-3")?
+        add_relation(Actor.of("ada"), "WEB-2", "related", "WEB-3")?
         assert newest_in("relations")? > link
         // Names are still taken whatever their case, and rows still go away with what they belong to.
         assert (try create_named(.User, "GRACE", .None)) is .Err(Error.Conflict { .. })

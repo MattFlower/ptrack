@@ -283,10 +283,10 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
             http.Response.json(200, saved).with_header("Ptrack-Revision", "$rev")
         }
         8 => { delete_issue(me, text_param(req, 0))?; done() }
-        9 => http.Response.json(201, add_comment(me.name, text_param(req, 0), body<CommentBody>(req)?.body)?),
+        9 => http.Response.json(201, add_comment(me, text_param(req, 0), body<CommentBody>(req)?.body)?),
         10 => {
             let link = body<NewLink>(req)?
-            add_relation(me.name, text_param(req, 0), link.kind, link.issue)?
+            add_relation(me, text_param(req, 0), link.kind, link.issue)?
             done()
         }
         11 => {
@@ -342,7 +342,7 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
             let kind = image.mime.clone()
             http.Response.bytes(200, move image.data).with_content_type(kind)
         }
-        36 => { remove_attachment(me.name, id_param(req, 0)?)?; done() }
+        36 => { remove_attachment(me, id_param(req, 0)?)?; done() }
         37 => { batch_issues(me, body<IssueBatch>(req)?)?; done() }
         49 => { review_issues(me, body<Review>(req)?)?; done() }
         42 => {

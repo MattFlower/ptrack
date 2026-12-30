@@ -41,21 +41,22 @@ priv struct IssueRec {
     updated_at: str
     completed_at: Option<str>
     creator: Option<str>
+    creator_id: Option<i64>
     /// Ids, with a comma after each. `issues_where` fills this in.
     labels: str
 }
 @derive(sql.Row)
 priv struct LabelUse { issue: i64, label: i64 }
 @derive(sql.Row)
-priv struct CommentRec { id: i64, uid: str, issue_id: i64, author: str, body: str, created_at: str, updated_at: str }
+priv struct CommentRec { id: i64, uid: str, issue_id: i64, author: str, author_id: Option<i64>, body: str, created_at: str, updated_at: str }
 @derive(sql.Row)
-priv struct AttachmentRec { id: i64, uid: str, issue_id: i64, url: str, title: str, subtitle: Option<str>, metadata: str, creator: str, created_at: str, updated_at: str }
+priv struct AttachmentRec { id: i64, uid: str, issue_id: i64, url: str, title: str, subtitle: Option<str>, metadata: str, creator: str, creator_id: Option<i64>, created_at: str, updated_at: str }
 @derive(sql.Row)
 priv struct RelationRec { id: i64, uid: str, issue_id: i64, kind: str, other_id: i64 }
 
-priv const ISSUE_REC: str = "SELECT i.id, i.uid, i.team_id, i.number, i.title, i.description, i.status, i.priority, i.assignee_id, i.project_id, i.parent_id, i.estimate, i.due_date, i.sort_order, i.created_at, i.updated_at, i.completed_at, made.actor AS creator, '' AS labels FROM issues i LEFT JOIN activity made ON made.issue_id = i.id AND made.field = 'created'"
-priv const COMMENT_REC: str = "SELECT c.id, c.uid, c.issue_id, c.author, c.body, c.created_at, c.updated_at FROM comments c JOIN issues i ON i.id = c.issue_id"
-priv const ATTACHMENT_REC: str = "SELECT a.id, a.uid, a.issue_id, a.url, a.title, a.subtitle, a.metadata, a.creator, a.created_at, a.updated_at FROM attachments a JOIN issues i ON i.id = a.issue_id"
+priv const ISSUE_REC: str = "SELECT i.id, i.uid, i.team_id, i.number, i.title, i.description, i.status, i.priority, i.assignee_id, i.project_id, i.parent_id, i.estimate, i.due_date, i.sort_order, i.created_at, i.updated_at, i.completed_at, made.actor AS creator, made.actor_id AS creator_id, '' AS labels FROM issues i LEFT JOIN activity made ON made.issue_id = i.id AND made.field = 'created'"
+priv const COMMENT_REC: str = "SELECT c.id, c.uid, c.issue_id, c.author, c.author_id, c.body, c.created_at, c.updated_at FROM comments c JOIN issues i ON i.id = c.issue_id"
+priv const ATTACHMENT_REC: str = "SELECT a.id, a.uid, a.issue_id, a.url, a.title, a.subtitle, a.metadata, a.creator, a.creator_id, a.created_at, a.updated_at FROM attachments a JOIN issues i ON i.id = a.issue_id"
 
 priv enum Node {
     Root
@@ -543,10 +544,12 @@ priv fn by_id(list: [NamedRec], id: Option<i64>) -> Option<NamedRec> {
     .None
 }
 
-/// The person behind a name in history or on a comment, such as "Sam (deploy script)". A name
+/// The person who wrote something. Their number says who that is, or nobody if they are gone. Without
+/// one there is only the name in history or on a comment, such as "Sam (deploy script)". A name
 /// given with `createAsUser` is only what a program said, so it never counts as that person.
 /// People can't have such a name themselves.
-priv fn Api.person(a: Api, author: str) -> Option<NamedRec> {
+priv fn Api.person(a: Api, id: Option<i64>, author: str) -> Option<NamedRec> {
+    if id is .Some(_) { return by_id(a.users, id) }
     if author.contains(VIA) { return .None }
     for u in a.users { if u.name == author { return .Some(u.clone()) } }
     if !author.ends_with(")") { return .None }
@@ -581,20 +584,20 @@ priv fn Api.one(mut a: Api, node: Node, name: str) -> Option<Node> needs { sql.D
             }
             "team" => a.team_node(it.team_id),
             "assignee" => user_node(by_id(a.users, it.assignee_id)),
-            "creator" => user_node(a.person(it.creator ?? "")),
+            "creator" => user_node(a.person(it.creator_id, it.creator ?? "")),
             "project" => if by_id(a.projects, it.project_id) is .Some(p) { .Some(.Project { it: p.clone() }) } else { .None },
             "parent" => if it.parent_id is .Some(id) { a.issue_node(id)? } else { .None },
             _ => .None,
         },
         .Comment { it } => match name {
             "issue" => a.issue_node(it.issue_id)?,
-            "user" => user_node(a.person(it.author)),
-            "botActor" => if a.person(it.author) is .None { .Some(.Bot { name: it.author.clone() }) } else { .None },
+            "user" => user_node(a.person(it.author_id, it.author)),
+            "botActor" => if a.person(it.author_id, it.author) is .None { .Some(.Bot { name: it.author.clone() }) } else { .None },
             _ => .None,
         },
         .Attachment { it } => match name {
             "issue" => a.issue_node(it.issue_id)?,
-            "creator" => user_node(a.person(it.creator)),
+            "creator" => user_node(a.person(it.creator_id, it.creator)),
             _ => .None,
         },
         .Relation { it } => a.issue_node(if name == "issue" { it.issue_id } else { it.other_id })?,
@@ -622,7 +625,7 @@ priv fn Api.many(mut a: Api, node: Node, name: str) -> Vec<Node> needs { sql.Db 
             if name == "assignedIssues" { return a.issues_where(sql"i.assignee_id = $id")? }
             let out: Vec<Node> = []
             for n in a.issues_where(sql"1 = 1")? {
-                if n is .Issue { it: i } && a.person(i.creator ?? "") is .Some(u) && u.id == id { out.push(n.clone()) }
+                if n is .Issue { it: i } && a.person(i.creator_id, i.creator ?? "") is .Some(u) && u.id == id { out.push(n.clone()) }
             }
             out
         }
@@ -1091,7 +1094,7 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
         "commentCreate" => {
             let it = a.find_issue(given_text(input, "issueId") ?? fail invalid("\"issueId\" is missing. ptrack has comments on issues only."))?
             let uid = own_id(input)?
-            let row = add_comment_in(a.author(input)?.name, a.identifier(it), given_text(input, "body") ?? "")?.id
+            let row = add_comment_in(a.author(input)?, a.identifier(it), given_text(input, "body") ?? "")?.id
             set_uid_in("comments", row, uid)?
             made = a.comments_where(sql"c.id = $row")?
         }
@@ -1115,12 +1118,12 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
             let it = a.find_attachment(id)?
             let metadata = if given(input, "metadata") is .Some(v) && v is .Object { .. } { std.text.show(v) } else { it.metadata.clone() }
             let subtitle = if given(input, "subtitle") is .Some(_) { given_text(input, "subtitle") } else { it.subtitle.clone() }
-            let row = attach_in(it.issue_id, a.author(.Null)?.name, it.url, given_text(input, "title"), subtitle, metadata, false)?.0
+            let row = attach_in(it.issue_id, a.author(.Null)?, it.url, given_text(input, "title"), subtitle, metadata, false)?.0
             made = a.attachments_where(sql"a.id = $row")?
         }
         "attachmentDelete" => {
             let it = a.find_attachment(id)?
-            remove_attachment_in(it.id, a.author(.Null)?.name)?
+            remove_attachment_in(it.id, a.author(.Null)?)?
             gone = it.uid.clone()
         }
         "issueRelationCreate" => {
@@ -1128,7 +1131,7 @@ priv fn Api.change_in(mut a: Api, p: Plan) -> std.json.Value needs { sql.Db } fa
             let to = a.find_issue(given_text(input, "relatedIssueId") ?? "")?
             let kind = given_text(input, "type") ?? ""
             let uid = own_id(input)?
-            add_relation_in(a.author(.Null)?.name, a.identifier(from), if kind == "duplicate" { "duplicate_of" } else { kind }, a.identifier(to))?
+            add_relation_in(a.author(.Null)?, a.identifier(from), if kind == "duplicate" { "duplicate_of" } else { kind }, a.identifier(to))?
             let row = newest_in("relations")?
             set_uid_in("relations", row, uid)?
             made = a.relations_where(sql"r.id = $row")?
@@ -1220,7 +1223,7 @@ priv fn Api.attach_in(mut a: Api, input: std.json.Value, keep: bool) -> Node nee
     let metadata = std.text.show(given(input, "metadata") ?? std.json.object().finish())
     if metadata == "null" { metadata = "{}" }
     let uid = own_id(input)?
-    let (row, fresh) = attach_in(it.id, a.author(input)?.name, given_text(input, "url") ?? "", given_text(input, "title"), given_text(input, "subtitle"), metadata, keep)?
+    let (row, fresh) = attach_in(it.id, a.author(input)?, given_text(input, "url") ?? "", given_text(input, "title"), given_text(input, "subtitle"), metadata, keep)?
     // The id of an attachment never changes, not even when a program sends it again with another.
     if fresh { set_uid_in("attachments", row, uid)? }
     for n in a.attachments_where(sql"a.id = $row")? { return n.clone() }

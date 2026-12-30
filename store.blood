@@ -227,8 +227,8 @@ priv fn bump_in() needs { sql.Db } fails { Error } {
     run_in(sql"UPDATE meta SET revision = revision + 1")?
 }
 
-priv fn log_in(id: i64, actor: str, field: str, old: Option<str>, new: Option<str>) needs { sql.Db } fails { Error } {
-    run_in(sql"INSERT INTO activity(issue_id, actor, field, old_value, new_value, created_at) VALUES($id, $actor, $field, $old, $new, ${sql.frag(NOW)})")?
+priv fn log_in(id: i64, actor: Actor, field: str, old: Option<str>, new: Option<str>) needs { sql.Db } fails { Error } {
+    run_in(sql"INSERT INTO activity(issue_id, actor, actor_id, field, old_value, new_value, created_at) VALUES($id, ${actor.name}, ${actor.user}, $field, $old, $new, ${sql.frag(NOW)})")?
 }
 
 // ---- Reads ----
@@ -430,7 +430,7 @@ priv fn create_issue_in(actor: Actor, input: NewIssue) -> Issue needs { sql.Db }
     let finished = finishes_in(status)?
     let row = sql"INSERT INTO issues(team_id, number, title, description, status, priority, assignee_id, project_id, parent_id, estimate, due_date, sort_order, created_at, updated_at, completed_at, uid) VALUES($team, ${number.n}, $title, $description, $status, $priority, $assignee, $project, $parent, $estimate, $due, $order, ${sql.frag(NOW)}, ${sql.frag(NOW)}, CASE WHEN $finished THEN ${sql.frag(NOW)} END, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     set_labels_in(row.n, input.labels)?
-    log_in(row.n, actor.name, "created", .None, .None)?
+    log_in(row.n, actor, "created", .None, .None)?
     issue_by_id_in(row.n)?
 }
 
@@ -479,7 +479,7 @@ priv fn update_issue_in(actor: Actor, identifier: str, patch: IssuePatch) -> Iss
     apply_issue_patch_in(id, patch)?
     let after = issue_by_id_in(id)?
     check_triage_in(actor, before, after)?
-    if log_changes_in(id, actor.name, before, after)? {
+    if log_changes_in(id, actor, before, after)? {
         run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
     }
     issue_by_id_in(id)?
@@ -630,7 +630,7 @@ pub fn batch_issues(actor: Actor, input: IssueBatch) needs { sql.Db } fails { Er
                 if touched {
                     let after = issue_by_id_in(id)?
                     check_triage_in(actor, before, after)?
-                    if log_changes_in(id, actor.name, before, after)? {
+                    if log_changes_in(id, actor, before, after)? {
                         run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
                     }
                 }
@@ -638,7 +638,7 @@ pub fn batch_issues(actor: Actor, input: IssueBatch) needs { sql.Db } fails { Er
             if input.link is .Some(link) {
                 let other = issue_id_in(link.issue)?
                 // Issues that already have the link keep it, like a label that is added again.
-                for id in ids { let _ = link_in(actor.name, id, link.kind, other)? }
+                for id in ids { let _ = link_in(actor, id, link.kind, other)? }
             }
         }
     }
@@ -659,7 +659,7 @@ priv fn is_within_in(id: i64, top: i64) -> bool needs { sql.Db } fails { Error }
 }
 
 /// Records what differs between two versions of an issue and reports whether anything did.
-priv fn log_changes_in(id: i64, actor: str, a: Issue, b: Issue) -> bool needs { sql.Db } fails { Error } {
+priv fn log_changes_in(id: i64, actor: Actor, a: Issue, b: Issue) -> bool needs { sql.Db } fails { Error } {
     let changed = false
     let fields: Vec<(str, Option<str>, Option<str>)> = [
         ("title", .Some(a.title.clone()), .Some(b.title.clone())),
@@ -703,7 +703,7 @@ priv fn delete_issue_in(actor: Actor, id: i64) needs { sql.Db } fails { Error } 
     run_in(sql"DELETE FROM issues WHERE id = $id")?
 }
 
-pub fn add_comment(actor: str, identifier: str, body: str) -> Comment needs { sql.Db } fails { Error } {
+pub fn add_comment(actor: Actor, identifier: str, body: str) -> Comment needs { sql.Db } fails { Error } {
     let tx = begin()?
     errdefer rollback(tx)
     let made = provide { sql.InTx(tx) } { add_comment_in(actor, identifier, body)? }
@@ -711,11 +711,11 @@ pub fn add_comment(actor: str, identifier: str, body: str) -> Comment needs { sq
     made
 }
 
-priv fn add_comment_in(actor: str, identifier: str, body: str) -> Comment needs { sql.Db } fails { Error } {
+priv fn add_comment_in(actor: Actor, identifier: str, body: str) -> Comment needs { sql.Db } fails { Error } {
     let text = clean_comment(body)?
     let id = issue_id_in(identifier)?
     run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
-    sql"INSERT INTO comments(issue_id, author, body, created_at, updated_at, uid) VALUES($id, $actor, $text, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id, author, body, created_at, updated_at".returning_one<Comment>() catch { e => fail storage(e) }
+    sql"INSERT INTO comments(issue_id, author, author_id, body, created_at, updated_at, uid) VALUES($id, ${actor.name}, ${actor.user}, $text, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id, author, body, created_at, updated_at".returning_one<Comment>() catch { e => fail storage(e) }
 }
 
 priv fn clean_comment(body: str) -> str fails { Error } {
@@ -768,14 +768,14 @@ priv fn write_one(q: sql.Query, missing: str) needs { sql.Db } fails { Error } {
     commit(tx)?
 }
 
-pub fn add_relation(actor: str, identifier: str, kind: str, other: str) needs { sql.Db } fails { Error } {
+pub fn add_relation(actor: Actor, identifier: str, kind: str, other: str) needs { sql.Db } fails { Error } {
     let tx = begin()?
     errdefer rollback(tx)
     provide { sql.InTx(tx) } { add_relation_in(actor, identifier, kind, other)? }
     commit(tx)?
 }
 
-priv fn add_relation_in(actor: str, identifier: str, kind: str, other: str) needs { sql.Db } fails { Error } {
+priv fn add_relation_in(actor: Actor, identifier: str, kind: str, other: str) needs { sql.Db } fails { Error } {
     if !link_in(actor, issue_id_in(identifier)?, kind, issue_id_in(other)?)? {
         fail Error.Conflict { message: "Those issues are already linked that way." }
     }
@@ -783,7 +783,7 @@ priv fn add_relation_in(actor: str, identifier: str, kind: str, other: str) need
 
 /// Links two issues, unless they already are, and reports whether the link is new. The same link
 /// the other way round says the opposite, so that one has to go first.
-priv fn link_in(actor: str, here: i64, kind: str, there: i64) -> bool needs { sql.Db } fails { Error } {
+priv fn link_in(actor: Actor, here: i64, kind: str, there: i64) -> bool needs { sql.Db } fails { Error } {
     let wanted = one_of("relation", kind, RELATION_KINDS)?
     if here == there { fail invalid("An issue can't be linked to itself.") }
     // "A blocked_by B" is stored as "B blocks A", so each link has one row.
@@ -816,7 +816,7 @@ priv const MAX_URL: u64 = 4000
 /// attachment per address, so a program can send the same one again to change what it says.
 /// Without a title, the old one or the address itself is used. With `keep`, an attachment that is
 /// already there also keeps its subtitle and metadata.
-priv fn attach_in(issue: i64, actor: str, url: str, title: Option<str>, subtitle: Option<str>, metadata: str, keep: bool) -> (i64, bool) needs { sql.Db } fails { Error } {
+priv fn attach_in(issue: i64, actor: Actor, url: str, title: Option<str>, subtitle: Option<str>, metadata: str, keep: bool) -> (i64, bool) needs { sql.Db } fails { Error } {
     let link = clean("A link", url, MAX_URL)?
     // The page shows these as links, so an address that runs a script must never get in.
     let start = std.text.ascii_lower_str(link)
@@ -835,12 +835,12 @@ priv fn attach_in(issue: i64, actor: str, url: str, title: Option<str>, subtitle
         return (id, false)
     }
     let name = clean("A title", title ?? link[..link.floor_char_boundary(MAX_TITLE)], MAX_TITLE)?
-    let made = sql"INSERT INTO attachments(issue_id, url, title, subtitle, metadata, creator, created_at, updated_at, uid) VALUES($issue, $link, $name, $note, $metadata, $actor, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    let made = sql"INSERT INTO attachments(issue_id, url, title, subtitle, metadata, creator, creator_id, created_at, updated_at, uid) VALUES($issue, $link, $name, $note, $metadata, ${actor.name}, ${actor.user}, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     log_in(issue, actor, "attachment", .None, .Some(name))?
     (made.n, true)
 }
 
-priv fn remove_attachment_in(id: i64, actor: str) needs { sql.Db } fails { Error } {
+priv fn remove_attachment_in(id: i64, actor: Actor) needs { sql.Db } fails { Error } {
     let row = sql"DELETE FROM attachments WHERE id = $id RETURNING issue_id AS issue, title".query_opt<RemovedRow>() catch { e => fail storage(e) }
     let .Some(r) = row else { fail not_found("That attachment no longer exists.") }
     log_in(r.issue, actor, "attachment", .Some(r.title.clone()), .None)?
@@ -849,7 +849,7 @@ priv fn remove_attachment_in(id: i64, actor: str) needs { sql.Db } fails { Error
 @derive(sql.Row)
 priv struct RemovedRow { issue: i64, title: str }
 
-pub fn remove_attachment(actor: str, id: i64) needs { sql.Db } fails { Error } {
+pub fn remove_attachment(actor: Actor, id: i64) needs { sql.Db } fails { Error } {
     let tx = begin()?
     errdefer rollback(tx)
     provide { sql.InTx(tx) } { remove_attachment_in(id, actor)? }

@@ -133,7 +133,7 @@ test "limited API keys do only what they may" {
             for q in ["{ issue(id: \"PT-1\") { title } }", make, "mutation { issueUpdate(id: \"WEB-1\", input: {parentId: \"PT-1\"}) { success } }", "mutation { issueRelationCreate(input: {issueId: \"WEB-1\", relatedIssueId: \"PT-1\", type: blocks}) { success } }"] {
                 assert answer(site, q, "").contains("Entity not found")
             }
-            add_relation("ada", "WEB-1", "blocks", "PT-1")?
+            add_relation(Actor.of("ada"), "WEB-1", "blocks", "PT-1")?
             assert answer(site, "{ issue(id: \"WEB-1\") { relations { nodes { relatedIssue { title } } } } }", "").contains(r#""nodes":[]"#)
 
             // Limited keys don't work on the web API, which has no such limits.
@@ -284,7 +284,7 @@ test "keys without Read don't see texts that others wrote" {
                 let got = answer(maker, "mutation { $q }", "")
                 assert got.contains("FORBIDDEN") && !got.contains("Draft") && !got.contains("Finance")
             }
-            let _ = add_comment("ada", "PT-1", "Private")?
+            let _ = add_comment(Actor.of("ada"), "PT-1", "Private")?
             let note = sql"SELECT uid FROM comments".scalar<str>()?
             let writer = key_for("writer", ["write"], .None)?
             assert answer(writer, "mutation { commentUpdate(id: \"$note\", input: {}) { comment { body } } }", "").contains("FORBIDDEN")
@@ -306,7 +306,7 @@ test "updating a comment through the API with the same text is no edit" {
         migrate()?
         let _ = ada()?
         let _ = quick("First")?
-        let _ = add_comment("ada", "PT-1", "One")?
+        let _ = add_comment(Actor.of("ada"), "PT-1", "One")?
         let (wrote, edited) = ("2025-01-01T00:00:00.000Z", "2025-02-01T00:00:00.000Z")
         run_in(sql"UPDATE comments SET created_at = $wrote, updated_at = $wrote")?
         let note = sql"SELECT uid FROM comments".scalar<str>()?
@@ -433,9 +433,9 @@ test "everything programs can refer to has a lasting id" {
         let _ = create_named(.Project, "Launch 2", .None)?
         let _ = create_status("Waiting", "started")?
         let i = quick("One")?.identifier
-        let _ = add_comment("ada", i, "Hi")?
-        add_relation("ada", i, "related", "ENG-7")?
-        let _ = attach_in(1, "ada", "https://example.com/x", .None, .None, "{}", false)?
+        let _ = add_comment(Actor.of("ada"), i, "Hi")?
+        add_relation(Actor.of("ada"), i, "related", "ENG-7")?
+        let _ = attach_in(1, Actor.of("ada"), "https://example.com/x", .None, .None, "{}", false)?
         for t in PUBLIC {
             let rows = sql"SELECT count(*) FROM ${sql.ident(t)}".scalar<i64>()?
             let named = sql"SELECT count(DISTINCT uid) FROM ${sql.ident(t)}".scalar<i64>()?
@@ -576,6 +576,48 @@ test "a request that was let in before its person was renamed still counts as th
         let _ = create_named(.User, "Ada Lee", .None)?
         let refused = late(caller, "mutation { issueCreate(input: {teamId: \"WEB\", title: \"Three\"}) { success } }")
         assert refused.0 == 401 && refused.1.contains("AUTHENTICATION_ERROR") && list_issues(IssueFilter {})?.len() == 1
+    }
+}
+
+test "what somebody writes stays theirs, whatever they and others are called" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let me = ada()?
+        let caller = key_caller(key_for("laptop", [], .None)?)?
+        let id = id_of("ada")?
+        // Their whole name is what Sam's key called "laptop" writes as.
+        let other = create_named(.User, "Sam (laptop)", .None)?
+        rename_named(.User, id, "Sam")?
+
+        let made = late(caller, "mutation { issueCreate(input: {teamId: \"PT\", title: \"One\"}) { issue { creator { name isMe } } } }").1
+        assert made == r#"{"data":{"issueCreate":{"issue":{"creator":{"name":"Sam","isMe":true}}}}}"#
+        let said = late(caller, "mutation { commentCreate(input: {issueId: \"PT-1\", body: \"By key\"}) { comment { user { name isMe } botActor { name } } } }").1
+        assert said == r#"{"data":{"commentCreate":{"comment":{"user":{"name":"Sam","isMe":true},"botActor":null}}}}"#
+        let linked = late(caller, "mutation { attachmentCreate(input: {issueId: \"PT-1\", url: \"https://example.com\", title: \"x\"}) { attachment { creator { name isMe } } } }").1
+        assert linked == r#"{"data":{"attachmentCreate":{"attachment":{"creator":{"name":"Sam","isMe":true}}}}}"#
+        // The text still says which key it was.
+        assert get_issue("PT-1")?.comments[0].author == "Sam (laptop)" && get_issue("PT-1")?.activity[0].actor == "Sam (laptop)"
+        provide { Web([]) } { assert send(me, .Post, "/api/issues/PT-1/comments", r#"{"body":"By page"}"#).status == 201 }
+        // Lists have the newest first, and these would be equally new.
+        run_in(sql"UPDATE comments SET created_at = '2025-01-0' || id || 'T00:00:00.000Z'")?
+
+        // Later names don't change whose it is.
+        rename_named(.User, id, "Ada Lee")?
+        rename_named(.User, other.id, "Sam")?
+        let read = "{ issue(id: \"PT-1\") { creator { name } comments { nodes { body user { name } } } attachments { nodes { creator { name } } } } user(id: \"Sam\") { createdIssues { nodes { identifier } } } viewer { createdIssues { nodes { identifier } } } }"
+        assert late(caller, read).1 == r#"{"data":{"issue":{"creator":{"name":"Ada Lee"},"comments":{"nodes":[{"body":"By page","user":{"name":"Ada Lee"}},{"body":"By key","user":{"name":"Ada Lee"}}]},"attachments":{"nodes":[{"creator":{"name":"Ada Lee"}}]}},"user":{"createdIssues":{"nodes":[]}},"viewer":{"createdIssues":{"nodes":[{"identifier":"PT-1"}]}}}}"#
+
+        // Nor does somebody else get it once they are gone.
+        add_login("Sam", "correct horse")?
+        let theirs = key_caller(create_key(session_caller(sign_in("Sam", "correct horse")?)?, NewKey { name: "desk" })?.key)?
+        remove_login("Ada Lee")?
+        delete_named(Actor.of("Sam"), .User, id)?
+        let left = late(theirs, "{ comments { nodes { user { name } botActor { name } } } viewer { createdIssues { nodes { identifier } } } }").1
+        assert left == r#"{"data":{"comments":{"nodes":[{"user":null,"botActor":{"name":"Sam"}},{"user":null,"botActor":{"name":"Sam (laptop)"}}]},"viewer":{"createdIssues":{"nodes":[]}}}}"#
+
+        // What was written before the numbers were stored goes by its text, as it always did.
+        run_in(sql"UPDATE comments SET author_id = NULL")?
+        assert late(theirs, "{ comments { nodes { user { name } } } }").1 == r#"{"data":{"comments":{"nodes":[{"user":{"name":"Sam"}},{"user":{"name":"Sam"}}]}}}"#
     }
 }
 
