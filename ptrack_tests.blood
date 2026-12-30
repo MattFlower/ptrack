@@ -502,6 +502,7 @@ layer LinearApi.Sample: LinearApi {
     fn download(url: str) -> Vec<u8> fails { Error } {
         match url {
             "https://uploads.linear.app/w/shot" => PNG.to_vec(),
+            "https://uploads.linear.app/w/last_" => PNG.to_vec(),
             "https://uploads.linear.app/w/plan" => b"%PDF-1.7 not an image".to_vec(),
             _ => fail not_found("404"),
         }
@@ -916,6 +917,60 @@ test "a Linear import recognizes its files with the port named, and keeps other 
         assert done.images == 1 && get_issue("ENG-7")?.attachments.is_empty()
         let copy = sql"SELECT id FROM images".scalar<str>()?
         assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Shot](/images/$copy)"
+    }
+}
+
+test "a Linear import keeps punctuation that ends the address in a link" {
+    let copies: Map<str, str> = Map.new()
+    for end in [".", ",", ";", ":", "!", "?!", "*", "_", "_.."] {
+        let url = "https://uploads.linear.app/w/file$end"
+        // What a `?` starts is the query, which isn't part of a file's address.
+        let file = if end == "?!" { "https://uploads.linear.app/w/file" } else { url.clone() }
+        copies.insert(file.clone(), "42")
+        for (text, copied) in [
+            ("[a]($url)", "[a](/images/42)"),
+            ("![a](<$url>)", "![a](</images/42>)"),
+            ("[a]($url \"b\")", "[a](/images/42 \"b\")"),
+            ("[a]($url  \"b \\\" c\" )", "[a](/images/42  \"b \\\" c\" )"),
+            ("[a]($url\n'b')", "[a](/images/42\n'b')"),
+            ("[a]($url (b \\(c\\)))", "[a](/images/42 (b \\(c\\)))"),
+            ("[a]($url )", "[a](/images/42 )"),
+            ("<$url>", "</images/42>"),
+            ("[$url]($url)", "[/images/42](/images/42)"),
+        ] {
+            let files: Vec<str> = []
+            find_files(text, mut files)
+            assert files.len() == 1 && files[0] == file
+            assert use_copies(text, copies) == copied
+        }
+    }
+    // In running text it belongs to the sentence, also when that is in brackets or a link's label, or
+    // when a link has no end.
+    for text in ["See https://uploads.linear.app/w/a.", "(See https://uploads.linear.app/w/a.)", "(https://uploads.linear.app/w/a.)", "[https://uploads.linear.app/w/a.]", "*https://uploads.linear.app/w/a*", "[See https://uploads.linear.app/w/a.](https://example.org)", "[a](https://uploads.linear.app/w/a.", "[a](https://uploads.linear.app/w/a. More", "[a](https://uploads.linear.app/w/a. \"b", "[a](https://uploads.linear.app/w/a. \"b\" c)", "[a](https://uploads.linear.app/w/a. \"b\\", "[a](https://uploads.linear.app/w/a. \"b\n\n\")", "[a](https://uploads.linear.app/w/a.\n\n)", "[a](https://uploads.linear.app/w/a. (b (c))", "[a](https://uploads.linear.app/w/a. \"b\\\n\nc\")"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert files == ["https://uploads.linear.app/w/a"]
+    }
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        data.attachments = [
+            LinearAttachment { title: "Last", url: "https://uploads.linear.app/w/last_", issue: to.clone() },
+            LinearAttachment { title: "", url: "https://uploads.linear.app/w/last_", issue: to.clone() },
+            // Without the `_`, this is the address of another file.
+            LinearAttachment { title: "Other", url: "https://uploads.linear.app/w/shot_", issue: to },
+        ]
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.images == 1 && done.left.len() == 1 && done.left[0].starts_with("https://uploads.linear.app/w/shot_: ")
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Last](/images/$copy)\n- [/images/$copy](/images/$copy)\n- [Other](https://uploads.linear.app/w/shot_)"
+
+        // Links to issues become identifiers whole, too.
+        assert use_identifiers_in("[the child](https://linear.app/acme/issue/ENG-9/child_) <https://linear.app/acme/issue/ENG-9/child!> https://linear.app/acme/issue/ENG-9/child.")? == "the child (ENG-9) ENG-9 ENG-9."
     }
 }
 
