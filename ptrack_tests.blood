@@ -1800,6 +1800,29 @@ test "an import also tells about a stored name whose owner Linear doesn't list" 
     }
 }
 
+test "an import counts somebody once whom Linear lists twice" {
+    // Linear's list comes in pages, and somebody can be renamed between two of them.
+    let cases: Vec<(Vec<(str, str)>, Vec<str>, u64)> = [
+        ([("u1", "Sam"), ("u1", "Sam")], ["Sam"], 0),
+        ([("u1", "Sam"), ("u2", "Sam"), ("u1", "Bea")], ["Bea", "Sam"], 0),
+        ([("u1", "Bea"), ("u2", "Sam"), ("u1", "Sam")], ["Sam", "Sam (sam)"], 1),
+    ]
+    for (people, names, told) in cases {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+            migrate()?
+            // An import from before people were stored gave this name to somebody.
+            let id = create_named(.User, "Sam", .None)?.id
+            run_in(sql"INSERT INTO import_assigned(user_id, name) VALUES($id, 'Sam')")?
+            let work: Vec<(i64, str)> = [(1, "u1")]
+            if names.len() == 2 { work.push((2, "u2")) }
+            let found = import_linear(staffed(read_linear()?, people, work), [], false)?
+            for n in 0..names.len() { assert worker(n.to_i64() + 1)? == names[n] }
+            assert found.guessed.len() == told
+            for line in found.guessed { assert line == "Sam in ptrack is taken to be Sam (display name sam) in Linear" }
+        }
+    }
+}
+
 test "an import doesn't tell about somebody with a stored name whom it adds itself" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
