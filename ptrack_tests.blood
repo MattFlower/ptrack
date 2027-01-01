@@ -503,6 +503,7 @@ layer LinearApi.Sample: LinearApi {
         match url {
             "https://uploads.linear.app/w/shot" => PNG.to_vec(),
             "https://uploads.linear.app/w/last_" => PNG.to_vec(),
+            "https://uploads.linear.app/w/shot_(v2)" => PNG.to_vec(),
             "https://uploads.linear.app/w/plan" => b"%PDF-1.7 not an image".to_vec(),
             _ => fail not_found("404"),
         }
@@ -1028,6 +1029,59 @@ test "a Linear import keeps punctuation that ends the address in a link" {
 
         // Links to issues become identifiers whole, too.
         assert use_identifiers_in("[the child](https://linear.app/acme/issue/ENG-9/child_) <https://linear.app/acme/issue/ENG-9/child!> https://linear.app/acme/issue/ENG-9/child.")? == "the child (ENG-9) ENG-9 ENG-9."
+    }
+}
+
+test "a Linear import keeps parentheses in the address that a link leads to" {
+    let copies: Map<str, str> = Map.new()
+    for name in ["shot_(v2)", "(shot)", "a(b(c)d)(e).", "shot_(v2).png?signature=(d)"] {
+        let url = "https://uploads.linear.app/w/$name"
+        let file = url[..url.find("?") ?? url.len()].clone()
+        copies.insert(file.clone(), "42")
+        for (text, copied) in [
+            ("[a]($url)", "[a](/images/42)"),
+            ("([a]($url))", "([a](/images/42))"),
+            ("![a](<$url>)", "![a](</images/42>)"),
+            ("[a]($url \"b\")", "[a](/images/42 \"b\")"),
+            ("[a]($url (b))", "[a](/images/42 (b))"),
+            ("<$url>", "</images/42>"),
+            ("[$url]($url)", "[/images/42](/images/42)"),
+        ] {
+            let files: Vec<str> = []
+            find_files(text, mut files)
+            assert files.len() == 1 && files[0] == file
+            assert use_copies(text, copies) == copied
+        }
+    }
+    // Angle brackets say where the address ends, so what is between them needs no pairs.
+    for name in ["a)b", "a(b", ")("] {
+        let files: Vec<str> = []
+        find_files("[a](<https://uploads.linear.app/w/$name>) <https://uploads.linear.app/w/$name>", mut files)
+        assert files == ["https://uploads.linear.app/w/$name"]
+    }
+    // Elsewhere one still ends the address: in running text, also in a link's label, and when it has no
+    // other half or the link has no end.
+    for text in ["https://uploads.linear.app/w/a(b)", "See https://uploads.linear.app/w/a.(b)", "(https://uploads.linear.app/w/a)", "(see https://uploads.linear.app/w/a), (b)", "[See https://uploads.linear.app/w/a(b)](https://example.org)", "[https://uploads.linear.app/w/a(b) c](https://example.org)", "[a](https://uploads.linear.app/w/a)b)", "[a](https://uploads.linear.app/w/a) (b)", "[a](https://uploads.linear.app/w/a(b)", "[a](https://uploads.linear.app/w/a.(b", "[a](https://uploads.linear.app/w/a(b) c)", "<https://uploads.linear.app/w/a(b) c>", "<https://uploads.linear.app/w/a.(b)"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert files == ["https://uploads.linear.app/w/a"]
+    }
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        // Cut off at the parenthesis, the first is the address of another file.
+        data.issues[0].description = .Some("![shot](https://uploads.linear.app/w/shot_(v2)) [lost](https://uploads.linear.app/w/shot(v3))")
+        data.comments = []
+        data.attachments = []
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.images == 1 && done.left.len() == 1 && done.left[0].starts_with("https://uploads.linear.app/w/shot(v3): ")
+        let copy = sql"SELECT id FROM images WHERE source = 'https://uploads.linear.app/w/shot_(v2)'".scalar<str>()?
+        assert get_issue("ENG-9")?.issue.description == "![shot](/images/$copy) [lost](https://uploads.linear.app/w/shot(v3))"
+
+        // Links to issues become identifiers whole, too.
+        assert use_identifiers_in("[the child](https://linear.app/acme/issue/ENG-9/child_(v2)) <https://linear.app/acme/issue/ENG-9/child_(v2)>")? == "the child (ENG-9) ENG-9"
     }
 }
 

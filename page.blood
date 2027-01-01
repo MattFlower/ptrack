@@ -637,11 +637,13 @@ function markdown(text) {
 const plain = (text) => text.replace(/\\([!-\/:-@[-`{-~])/g, '$1')
 function inline(text) {
   const out = []
-  // In order: an escaped character, code, bold, struck out, italic, a link or image, a bare address, an issue, a line break.
-  const re = /\\([!-\/:-@[-`{-~])|`([^`]+)`|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\s][^*]*)\*|(!?)\[((?:\\.|[^\]\\])*)\]\(<?([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s)>]+|\/images\/[0-9a-f]+)>?\)|<?([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>)]+)>?|\b([A-Z][A-Z0-9]*-\d+)\b|(\n)/g
+  // In order: an escaped character, code, bold, struck out, italic, a link or image, an address in angle brackets, a bare one, an issue, a line break.
+  // Angle brackets say where an address ends. Without them, one that a link leads to can have parentheses in pairs, up to three deep.
+  const re = /\\([!-\/:-@[-`{-~])|`([^`]+)`|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\s][^*]*)\*|(!?)\[((?:\\.|[^\]\\])*)\]\((?:<([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>]+)>|<?([Hh][Tt][Tt][Pp][Ss]?:\/\/(?:(?:[^\s()>]|\((?:[^\s()>]|\((?:[^\s()>]|\([^\s()>]*\))*\))*\))+|[^\s)>]+)|\/images\/[0-9a-f]+)>?)\)|<([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>]+)>|<?([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>)]+)>?|\b([A-Z][A-Z0-9]*-\d+)\b|(\n)/g
   let last = 0
   for (let m; (m = re.exec(text)); last = re.lastIndex) {
-    const [, char, code, strong, struck, em, image, label, url, bare, id] = m
+    const [, char, code, strong, struck, em, image, label, enclosed, target, auto, bare, id] = m
+    const url = enclosed || target || auto || bare
     out.push(text.slice(last, m.index))
     if (char) out.push(char)
     else if (code) out.push(h('code', null, code))
@@ -649,7 +651,7 @@ function inline(text) {
     else if (struck) out.push(h('s', null, inline(struck)))
     else if (em) out.push(h('em', null, inline(em)))
     else if (image && url.startsWith('/')) out.push(picture(url, plain(label)))
-    else if (url || bare) out.push(h('a', { href: url || bare, target: '_blank', rel: 'noopener noreferrer' }, plain(label || '') || url || bare))
+    else if (url) out.push(h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, plain(label || '') || url))
     else if (id) out.push(issue(id) ? h('a', { href: '/issue/' + id, onclick: (e) => { e.preventDefault(); e.stopPropagation(); openIssue(id) } }, id) : id)
     else out.push(h('br'))
   }
