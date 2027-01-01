@@ -462,21 +462,67 @@ priv fn find_files(text: str, mut into: Vec<str>) {
     }
 }
 
-/// Points files that were copied at their copies.
+/// Whether a signature can have this byte. In running text, any other one after it is the text's, such
+/// as a quote, a `~~` or the comma before another address.
+priv fn in_signature(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '%' || c == '+' || c == '/' || c == '='
+}
+
+/// `url` without a `signature` in its query, and where in `url` it ends. Everything else in it stays.
+/// Only one that isn't `whole`, because it is in running text, can end before `url` does: after its
+/// signature.
+priv fn without_signature(url: str, whole: bool) -> (str, u64) {
+    let hash = url.find("#") ?? url.len()
+    let at = url[..hash].find("?") ?? hash
+    let out = url[..at].clone()
+    let mark = "?"
+    // Each field of the query starts after the `?` or `&` that is `at`.
+    while at < hash {
+        let end = url[..hash].find_from("&", at + 1) ?? hash
+        if url[at + 1..end].starts_with("signature=") {
+            let stop = at + "?signature=".len()
+            while stop < end && (whole || in_signature(url.byte(stop))) { stop += 1 }
+            if stop < end { return (out, stop) }
+        }
+        else {
+            out.push("$mark${url[at + 1..end]}")
+            mark = "&"
+        }
+        at = end
+    }
+    out.push(url[hash..])
+    (out, url.len())
+}
+
+/// Points files that were copied at their copies. The address of any other file loses its signature,
+/// with which everyone who reads the text could open the file until it expires.
 priv fn use_copies(text: str, copies: Map<str, str>) -> str {
+    let rest = text.clone()
     let lower = std.text.ascii_lower_str(text)
     let out = ""
     let from: u64 = 0
     while next_file(lower, from) is .Some(at) {
-        let end = url_end(text, at)
-        out.push(text[from..at])
-        match copies.get_cloned(file_address(text[at..end])) {
-            .Some(id) => out.push("/images/$id"),
-            .None => out.push(text[at..end]),
-        }
+        let end = url_end(rest, at)
+        out.push(rest[from..at])
         from = end
+        match copies.get_cloned(file_address(rest[at..end])) {
+            .Some(id) => out.push("/images/$id"),
+            .None => {
+                // `url_end` leaves out an `_` at the end, which can be the signature's. With one before
+                // the address too, they are a pair around it.
+                while !rest[..at].ends_with("_") && from < rest.len() && rest.byte(from) == '_' { from += 1 }
+                let (url, length) = without_signature(rest[at..from].clone(), is_whole(rest[..at], rest[end..]))
+                out.push(url)
+                if at + length < from {
+                    // `next_file` would take a file right after this for a part of the same address.
+                    rest = rest[at + length..].clone()
+                    lower = lower[at + length..].clone()
+                    from = 0
+                }
+            }
+        }
     }
-    out.push(text[from..])
+    out.push(rest[from..])
     out
 }
 
