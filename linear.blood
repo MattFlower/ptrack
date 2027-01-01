@@ -1042,6 +1042,19 @@ priv fn had_bidi(u: LinearUser) -> bool {
     has_bidi(u.name) || has_bidi(u.display_name)
 }
 
+/// Everyone in `users` once, as they were listed last. Linear's list is read page by page, so somebody
+/// can be in it twice if it changes in the meantime, and with another name if they were renamed.
+priv fn each_once(users: [LinearUser]) -> Vec<LinearUser> {
+    let out: Vec<LinearUser> = []
+    let places: Map<str, u64> = Map.new()
+    for u in users {
+        if places.get_cloned(u.id) is .Some(n) { out[n] = u.clone(); continue }
+        places.insert(u.id.clone(), out.len())
+        out.push(u.clone())
+    }
+    out
+}
+
 /// The name each person gets in ptrack, by their Linear id. Those in `known` keep the one they have.
 /// Two people can share a name in Linear but not in ptrack, so the first one keeps it and the others
 /// get one that nobody has in Linear, nor any of the `others` who are in ptrack already. Somebody who
@@ -1194,7 +1207,8 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
     let out = ImportSummary { images: copies.len() }
     recall_people_in(data.issues)?
     let earlier = known_people_in()?
-    let people = name_people(data.users, earlier, other_people_in()?, marked_people_in()?)
+    let users = each_once(data.users)
+    let people = name_people(users, earlier, other_people_in()?, marked_people_in()?)
     let projects: Map<str, LinearProject> = Map.new()
     for p in data.projects { projects.insert(p.id.clone(), p.clone()) }
     let labels: Map<str, LinearLabel> = Map.new()
@@ -1270,7 +1284,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
     }
     // The names of everyone in Linear and in ptrack.
     let taken: Set<str> = Set.new()
-    for u in data.users { if people.get_cloned(u.id) is .Some(name) { taken.insert(std.text.ascii_lower_str(name)) } }
+    for u in users { if people.get_cloned(u.id) is .Some(name) { taken.insert(std.text.ascii_lower_str(name)) } }
     for u in list_users()? { taken.insert(std.text.ascii_lower_str(u.name)) }
     let comments = data.comments.clone()
     comments.sort_by({ a, b => a.created_at.cmp(b.created_at) })
@@ -1323,7 +1337,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
     for t in long_texts_in()? { if made.contains(t.id) { out.long.push(t.text.clone()) } }
     run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?
     // Only now is it known whom the import had a use for.
-    out.guessed = guesses_in(data.users, earlier, before, people)?
+    out.guessed = guesses_in(users, earlier, before, people)?
     out
 }
 

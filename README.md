@@ -87,7 +87,7 @@ An import happens completely or not at all. You can run it again later: it adds 
 
 Older versions of ptrack didn't store who the people from Linear are, so the first import after updating from one finds some of them by name. Where a name could be another person's, because the import made it up, such as `Sam (sam)`, shortened it or took a ` (via ` out of it, or because several people in Linear have it, the report lists who it took for whom.
 
-Somebody who has only written something in Linear isn't added to ptrack's list of people. The import stores just their name, and a later one that has something of theirs takes them for the person who has that name in ptrack by then. That is how they get their own login, but it can also be somebody else who came later, so the report lists them the first time.
+Somebody who has only written something in Linear isn't added to ptrack's list of people. If ptrack already has a person with their name, the import takes them for that person right away, without listing it, the same as for a login that you make before importing (see below). Otherwise it stores just their name, and a later import that has something of theirs takes them for the person who has that name in ptrack by then. That is how they get their own login, but it can also be somebody else who came later, so the report lists them the first time.
 
 Do a dry run first and check that list. If one is wrong, give that person another name in ptrack before you import.
 
