@@ -559,7 +559,8 @@ priv fn subtitle_of(a: LinearAttachment) -> Option<str> {
 
 /// The text of the link to `address` in a description. A file kept at Linear goes by its name if it has
 /// no title, or only its address as one, because `find_files` would take a cut-off address for another
-/// file.
+/// file. Backslashes are escaped, or the page would read one at the end and the `]` after it as a
+/// bracket in the text.
 priv fn link_text(title: str, address: str) -> str {
     let (text, fallback) = (title.clone(), address.clone())
     if files_prefix(std.text.ascii_lower_str(address)) is .Some {
@@ -571,7 +572,7 @@ priv fn link_text(title: str, address: str) -> str {
         fallback = parts[parts.len() - 1].clone()
         if fallback.is_empty() { fallback = "File" }
     }
-    tidy(text, 200, fallback).replace("[", "(").replace("]", ")")
+    tidy(text, 200, fallback).replace("\\", "\\\\").replace("[", "(").replace("]", ")")
 }
 
 /// Splits Linear's attachments into the lines that go into issue descriptions, by the Linear id of
