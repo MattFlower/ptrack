@@ -828,14 +828,16 @@ test "cutting a subtitle from Linear off leaves no address of another file" {
 
 test "cutting a subtitle from Linear off leaves no signature of a file as text" {
     let file = "https://uploads.linear.app/w/shot"
-    // Without what closes the link, each address but the last stops at its first parenthesis or `|`.
+    // Without what closes the link, an address can stop at its first parenthesis or `|`.
     for (text, cut, left) in [
-        ("<$file?name=(x)&signature=ZZZ> and more", ">", "<$file?name="),
+        ("<$file?name=(x)&signature=ZZZ> and more", "ure", "<$file?name="),
         ("<$file?name=x|y&signature=ZZZ&b=c> and more", "&b", "<$file?name=x"),
         ("<$file?signature=ZZ(Z)Z> and more", ">", "<$file?signature=ZZ"),
-        ("[it]($file?name=(x)&signature=ZZZ \"Title\") and more", "tle", "[it]($file?name= \"Ti"),
-        ("[$file?name=(x)&signature=ZZZ](https://example.org) and more", "(https", "[$file?name=]"),
-        ("<$file?a=(b)&signature=ZZZ> <$file?c=(d)&signature=ZZZ>, [it]($file?e=(f)&signature=ZZZ \"Title\")", "tle", "<$file?a=(b)&signature=ZZZ> <$file?c=(d)&signature=ZZZ>, [it]($file?e= \"Ti"),
+        ("[it]($file?name=x|y&signature=ZZZ \"Title\") and more", "tle", "[it]($file?name=x \"Ti"),
+        ("[$file?name=x|y&signature=ZZZ](https://example.org) and more", "(https", "[$file?name=x]"),
+        ("<$file?a=(b)&signature=ZZZ> <$file?c=(d)&signature=ZZZ>, [it]($file?e=f|g&signature=ZZZ \"Title\")", "tle", "<$file?a=(b)&signature=ZZZ> <$file?c=(d)&signature=ZZZ>, [it]($file?e=f \"Ti"),
+        // With a signature after the parenthesis, it stays part of the address.
+        ("<$file?name=(x)&signature=ZZZ> and more", ">", "<$file?name=(x)&signature=ZZZ"),
         ("$file?name=x.y&signature=ZZZ and more", "y&", "$file?name=x"),
     ] {
         assert kept(text, text.find(cut)?) == left
@@ -1336,6 +1338,81 @@ test "a Linear import takes the signature out of the address of a file that it d
         let _ = import_linear(data, ["ENG"], false)?
         assert get_issue("ENG-7")?.issue.description == file
     }
+}
+
+test "a Linear import takes out a signature after a parenthesis in running text" {
+    let (file, shot) = ("https://uploads.linear.app/w/a", "https://uploads.linear.app/w/shot")
+    let copies: Map<str, str> = Map.new()
+    copies.insert(shot.clone(), "42")
+    copies.insert("$shot(1).png", "43")
+    for (text, found, expected) in [
+        ("See $file?name=(x)&signature=abc.", file.clone(), "See $file?name=(x)."),
+        ("($file?b=(c)d(e)&signature=abc&f=g) $file?b=:(&signature=abc", file.clone(), "($file?b=(c)d(e)&f=g) $file?b=:("),
+        // In the path, it says which file it is.
+        ("$file(1).pdf?signature=abc, **$shot(1).png?b=c&signature=abc**", "$file(1).pdf $shot(1).png", "$file(1).pdf, **/images/43**"),
+        ("At $shot?name=(x)&signature=abc, $shot?name=(x)&b=c", shot.clone(), "At /images/42, /images/42(x)&b=c"),
+        // Also if it closes nothing.
+        ("$file)b.pdf?signature=abc $file:)?signature=abc", "$file)b.pdf $file:)", "$file)b.pdf $file:)"),
+        // With backslashes, and with the field's name encoded.
+        ("$file\\?name=\\(x\\)\\&signature\\=abc. $file?name=(x)&%73ignature=abc.", file.clone(), "$file\\?name=\\(x\\). $file?name=(x)."),
+        ("$file\\(1\\)\\.pdf\\?signature=abc.", "$file(1).pdf", "$file\\(1\\)\\.pdf."),
+        // Nothing closes these links, so they are running text.
+        ("[a]($file?name=(x)&signature=abc and <$file?name=(x)&signature=abc", file.clone(), "[a]($file?name=(x) and <$file?name=(x)"),
+        ("[a]($file?name=(x&signature=abc) b", file.clone(), "[a]($file?name=(x) b"),
+        // A parenthesis without a signature after it ends the address, and so does one after the signature.
+        ("Is it $shot?(Yes) Or ($shot)?", shot.clone(), "Is it /images/42?(Yes) Or (/images/42)?"),
+        ("($file?signature=abc) $file?signature=abc(d) $file?signature=abc&b=(c)", file.clone(), "($file) $file(d) $file?b=(c)"),
+        // So does one between two signatures, which both go.
+        ("$file?signature=abc(d)&signature=efg, $file?signature=abc,d(e)&b=c&signature=efg.", file.clone(), "$file, $file?b=c."),
+        ("$file?signature=abc,$file?b=(c)&signature=def", file.clone(), "$file,$file?b=(c)"),
+        // The signature of something else doesn't count.
+        ("($shot),/help?signature=abc", shot.clone(), "(/images/42),/help?signature=abc"),
+        ("($shot?b=c),/help?d=e&signature=abc", shot.clone(), "(/images/42),/help?d=e&signature=abc"),
+        ("($file?signature=abc),/help?d=e&signature=efg", file.clone(), "($file),/help?d=e&signature=efg"),
+        ("($shot),https://example.org/?b=c&signature=abc", shot.clone(), "(/images/42),https://example.org/?b=c&signature=abc"),
+        ("($shot)$file?signature=abc", "$shot $file", "(/images/42)$file"),
+        ("|$shot?b=(c)|d&signature=abc|", shot.clone(), "|/images/42(c)|d&signature=abc|"),
+        ("$shot(b)#c?signature=abc $shot(b) c?signature=abc", shot.clone(), "/images/42(b)#c?signature=abc /images/42(b) c?signature=abc"),
+        ("[a]($shot)?signature=abc", shot.clone(), "[a](/images/42)?signature=abc"),
+    ] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert std.text.join(files, " ") == found
+        assert use_copies(text, copies) == expected
+    }
+    // A link to an issue has none.
+    let issue = "https://linear.app/acme/issue/ENG-7"
+    assert url_end("$issue(1)?signature=abc", 0) == issue.len()
+    // In the plain text of a subtitle too.
+    assert use_copies(escape_around_files("At $file(1).pdf?signature=abc."), copies) == "At [${escape_markdown("$file(1).pdf")}](<$file(1).pdf>)\\."
+}
+
+test "a Linear import keeps the text after the signature of a file that it copies" {
+    let (file, shot) = ("https://uploads.linear.app/w/a", "https://uploads.linear.app/w/shot")
+    let copies: Map<str, str> = Map.new()
+    copies.insert(shot.clone(), "42")
+    copies.insert("$shot(1).png", "43")
+    for (text, expected) in [
+        ("$shot?signature=abc,https://example.org/help", "/images/42,https://example.org/help"),
+        ("$shot(1).png?signature=abc,https://example.org/help", "/images/43,https://example.org/help"),
+        ("$shot?b=c&signature=abc,$file?signature=def,$shot?signature=ghi;$shot(1).png?signature=jkl.", "/images/42,$file,/images/42;/images/43."),
+        ("$shot\\?signature=abc,https://example.org/help", "/images/42,https://example.org/help"),
+        ("~~$shot?signature=abc~~ '$shot?signature=abc'", "~~/images/42~~ '/images/42'"),
+        // Also if the address goes on after its signature, or has none.
+        ("$shot?signature=abc&b=c,https://example.org/help", "/images/42,https://example.org/help"),
+        ("$shot?signature=abc#d,HTTP://example.org/help", "/images/42,HTTP://example.org/help"),
+        ("$shot?b=c,$file?signature=abc;$shot?b=c\\,https://example.org/help", "/images/42,$file;/images/42\\,https://example.org/help"),
+        ("$shot?b=c,https://example.org/?d=e&signature=abc", "/images/42,https://example.org/?d=e&signature=abc"),
+        ("$shot?signature=abc#d,https://example.org/help#e&f $shot?b=c,https://example.org/help#e&f", "/images/42,https://example.org/help#e&f /images/42,https://example.org/help#e&f"),
+        ("**$shot?b=c**,https://example.org/help", "**/images/42**,https://example.org/help"),
+        // These other addresses are in the query, which goes on after them or has no comma before them.
+        ("$shot?b=https://a.example,https://b.example&signature=abc $shot?b=blob:https://a.example/c&signature=abc", "/images/42 /images/42"),
+        ("$shot?signature=abc&b=https://example.org/help $shot?b=c&https://example.org/help", "/images/42 /images/42"),
+        // The rest of the address isn't text.
+        ("$shot?signature=abc&b=c#d, $shot?b=c.", "/images/42, /images/42."),
+        // A link says where its address ends, so there a signature can have any character.
+        ("![]($shot?signature=a,b~c) <$shot?signature=a,b> [$shot?signature=a,b]($shot?signature=a,b \"c\")", "![](/images/42) </images/42> [/images/42](/images/42 \"c\")"),
+    ] { assert use_copies(text, copies) == expected }
 }
 
 test "a Linear import takes out a signature with backslashes before its punctuation" {
