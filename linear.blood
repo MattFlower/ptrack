@@ -321,7 +321,7 @@ priv fn files_prefix(lower: str) -> Option<u64> {
 }
 
 /// Whether an address in a text can't go on past this byte. A backtick opens and closes code in
-/// Markdown, so an address has it only percent-encoded.
+/// Markdown, so an address has it only percent-encoded. `url_end` makes an exception for parentheses.
 priv fn ends_url(c: u8) -> bool { c <= ' ' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\\' || c == '`' }
 
 /// Whether the character ends an address for the page, though it is outside ASCII.
@@ -387,13 +387,25 @@ priv fn is_whole(before: str, after: str) -> bool {
 
 /// Where the address that starts at `at` in `text` ends.
 priv fn url_end(text: str, at: u64) -> u64 {
+    let before = text[..at]
+    // A whole address can have parentheses in it: in pairs, or any between angle brackets.
+    let any = before.ends_with("<")
+    let pairs = before.ends_with("](") || before.ends_with("[")
+    let first: Option<u64> = .None
+    let open: u64 = 0
     let end = at
     while end < text.len() {
         let c = text.byte(end)
-        if ends_url(c) || (c >= 192 && is_gap(std.text.decode_char(text, end).c)) { break }
+        if (c == '(' && (any || pairs)) || (c == ')' && (any || open > 0)) {
+            if first is .None { first = .Some(end) }
+            if pairs { if c == '(' { open += 1 } else { open -= 1 } }
+        }
+        else if ends_url(c) || (c >= 192 && is_gap(std.text.decode_char(text, end).c)) { break }
         end += 1
     }
-    if is_whole(text[..at], text[end..]) { return end }
+    if open == 0 && is_whole(before, text[end..]) { return end }
+    // Anywhere else, the first one ends it.
+    end = first ?? end
     // In running text, punctuation at the end belongs to the sentence.
     while end > at {
         let c = text.byte(end - 1)
@@ -678,8 +690,8 @@ priv fn plain_address(url: str) -> str {
     out
 }
 
-/// The web address `url` as it goes into a description. The page ends a link at a space or `)`, and
-/// `url_end` at some other characters too, so those are percent-encoded. A backslash before the query
+/// The web address `url` as it goes into a description. The page can end a link at a space or `)`,
+/// and `url_end` at some other characters too, so those are percent-encoded. A backslash before the query
 /// becomes the `/` that a browser reads it as. The brackets around an IPv6 host stay.
 priv fn link_address(url: str) -> str {
     let out = ""
