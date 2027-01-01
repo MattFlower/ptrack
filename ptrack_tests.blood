@@ -1352,6 +1352,80 @@ test "an import tells whom it found by a name without its \"(via\", even if it k
     }
 }
 
+test "an import tells the first time it links somebody to a person who has their stored name" {
+    for (name, stored) in [("Sam (via Slack)", "Sam via Slack"), ("Sam", "Sam")] {
+        for use in ["an assigned issue", "a comment"] {
+            provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+                migrate()?
+                let sample = read_linear()?
+                let people: Vec<(str, str)> = [("u1", name.clone()), ("u2", "Bea")]
+                let note = LinearComment { body: "Hi", created_at: "2025-01-02T00:00:00.000Z", issue: .Some(LinearRef { id: "w1" }), user: .Some(LinearRef { id: "u1" }) }
+                let first = staffed(sample, people, [(1, "u2")])
+                first.comments.push(note.clone())
+                // Nobody in ptrack has the name yet, so there is nobody to take them for.
+                assert import_linear(first, [], false)?.guessed.is_empty() && list_users()?.len() == 1
+
+                let other = create_named(.User, std.text.ascii_upper_str(stored), .None)?
+                // An import that has no use for them doesn't link them either.
+                assert import_linear(staffed(sample, people, [(2, "u2")]), [], false)?.guessed.is_empty()
+                let next = staffed(sample, people, [(3, if use == "a comment" { "u2" } else { "u1" })])
+                if use == "a comment" {
+                    note.issue = .Some(LinearRef { id: "w3" })
+                    next.comments.push(note)
+                }
+                let line = "${other.name} in ptrack is taken to be $name (display name sam) in Linear"
+                let dry = import_linear(next, [], true)?
+                assert dry.guessed == [line.clone()] && dry.report(true).contains(line)
+
+                // Giving the other person another name keeps the two apart.
+                rename_named(.User, other.id, "Somebody else")?
+                assert import_linear(next, [], true)?.guessed.is_empty()
+                rename_named(.User, other.id, other.name)?
+
+                let real = import_linear(next, [], false)?
+                assert real.guessed == [line.clone()] && real.report(false).contains("This is stored now.")
+                // It is stored, so the next import doesn't tell again.
+                assert import_linear(staffed(sample, people, [(4, "u1")]), [], false)?.guessed.is_empty()
+                assert worker(4)? == other.name && list_users()?.len() == 2
+            }
+        }
+    }
+}
+
+test "an import also tells about a stored name whose owner Linear doesn't list" {
+    let long = "é".repeat(MAX_NAME)
+    for c in [("Zoë \"Z\" \\n", "Zoë \"Z\" \\n"), ("Sam\nLee", "\"Sam\\nLee\""), ("\"Sam\\nLee\"", "\"\\\"Sam\\\\nLee\\\"\""), (long.clone(), "${"é".repeat(MAX_NAME / 2)}…")] {
+        assert exact_name(c.0) == c.1
+    }
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        // Names from before they were checked can have a line break. It must not split the line, nor
+        // make the name look like this other person's.
+        let _ = create_named(.User, "Else", .None)?
+        run_in(sql"UPDATE users SET name = 'Sam (via Slack) Lee' WHERE name = 'Else'")?
+        let id = create_named(.User, "Old", .None)?.id
+        let broken = "Sam (via Slack)\nLee"
+        run_in(sql"UPDATE users SET name = $broken WHERE id = $id")?
+        run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', $broken)")?
+        let data = staffed(read_linear()?, [("u2", "Bea")], [(1, "u1"), (2, "u2")])
+        for dry_run in [true, false] {
+            assert import_linear(data, [], dry_run)?.guessed == ["\"Sam (via Slack)\\nLee\" in ptrack is taken to be Sam (via Slack) Lee in Linear, who isn't in its list of people"]
+        }
+        assert sql"SELECT assignee_id FROM issues WHERE number = 1".scalar<i64>()? == id
+    }
+}
+
+test "an import doesn't tell about somebody with a stored name whom it adds itself" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = create_named(.User, "Bea", .None)?
+        run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', 'Sam')")?
+        let data = staffed(read_linear()?, [("u1", "Sam")], [(1, "u1"), (2, "u1")])
+        assert import_linear(data, [], false)?.guessed.is_empty()
+        assert worker(2)? == "Sam" && list_users()?.len() == 2
+    }
+}
+
 test "an import finds people who have had a \"(via\" in their name since before it was refused" {
     for stored in [false, true] {
         provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
@@ -1360,7 +1434,8 @@ test "an import finds people who have had a \"(via\" in their name since before 
             run_in(sql"UPDATE users SET name = 'Sam (via Slack)' WHERE id = $id")?
             if stored { run_in(sql"INSERT INTO import_people(source, name) VALUES('u1', 'Sam (via Slack)')")? }
             let found = import_linear(staffed(read_linear()?, [("u1", "SAM (via Slack)")], [(1, "u1")]), [], false)?
-            assert worker(1)? == "Sam (via Slack)" && list_users()?.len() == 1 && found.guessed.is_empty()
+            assert worker(1)? == "Sam (via Slack)" && list_users()?.len() == 1
+            assert found.guessed == (if stored { ["Sam (via Slack) in ptrack is taken to be SAM (via Slack) (display name sam) in Linear"] } else { [] })
         }
     }
 }
