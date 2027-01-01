@@ -828,12 +828,41 @@ priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails {
     q.query_as<TextRow>() catch { e => fail storage(e) }
 }
 
+/// `text`, a stored description, with the file's name as the text of each link that an import added with
+/// a cut-off address there, as they did before `link_text`. `find_files` would take that for another file.
+/// Where the file was copied, the link leads to the image, which knows the address it came from.
+priv fn name_cut_off_in(text: str) -> str needs { sql.Db } fails { Error } {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        lines.push(line.clone())
+        if !line.starts_with("- [") { continue }
+        let .Some(close) = (try line.find("](")).ok() else { continue }
+        let label = line["- [".len()..close].clone()
+        if files_prefix(std.text.ascii_lower_str(label)) is .None { continue }
+        let at = close + "](".len()
+        let address = line[at..url_end(line, at)].clone()
+        if address.starts_with("/images/") {
+            let id = address["/images/".len()..].clone()
+            let source = sql"SELECT source FROM images WHERE id = $id AND source IS NOT NULL".scalar_opt<str>() catch { e => fail storage(e) }
+            address = source ?? ""
+        }
+        if files_prefix(std.text.ascii_lower_str(address)) is .None { continue }
+        let file = file_address(address)
+        // A whole address does no harm.
+        let found: Vec<str> = []
+        find_files("[$label](", mut found)
+        if found == [file.clone()] || !is_start_of(label, file) { continue }
+        lines[lines.len() - 1] = "- [${link_text(label, address)}${line[close..]}"
+    }
+    std.text.join(lines, "\n")
+}
+
 priv fn rewrite_texts_in(copies: Map<str, str>) needs { sql.Db } fails { Error } {
     for comments in [false, true] {
         for row in linear_texts_in(comments)? {
             // Joining the parts of an address takes its query, which a copy doesn't have.
-            let joined = if comments { row.text.clone() } else { without_split_signatures(row.text) }
-            let (id, text) = (row.id, use_identifiers_in(use_copies(joined, copies))?)
+            let named = if comments { row.text.clone() } else { name_cut_off_in(without_split_signatures(row.text))? }
+            let (id, text) = (row.id, use_identifiers_in(use_copies(named, copies))?)
             if text == row.text { continue }
             if comments { run_in(sql"UPDATE comments SET body = $text WHERE id = $id")? } else { run_in(sql"UPDATE issues SET description = $text WHERE id = $id")? }
         }
@@ -920,6 +949,12 @@ priv fn escape_around_files(text: str) -> str {
     out
 }
 
+/// Whether `title` is only the address of `file`, which is one that `file_address` gives, or its start.
+priv fn is_start_of(title: str, file: str) -> bool {
+    let given = link_address(plain_address(title))
+    files_prefix(std.text.ascii_lower_str(given)) is .Some && file.starts_with(file_address(given))
+}
+
 /// The text of the link to `address` in a description. A file kept at Linear goes by its name if it has
 /// no title, or only its address as one, because `find_files` would take a cut-off address for another
 /// file. Backslashes are escaped, or the page would read one at the end and the `]` after it as a
@@ -928,8 +963,7 @@ priv fn link_text(title: str, address: str) -> str {
     let (text, fallback) = (title.clone(), address.clone())
     if files_prefix(std.text.ascii_lower_str(address)) is .Some {
         let file = file_address(address)
-        let given = link_address(plain_address(title))
-        if files_prefix(std.text.ascii_lower_str(given)) is .Some && file.starts_with(file_address(given)) { text = "" }
+        if is_start_of(title, file) { text = "" }
         let path = file[..file.find("#") ?? file.len()].clone()
         let parts = path.split("/")
         fallback = parts[parts.len() - 1].clone()
@@ -973,7 +1007,9 @@ priv fn copy_images(data: LinearData, teams: Map<str, LinearTeam>, attached: Map
         find_files(attached.get_cloned(i.id) ?? "", mut files)
     }
     for c in data.comments { if c.issue is .Some(issue) && fresh.contains(issue.id) { find_files(c.body, mut files) } }
-    for comments in [false, true] { for row in linear_texts_in(comments)? { find_files(row.text, mut files) } }
+    for comments in [false, true] {
+        for row in linear_texts_in(comments)? { find_files(if comments { row.text.clone() } else { name_cut_off_in(row.text)? }, mut files) }
+    }
 
     let out: Map<str, str> = Map.new()
     for n in 0..files.len() {
