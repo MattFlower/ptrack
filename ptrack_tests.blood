@@ -1659,12 +1659,13 @@ test "a Linear import takes signatures out of the title and subtitle of a link t
             LinearAttachment { title: "At https://uploads\\.linear\\.app/w/plan?signature=abc", url: "https://example.org/e", issue: to.clone() },
             LinearAttachment { title: "Colon", url: "https://example.org/f", subtitle: .Some("See https\\://uploads\\.linear.app/w/plan?signature=abc"), issue: to.clone() },
             LinearAttachment { title: "At https://uploads%2elinear%2Eapp/w/plan?signature=abc", url: "https://example.org/g", issue: to.clone() },
+            LinearAttachment { title: "Letter", url: "https://example.org/h", subtitle: .Some("See https://%75ploads.linear.app/w/plan?signature=abc"), issue: to.clone() },
             // This leads to the file itself, so it goes into the description.
             LinearAttachment { title: "File", url: "https://uploads%2elinear.app/w/plan?signature=abc", issue: to },
         ]
         let _ = import_linear(data, ["ENG"], false)?
         let (top, _) = (get_issue("ENG-7")?, run_in(sql"UPDATE attachments SET updated_at = 'before', subtitle = CASE title WHEN 'None' THEN $file || '?signature=abc' ELSE subtitle END")?)
-        assert top.attachments.len() == 7
+        assert top.attachments.len() == 8 && top.attachments[7].subtitle == .Some("See https://%75ploads.linear.app/w/plan")
         // This is plain text, so it can't show a copy.
         assert top.attachments[0].title == "Like $file" && top.attachments[0].subtitle == .Some("See $file, or https://uploads.linear.app/w/shot.")
         assert top.attachments[1].url == "https://example.org/b?u=$file?signature=abc" && top.attachments[1].subtitle == .Some("https://linear.app/acme/issue/ENG-9/child?signature=abc")
@@ -1871,13 +1872,13 @@ test "a Linear import keeps parentheses in the address that a link leads to" {
     }
 }
 
-test "a Linear import recognizes its files with a backslash or an encoded dot before the path" {
+test "a Linear import recognizes its files with a backslash or an encoded character before the path" {
     // The page takes a backslash before punctuation out of where a link leads, so these lead to Linear.
     let plain = "https://uploads.linear.app/w/shot"
     let copies: Map<str, str> = Map.new()
     copies.insert(plain.clone(), "42")
     let none: Map<str, str> = Map.new()
-    for start in ["https://uploads\\.linear.app/", "https://uploads\\.linear\\.app\\/", "HTTPS://Uploads.linear\\.app:443/", "https://uploads.linear.app\\:443/", "https\\://uploads.linear.app/", "https\\:\\/\\/uploads\\.linear.app/", "https://uploads%2elinear.app/", "https\\://uploads\\%2Elinear%2eapp:443/", "https\\:\\/\\/uploads\\.linear\\.app\\/"] {
+    for start in ["https://uploads\\.linear.app/", "https://uploads\\.linear\\.app\\/", "HTTPS://Uploads.linear\\.app:443/", "https://uploads.linear.app\\:443/", "https\\://uploads.linear.app/", "https\\:\\/\\/uploads\\.linear.app/", "https://uploads%2elinear.app/", "https\\://uploads\\%2Elinear%2eapp:443/", "https://%75ploads.linear.app/", "https://%55pload%73%2e%6C%69near.ap%70:443/", "https\\://\\%75ploads\\.linear.app/", "https\\:\\/\\/uploads\\.linear\\.app\\/"] {
         for (text, copied, left) in [
             ("[a](${start}w/shot?signature=abc)", "[a](/images/42)", "[a](${start}w/shot)"),
             ("[a]( <${start}w/shot?signature=abc> 'b')", "[a]( </images/42> 'b')", "[a]( <${start}w/shot> 'b')"),
@@ -1896,8 +1897,22 @@ test "a Linear import recognizes its files with a backslash or an encoded dot be
     assert use_copies("[a]($full$signature)", none) == "[a]($full)" && use_copies("[a]($full$signature)", copies) == "[a](/images/42)"
     assert use_copies("See $full$signature.", none) == "See $full."
     assert use_copies("$full\\?signature=abc", none) == full
+    // A backslash before punctuation doesn't end the address around a file.
+    for outer in ["https://example.org/r\\/", "https://example.org/r\\\\/", "https\\:\\/\\/example\\.org\\/r\\/", "https://example.org/r\\_a/", "\\/\\/example.org\\/r\\/", "\\/r\\?u\\=", "https://example.org/?a=b|c\\&d=", "https\\:\\/\\/example.org\\/?a=b|c&d="] {
+        for text in ["[a]($outer$plain?signature=abc)", "See $outer$plain?signature=abc.", "|$outer$plain?signature=abc|", "a|b\n-|-\n[a]($outer$plain?signature=abc)|c"] {
+            let files: Vec<str> = []
+            find_files(text, mut files)
+            assert files.is_empty()
+            assert use_copies(text, copies) == text
+        }
+        assert use_copies("$outer$plain?signature=abc $plain?signature=abc", copies) == "$outer$plain?signature=abc /images/42"
+    }
+    // Without an address before it, and after a bracket with a backslash, it is a file.
+    for before in ["a\\/b\\_", "\\(", "\\<", "https://example.org/a\\ ", "\\*", "|a\\/b|"] {
+        assert use_copies("$before$plain?signature=abc", copies) == "$before/images/42"
+    }
     // Other hosts, and a file inside the address of one.
-    for text in ["https://uploads\\.linear.app.example.org/w/shot", "https://uploads\\.linear.app:444/w/shot", "https://uploads\\linear.app/w/shot", "https://uploads\\.linear.app", "https://example.org/?u=https://uploads\\.linear.app/w/shot", "https://uploads-linear.app/w/shot", "https://uploads%2dlinear.app/w/shot", "https\\://example.org/?u=https\\://uploads.linear.app/w/shot", escape_markdown(plain), "[${escape_markdown(plain)}](</images/7>)", "${escape_markdown(plain)}\u{a0}!", escape_markdown("https://example.org/?u=https://uploads%2elinear.app:443/w/shot?signature=abc")] {
+    for text in ["https://uploads\\.linear.app.example.org/w/shot", "https://uploads\\.linear.app:444/w/shot", "https://uploads\\linear.app/w/shot", "https://uploads\\.linear.app", "https://example.org/?u=https://uploads\\.linear.app/w/shot", "https://uploads-linear.app/w/shot", "https://uploads%2dlinear.app/w/shot", "https://%76ploads.linear.app/w/shot", "https://%2575ploads.linear.app/w/shot", "https://%7ploads.linear.app/w/shot", "https://%f5ploads.linear.app/w/shot", "http%73://uploads.linear.app/w/shot", "https://uploads.linear.app%2fw/shot", "https://uploads.linear.app:%3443/w/shot", "https://%7", "https\\://example.org/?u=https\\://uploads.linear.app/w/shot", escape_markdown(plain), "[${escape_markdown(plain)}](</images/7>)", "${escape_markdown(plain)}\u{a0}!", escape_markdown("https://example.org/?u=https://uploads%2elinear.app:443/w/shot?signature=abc")] {
         let files: Vec<str> = []
         find_files(text, mut files)
         assert files.is_empty()
@@ -1911,12 +1926,14 @@ test "a Linear import recognizes its files with a backslash or an encoded dot be
         data.issues[0].description = .Some("![shot](https://uploads\\.linear\\.app/w/shot?signature=abc)")
         data.comments = data.comments.slice(1, 2)
         data.comments[0].body = "[plan](https://uploads\\.linear\\.app/w/plan?signature=abc) [b](https\\://uploads%2Elinear%2eapp/w/plan?signature=abc)"
+        for i in 0..data.issues.len() { if data.issues[i].id == "i1" { data.issues[i].description = .Some("[c](https://uploads.linear.%61pp/w/plan?signature=abc)") } }
         data.attachments = []
         let done = import_linear(data, ["ENG"], false)?
         assert done.images == 1 && done.left.len() == 1 && done.left[0].starts_with("https://uploads.linear.app/w/plan: ")
         let copy = sql"SELECT id FROM images".scalar<str>()?
         assert get_issue("ENG-9")?.issue.description == "![shot](/images/$copy)"
         assert sql"SELECT body FROM comments".scalar<str>()? == "[plan](https://uploads\\.linear\\.app/w/plan) [b](https\\://uploads%2Elinear%2eapp/w/plan)"
+        assert sql"SELECT count(*) FROM issues WHERE description = '[c](https://uploads.linear.%61pp/w/plan)'".scalar<i64>()? == 1
     }
 }
 
