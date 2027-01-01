@@ -453,8 +453,44 @@ priv fn unescaped(text: str) -> str {
     out
 }
 
+/// Where the last signature starts that a file's address in running text has after `from`, or `from` if it
+/// has none there. `query` says whether the `?` of the address comes before that.
+priv fn signature_after(text: str, from: u64, query: bool) -> u64 {
+    let found = from
+    let asked = query
+    let field: Option<u64> = .None
+    let slash = false
+    let open: u64 = 0
+    let closed = false
+    let at = from
+    while at < text.len() {
+        let escaped = text.byte(at) == '\\' && at + 1 < text.len() && is_punctuation(text.byte(at + 1))
+        let mark = if escaped { at + 1 } else { at }
+        let c = text.byte(mark)
+        // After two slashes or another `?`, the signature can be another address's, as in `(one),https://two`
+        // or `(one?a=b),/two?c=d`. The same goes for a `/` after a parenthesis that closes nothing, because
+        // a file's name is the last part of its path.
+        if c == '|' || c == '#' || (c == '/' && (slash || (closed && !asked))) || (c == '?' && asked) { break }
+        if (c != '(' && c != ')' && ends_url(c)) || (c >= 192 && is_gap(std.text.decode_char(text, mark).c)) { break }
+        slash = c == '/'
+        if c == '(' { open += 1 }
+        if c == ')' { if open > 0 { open -= 1 } else { closed = true } }
+        if c == (if asked { '&' } else { '?' }) {
+            asked = true
+            field = .Some(mark)
+        }
+        else if c == '=' && field is .Some(start) {
+            if is_signature(text[start + 1..mark + 1]) { found = start }
+            field = .None
+        }
+        at = mark + 1
+    }
+    found
+}
+
 /// Where the address that starts at `at` in `text` ends. In running text, that is at a `|` too, which
-/// ends the cell in a table in Markdown.
+/// ends the cell in a table in Markdown. It is also at a parenthesis, unless the address is a file's and has
+/// a signature after that, which would otherwise be left in the text.
 ///
 /// Markdown allows a backslash before any punctuation, and a shell puts one before a `?`, `&` or `=`. In
 /// running text, one only belongs to the address from the `?` on, or text after a file's address would
@@ -470,7 +506,10 @@ priv fn url_end(text: str, at: u64) -> u64 {
     let open: u64 = 0
     let square: u64 = 0
     let query = false
-    let end = files_path(text, at) ?? at
+    // Up to here, a parenthesis is part of the address in running text too.
+    let signed: u64 = 0
+    let path = files_path(text, at)
+    let end = path ?? at
     while end < text.len() {
         let c = text.byte(end)
         if c == '?' { query = true }
@@ -478,19 +517,21 @@ priv fn url_end(text: str, at: u64) -> u64 {
             let next = text.byte(end + 1)
             if next == '?' { query = true }
             if !query || next == '|' || ends_url(next) {
+                if path is .Some(_) && signed == 0 && (next == '(' || next == ')') { signed = signature_after(text, end, query) }
                 // The page ends a link at any `>`.
-                if !(any || pairs) || next == '<' || next == '>' { break }
-                if first is .None { first = .Some(end) }
+                if (!(any || pairs) && end >= signed) || next == '<' || next == '>' { break }
+                if first is .None && end >= signed { first = .Some(end) }
             }
             end += 2
             continue
         }
         if c == '|' || ends_url(c) {
-            if !(any || pairs) || c <= ' ' || c == '<' || c == '>' || c == '\\' { break }
+            if path is .Some(_) && signed == 0 && (c == '(' || c == ')') { signed = signature_after(text, end, query) }
+            if (!(any || pairs) && end >= signed) || c <= ' ' || c == '<' || c == '>' || c == '\\' { break }
             if pairs && ((c == ')' && open == 0) || (label && c == ']' && square == 0)) { break }
             // The page has this limit too. It keeps a text full of them from taking long to read.
             if (pairs && c == '(' && open == 32) || (label && c == '[' && square == 32) { break }
-            if first is .None { first = .Some(end) }
+            if first is .None && end >= signed { first = .Some(end) }
             if pairs && c == '(' { open += 1 }
             if pairs && c == ')' { open -= 1 }
             if label && c == '[' { square += 1 }
@@ -666,6 +707,7 @@ priv fn without_signature(url: str, whole: bool) -> (str, u64) {
     let out = url[..start].clone()
     let (first, question) = (start, at)
     let kept = false
+    let last: Option<u64> = .None
     // Each field of the query starts after the `?` or `&` that is `at`. With its backslash, that is at
     // `start`.
     while at < hash {
@@ -678,7 +720,9 @@ priv fn without_signature(url: str, whole: bool) -> (str, u64) {
                 if !in_signature(url.byte(c)) { break }
                 stop = c + 1
             }
-            if stop < end { return (out, stop) }
+            // With another signature after that, it isn't the text's yet.
+            if stop < end && last is .None { last = .Some(signature_after(url, stop, true)) }
+            if stop < end && stop >= (last ?? 0) { return (out, stop) }
         }
         else {
             // The first one that stays gets the `?` as it was. A browser reads a backslash before that as
@@ -703,6 +747,31 @@ priv fn signed_end(text: str, at: u64, end: u64) -> u64 {
     out
 }
 
+/// How much of `url`, the address of a file in running text, comes before a `,` or `;` and another address.
+/// That one is a part of this one if a `&` goes on with the query, as in `?from=https://a,https://b&c=d`.
+priv fn before_next_address(url: str) -> u64 {
+    let from = "https://".len()
+    let hash = url.find("#") ?? url.len()
+    while (try url.find_from("://", from)).ok() is .Some(at) {
+        from = at + 1
+        let near = url[url.floor_char_boundary(at - "https".len())..at].clone()
+        let scheme = std.text.ascii_lower_str(near)
+        let start = if scheme.ends_with("https") { at - "https".len() } else if scheme.ends_with("http") { at - "http".len() } else { continue }
+        if url.byte(start - 1) != ',' && url.byte(start - 1) != ';' { continue }
+        let field = url.find_from("&", at) ?? url.len()
+        if field < url.len() && field < hash && !url[at..field].contains("?") { from = field; continue }
+        // What is around this address stays too, such as the `**` after it.
+        let end = start - 1
+        while end > 0 {
+            let c = url.byte(end - 1)
+            if !is_punctuation(c) || in_signature(c) || c == '?' || c == '&' || c == '#' { break }
+            end -= 1
+        }
+        return end
+    }
+    url.len()
+}
+
 /// Points files that were copied at their copies. The address of any other file loses its signature,
 /// with which everyone who reads the text could open the file until it expires.
 priv fn use_copies(text: str, copies: Map<str, str>) -> str {
@@ -715,20 +784,19 @@ priv fn use_copies(text: str, copies: Map<str, str>) -> str {
         let start = text.len() - rest.len() + at
         let end = url_end(text, start) - start + at
         out.push(rest[from..at])
-        from = end
-        match copies.get_cloned(file_address(rest[at..end])) {
-            .Some(id) => out.push("/images/$id"),
-            .None => {
-                from = signed_end(rest, at, end)
-                let (url, length) = without_signature(rest[at..from].clone(), is_whole(text[..start], rest[end..]))
-                out.push(url)
-                if at + length < from {
-                    // `next_file` would take a file right after this for a part of the same address.
-                    rest = rest[at + length..].clone()
-                    lower = lower[at + length..].clone()
-                    from = 0
-                }
-            }
+        let copy = copies.get_cloned(file_address(rest[at..end]))
+        from = if copy is .None { signed_end(rest, at, end) } else { end }
+        // In running text, what comes after the signature stays, whether or not the file has a copy.
+        let whole = is_whole(text[..start], rest[end..])
+        let (url, length) = without_signature(rest[at..from].clone(), whole)
+        // A copy takes the place of the rest of the query too, but not of another address after it.
+        if copy is .Some(_) && !whole { length = std.num.min(length, before_next_address(rest[at..from])) }
+        out.push(if copy is .Some(id) { "/images/$id" } else { url })
+        if at + length < from {
+            // `next_file` would take a file right after this for a part of the same address.
+            rest = rest[at + length..].clone()
+            lower = lower[at + length..].clone()
+            from = 0
         }
     }
     out.push(rest[from..])
