@@ -74,6 +74,26 @@ test "nobody can have a name that marks what a program wrote" {
     }
 }
 
+test "a key called like what marks a program still writes as its owner" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        provide { Web([]) } {
+            for name in ["via Slack", "CI (via GitHub)"] {
+                let made = answer(key_for(name, [], .None)?, "mutation { issueCreate(input: {teamId: \"PT\", title: \"x\"}) { issue { creator { name } } } commentCreate(input: {issueId: \"PT-1\", body: \"x\"}) { comment { user { name } botActor { name } } } attachmentCreate(input: {issueId: \"PT-1\", url: \"https://example.com\", title: \"x\"}) { attachment { creator { name } } } }", "")
+                assert made == r#"{"data":{"issueCreate":{"issue":{"creator":{"name":"ada"}}},"commentCreate":{"comment":{"user":{"name":"ada"},"botActor":null}},"attachmentCreate":{"attachment":{"creator":{"name":"ada"}}}}}"#
+            }
+            // The same text is nobody's when it is only what a program says.
+            let said = answer(key_for("Slack", [], .None)?, "mutation { commentCreate(input: {issueId: \"PT-1\", body: \"x\", createAsUser: \"ada\"}) { comment { user { name } botActor { name } } } }", "")
+            assert said == r#"{"data":{"commentCreate":{"comment":{"user":null,"botActor":{"name":"ada (via Slack)"}}}}}"#
+            // The texts don't tell these apart, only the number that is stored with them.
+            let authors: Vec<str> = []
+            for c in get_issue("PT-1")?.comments { authors.push(c.author.clone()) }
+            assert authors == ["ada (via Slack)", "ada (CI (via GitHub))", "ada (via Slack)"]
+        }
+    }
+}
+
 test "an API request that fails anywhere changes nothing" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
