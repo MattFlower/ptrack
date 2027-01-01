@@ -517,6 +517,7 @@ test "import and backup arguments are parsed" {
 /// Answers each query from a small workspace. Issues come in two pages.
 layer LinearApi.Sample: LinearApi {
     fn send(body: str) -> str fails { Error } {
+        if body.contains("organization") { return r#"{"data":{"organization":{"id":"W1","urlKey":"acme","previousUrlKeys":["acme-labs"]}}}"# }
         let last = r#""pageInfo":{"hasNextPage":false,"endCursor":null}}}}"#
         let nodes = if body.contains("teams(") { r#"{"id":"t1","key":"ENG","name":"Engineering"},{"id":"t2","key":"OPS","name":"Ops"}"# }
             else if body.contains("users(") { r#"{"id":"u1","name":"Sam Lee","displayName":"sam"},{"id":"u2","name":"Sam Lee","displayName":"sam2"}"# }
@@ -542,6 +543,15 @@ layer LinearApi.Sample: LinearApi {
             _ => fail not_found("404"),
         }
     }
+}
+
+/// What an import from the workspace of `LinearApi.Sample` makes of `text`, if every issue that was
+/// imported so far is from there.
+priv fn identified(text: str) -> str needs { sql.Db } fails { Error } {
+    let own: Set<i64> = Set.new()
+    let rows = sql"SELECT source, issue_id FROM imports".query_as<ImportRow>() catch { e => fail storage(e) }
+    for r in rows { own.insert(r.issue_id) }
+    use_identifiers_in(text, ["acme", "acme-labs"], own)?
 }
 
 test "a Linear import keeps identifiers, dates, people, links and comments" {
@@ -1212,7 +1222,7 @@ test "a Linear import ends an address in a table at the end of its cell" {
         assert top.issue.description == "**Links from Linear**\n\n- [a%7Cb](https://uploads.linear.app/w/a%7Cb)"
 
         // Links to issues end there too.
-        assert use_identifiers_in("|https://linear.app/acme/issue/ENG-9/child|Keep|https://linear.app/acme/issue/ENG-7|")? == "|ENG-9|Keep|ENG-7|"
+        assert identified("|https://linear.app/acme/issue/ENG-9/child|Keep|https://linear.app/acme/issue/ENG-7|")? == "|ENG-9|Keep|ENG-7|"
     }
 }
 
@@ -1764,8 +1774,8 @@ test "a Linear import keeps punctuation that ends the address in a link" {
         assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Last](/images/$copy)\n- [last_](/images/$copy)\n- [Other](https://uploads.linear.app/w/shot_)"
 
         // Links to issues become identifiers whole, too.
-        assert use_identifiers_in("[the child](https://linear.app/acme/issue/ENG-9/child_) <https://linear.app/acme/issue/ENG-9/child!> https://linear.app/acme/issue/ENG-9/child.")? == "the child (ENG-9) ENG-9 ENG-9."
-        assert use_identifiers_in("[the child](https://linear.app/acme/issue/ENG-9/the\\_child) https://linear.app/acme/issue/ENG-9/child\\?a=b\\&c=d\\. \\*https://linear.app/acme/issue/ENG-9/child\\*")? == "the child (ENG-9) ENG-9\\. \\*ENG-9\\*"
+        assert identified("[the child](https://linear.app/acme/issue/ENG-9/child_) <https://linear.app/acme/issue/ENG-9/child!> https://linear.app/acme/issue/ENG-9/child.")? == "the child (ENG-9) ENG-9 ENG-9."
+        assert identified("[the child](https://linear.app/acme/issue/ENG-9/the\\_child) https://linear.app/acme/issue/ENG-9/child\\?a=b\\&c=d\\. \\*https://linear.app/acme/issue/ENG-9/child\\*")? == "the child (ENG-9) ENG-9\\. \\*ENG-9\\*"
     }
 }
 
@@ -1828,7 +1838,7 @@ test "a Linear import keeps parentheses in the address that a link leads to" {
         assert get_issue("ENG-9")?.issue.description == "![shot](/images/$copy) [lost](https://uploads.linear.app/w/shot(v3))"
 
         // Links to issues become identifiers whole, too.
-        assert use_identifiers_in("[the child](https://linear.app/acme/issue/ENG-9/child_(v2)) <https://linear.app/acme/issue/ENG-9/child_(v2)>")? == "the child (ENG-9) ENG-9"
+        assert identified("[the child](https://linear.app/acme/issue/ENG-9/child_(v2)) <https://linear.app/acme/issue/ENG-9/child_(v2)>")? == "the child (ENG-9) ENG-9"
     }
 }
 
@@ -1934,8 +1944,6 @@ test "a Linear import turns links to issues into identifiers also with a title o
             ("[https\\://linear.app/search?q=x/issue/ENG-9]($url)", "https\\://linear.app/search?q=x/issue/ENG-9 (ENG-9)"),
             ("[https://linear.app:443/acme/issue/ENG-9/../ENG-10]($url)", "https://linear.app:443/acme/issue/ENG-9/../ENG-10 (ENG-9)"),
             ("[https://linear.app:443/acme/issue/ENG-9/%2E%2e/ENG-10]($url)", "https://linear.app:443/acme/issue/ENG-9/%2E%2e/ENG-10 (ENG-9)"),
-            ("[https://linear.app:443/acme/issue/ENG-10](https://linear.app/acme\\\\issue\\\\ENG-10/issue/ENG-9/child)", "https://linear.app:443/acme/issue/ENG-10 (ENG-9)"),
-            ("[https://example.org](https://linear.app/search?q=x/issue/ENG-9)", "https://example.org (ENG-9)"),
             ("[https://linear.app/acme/issue/ENG-90?ref=mail]($url)", "https://linear.app/acme/issue/ENG-90?ref=mail (ENG-9)"),
             ("[https://example.org is the affected service]($url)", "https://example.org is the affected service (ENG-9)"),
             ("[https://example.org]($url \"A title\")", "https://example.org (ENG-9)"),
@@ -1953,7 +1961,98 @@ test "a Linear import turns links to issues into identifiers also with a title o
             ("\\[a]($url \"A title\")", "\\[a](ENG-9 \"A title\")"),
             ("[a]($url \"A\n# Heading\")", "[a](ENG-9 \"A\n# Heading\")"),
             ("[a](https://linear.app/acme/issue/ENG-404/gone \"A title\")", "[a](https://linear.app/acme/issue/ENG-404/gone \"A title\")"),
-        ] { assert use_identifiers_in(text)? == now }
+        ] { assert identified(text)? == now }
+    }
+}
+
+test "a Linear import leaves links to issues of another workspace as they are" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        assert data.workspace == "w1" && data.names == ["acme", "acme-labs"]
+        // Linear redirects the workspace's earlier names, but not one from before those.
+        let text = "https://linear.app/acme/issue/ENG-9/child [old](https://linear.app/acme-labs/issue/ENG-9) https://linear.app/vendor/issue/ENG-9/report https://linear.app/acme-old/issue/ENG-9"
+        let now = "ENG-9 old (ENG-9) https://linear.app/vendor/issue/ENG-9/report https://linear.app/acme-old/issue/ENG-9"
+        for i in 0..data.issues.len() { if data.issues[i].id == "i1" { data.issues[i].description = .Some(text.clone()) } }
+        data.comments[1].body = text.clone()
+        data.attachments = []
+        // A later import goes over the texts again.
+        for _ in 0..2 {
+            let _ = import_linear(data, ["ENG"], false)?
+            let top = get_issue("ENG-7")?
+            assert top.issue.description == now && top.comments[0].body == now
+        }
+
+        // No workspace has an empty name.
+        let own: Set<i64> = Set.new()
+        own.insert(issue_id_in("ENG-9")?)
+        assert use_identifiers_in("https://linear.app//issue/ENG-9", [""], own)? == "https://linear.app//issue/ENG-9"
+
+        for same in [
+            "[ENG-9](https://linear.app/vendor/issue/ENG-9/report)",
+            "[the report](<https://linear.app/vendor/issue/ENG-9/report> \"A title\")",
+            "[https://linear.app/vendor/issue/ENG-9](https://linear.app/vendor/issue/ENG-9)",
+            "<https://linear.app/vendor/issue/ENG-9>",
+            "https://linear.app/acme2/issue/ENG-9 https://linear.app/acm/issue/ENG-9 https://linear.app//issue/ENG-9",
+            // These only look like addresses of an issue of this workspace.
+            "[https://linear.app:443/acme/issue/ENG-10](https://linear.app/acme\\\\issue\\\\ENG-10/issue/ENG-9/child)",
+            "https://linear.app/acme/issue/ENG-9/../../../vendor/issue/ENG-9",
+            "[https://example.org](https://linear.app/search?q=x/issue/ENG-9)",
+        ] { assert identified(same)? == same }
+        // Capitals and the backslashes of Markdown don't make it another workspace.
+        assert identified("https://linear.app/Acme/issue/ENG-9 [the child](https://linear.app/acme\\-labs/issue/ENG-9)")? == "ENG-9 the child (ENG-9)"
+    }
+}
+
+test "a Linear import never takes an issue for one of another workspace with the same identifier" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let ours = read_linear()?
+        let text = "https://linear.app/vendor/issue/ENG-9 https://linear.app/vendor/issue/OPS-1 https://linear.app/acme/issue/OPS-1"
+        for i in 0..ours.issues.len() { if ours.issues[i].id == "i1" { ours.issues[i].description = .Some(text.clone()) } }
+        let theirs = read_linear()?
+        theirs.workspace = "w2"
+        theirs.names = ["vendor"]
+        theirs.comments = []
+        for i in 0..theirs.issues.len() { theirs.issues[i].id = "v$i" }
+
+        let _ = import_linear(ours, ["ENG"], false)?
+        assert get_issue("ENG-7")?.issue.description == text
+        // This goes over the texts from the first workspace too. ENG-9 is still from there, and OPS-1 isn't.
+        let now = "https://linear.app/vendor/issue/ENG-9 OPS-1 https://linear.app/acme/issue/OPS-1"
+        // Older versions didn't store the workspace.
+        run_in(sql"UPDATE imports SET workspace = NULL")?
+        for (data, team) in [(theirs, "OPS"), (ours, "ENG")] {
+            let _ = import_linear(data, [team.clone()], false)?
+            assert get_issue("ENG-7")?.issue.description == now
+        }
+
+        // ENG-9 is still known if Linear doesn't list it anymore.
+        let later = read_linear()?
+        later.issues = later.issues.filter { i => i.id == "i4" }
+        later.issues[0].id = "i5"
+        later.issues[0].number = 2.0
+        later.issues[0].description = .Some("https://linear.app/acme/issue/ENG-9 https://linear.app/acme/issue/OPS-1")
+        let _ = import_linear(later, ["OPS"], false)?
+        assert get_issue("OPS-2")?.issue.description == "ENG-9 https://linear.app/acme/issue/OPS-1"
+    }
+}
+
+/// Answers the question for the workspace's names with `answer`.
+layer LinearApi.Named(answer: str): LinearApi {
+    fn send(body: str) -> str fails { Error } { answer.clone() }
+    fn download(url: str) -> Vec<u8> fails { Error } { fail not_found("404") }
+}
+
+test "a Linear import stops if Linear doesn't say what the workspace is called" {
+    for (answer, message) in [
+        (r#"{"errors":[{"message":"No access"}]}"#, "Linear refused to list the workspace: No access"),
+        (r#"{"data":{}}"#, "Linear sent something unexpected while listing the workspace."),
+        (r#"{"data":{"organization":{"id":"","urlKey":"acme"}}}"#, "Linear sent something unexpected while listing the workspace."),
+    ] {
+        provide { std.sys.Stdio.Null, LinearApi.Named(answer.clone()) } {
+            assert (try read_linear()).err() == .Some(Error.Storage { message: message.clone() })
+        }
     }
 }
 
@@ -2013,7 +2112,7 @@ test "a Linear import keeps people apart whose names look the same" {
 /// The sample workspace with only these people, who are all shown as "sam", and only these issues of
 /// the first team. Each issue has a number, and the person who made it and is assigned to it.
 priv fn staffed(data: LinearData, people: [(str, str)], work: [(i64, str)]) -> LinearData {
-    let out = LinearData { teams: data.teams.clone(), users: [], projects: [], labels: [], issues: [], comments: [], relations: [], attachments: [] }
+    let out = LinearData { workspace: data.workspace.clone(), names: data.names.clone(), teams: data.teams.clone(), users: [], projects: [], labels: [], issues: [], comments: [], relations: [], attachments: [] }
     for (id, name) in people { out.users.push(LinearUser { id: id.clone(), name: name.clone(), display_name: "sam" }) }
     for (number, person) in work {
         let issue = data.issues[0].clone()
@@ -2041,7 +2140,7 @@ priv fn worker(number: i64) -> str needs { sql.Db } fails { Error } {
 /// then upgrades the database.
 priv fn upgrade() needs { sql.Db, sql.sqlite.Sqlite } fails { Error, sql.Error } {
     for table in ["import_people", "import_assigned"] { run_in(sql"DROP TABLE ${sql.ident(table)}")? }
-    for (table, column) in [("comments", "author_id"), ("activity", "actor_id"), ("attachments", "creator_id")] { run_in(sql"ALTER TABLE ${sql.ident(table)} DROP COLUMN ${sql.ident(column)}")? }
+    for (table, column) in [("comments", "author_id"), ("activity", "actor_id"), ("attachments", "creator_id"), ("imports", "workspace")] { run_in(sql"ALTER TABLE ${sql.ident(table)} DROP COLUMN ${sql.ident(column)}")? }
     run_in(sql"DELETE FROM schema_migrations WHERE version > 8")?
     migrate()?
 }
@@ -3788,10 +3887,10 @@ test "an older database keeps everything when its tables get numbers that are ne
         let link = newest_in("relations")?
         delete_relation(link)?
 
-        let tables = ["meta", "teams", "users", "projects", "labels", "statuses", "issues", "issue_labels", "relations", "imports", "accounts", "sessions", "api_keys", "api_key_teams", "project_teams", "views", "view_statuses", "team_members", "import_people", "import_assigned"]
+        let tables = ["meta", "teams", "users", "projects", "labels", "statuses", "issues", "issue_labels", "relations", "accounts", "sessions", "api_keys", "api_key_teams", "project_teams", "views", "view_statuses", "team_members", "import_people", "import_assigned"]
         let queries = ["SELECT * FROM $t ORDER BY rowid" for t in tables]
         // These get another column, which stays empty.
-        let widened = [("comments", "id, issue_id, author, body, created_at, updated_at, uid", "author_id"), ("activity", "id, issue_id, actor, field, old_value, new_value, created_at", "actor_id"), ("attachments", "id, issue_id, url, title, subtitle, metadata, creator, created_at, updated_at, uid", "creator_id")]
+        let widened = [("imports", "source, issue_id", "workspace"), ("comments", "id, issue_id, author, body, created_at, updated_at, uid", "author_id"), ("activity", "id, issue_id, actor, field, old_value, new_value, created_at", "actor_id"), ("attachments", "id, issue_id, url, title, subtitle, metadata, creator, created_at, updated_at, uid", "creator_id")]
         for w in widened { queries.push("SELECT ${w.1} FROM ${w.0} ORDER BY rowid") }
         let before = [found(q)? for q in queries]
         for rows in before { assert !rows.is_empty() }
