@@ -785,8 +785,29 @@ priv fn without_split_signatures(text: str) -> str {
     out
 }
 
+/// The workspace and identifier of the issue in Linear that an address in Markdown leads to, such as
+/// `acme/eng-7`. Capitals make no difference in either.
+priv fn linear_issue(address: str) -> Option<str> {
+    let url = std.text.ascii_lower_str(unescaped(address))
+    for site in [LINEAR_SITE, "https://linear.app:443/"] {
+        if !url.starts_with(site) { continue }
+        // What looks like a path in a query or fragment isn't one.
+        let end = url.find("?") ?? url.len()
+        end = std.num.min(end, url.find("#") ?? url.len())
+        // workspace / issue / ENG-7 / title
+        let path = url[site.len()..end].clone().replace("%2e", ".")
+        let parts = path.split("/")
+        // Past a `..` it can lead to another issue than the one that it names first. So it can with a
+        // backslash, which browsers read as a slash.
+        if parts.contains("..") || path.contains("\\") { return .None }
+        if parts.len() > 2 && parts[1] == "issue" { return .Some("${parts[0]}/${parts[2]}") }
+    }
+    .None
+}
+
 /// Turns links to Linear issues that ptrack has into plain identifiers, which ptrack links itself. A
-/// link's label stays, but not its title, which only shows when somebody points at the link.
+/// link's label stays, unless it is only the issue's address. Its title doesn't, because that only shows
+/// when somebody points at the link.
 priv fn use_identifiers_in(text: str) -> str needs { sql.Db } fails { Error } {
     let out = ""
     let from: u64 = 0
@@ -827,10 +848,15 @@ priv fn use_identifiers_in(text: str) -> str needs { sql.Db } fails { Error } {
             while open > 0 && out.byte(open) != '[' { open -= 1 }
             if sure && out.byte(open) == '[' {
                 let label = out[open + 1..close].clone()
+                // An address in it is the identifier already, unless it is written in another way.
+                let same = label == name
+                if !same && url_end(out, open + 1) == close && linear_issue(label) is .Some(issue) {
+                    same = linear_issue(url) is .Some(target) && issue == target
+                }
                 out = out[..open].clone()
                 from += length
                 closed = true
-                if label == name || label.starts_with("https://") { out.push(name) } else { out.push("$label ($name)") }
+                if same { out.push(name) } else { out.push("$label ($name)") }
             }
         }
         if !closed { out.push(name) }
