@@ -128,8 +128,17 @@ priv struct LinearRelation { kind: str, issue: LinearRef, related_issue: LinearR
 @derive(std.Json)
 priv struct LinearAttachment { title: str, url: str, subtitle: Option<str> = .None, issue: LinearRef }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LinearWorkspace { id: str, url_key: str, previous_url_keys: Vec<str> = [] }
+
 /// Everything an import needs, already read from Linear.
 pub struct LinearData {
+    /// The workspace's Linear id, in lower case.
+    priv workspace: str
+    /// What addresses at Linear call the workspace, in lower case. After it was renamed, Linear still
+    /// redirects its last few names.
+    priv names: Vec<str>
     priv teams: Vec<LinearTeam>
     priv users: Vec<LinearUser>
     priv projects: Vec<LinearProject>
@@ -171,18 +180,40 @@ priv struct LinearFault { message: str }
 @derive(std.Json)
 priv struct LinearFaults { errors: Vec<LinearFault> = [] }
 
+/// Sends one request body to Linear. `what` is what it asks for.
+priv fn ask_linear(body: str, what: str) -> str needs { LinearApi } fails { Error } {
+    let raw = LinearApi.send(body)?
+    let faults = std.json.decode<LinearFaults>(raw) ?? LinearFaults {}
+    if !faults.errors.is_empty() { fail Error.Storage { message: "Linear refused to list $what: ${faults.errors[0].message}" } }
+    raw
+}
+
+priv fn unexpected(what: str) -> Error { Error.Storage { message: "Linear sent something unexpected while listing $what." } }
+
+/// The workspace's Linear id and its names, as in `LinearData`.
+priv fn read_workspace() -> (str, Vec<str>) needs { LinearApi } fails { Error } {
+    let what = "the workspace"
+    let raw = ask_linear(r#"{"query":"{ organization { id urlKey previousUrlKeys } }"}"#, what)?
+    let found = try {
+        std.json.Cursor.new(raw).field("data")?.field("organization")?.decode<LinearWorkspace>()?
+    } catch {
+        std.json.Bad { .. } => fail unexpected(what)
+    }
+    // Without an id, its issues would count as those of any other workspace without one.
+    if found.id.is_empty() { fail unexpected(what) }
+    let names: Vec<str> = [std.text.ascii_lower_str(found.url_key)]
+    for name in found.previous_url_keys { names.push(std.text.ascii_lower_str(name)) }
+    (found.id.lower(), names)
+}
+
 /// Reads every page of query number `which`.
 priv fn read_all<T: std.Json>(which: u64) -> Vec<T> needs { LinearApi, std.sys.Stdio } fails { Error } {
     let (what, query) = LINEAR_QUERIES[which]
     let out: Vec<T> = []
     let after: Option<str> = .None
     while true {
-        let raw = LinearApi.send(std.json.encode(LinearRequest { query: query.clone(), variables: LinearVariables { after: after.clone() } }))?
-        let faults = std.json.decode<LinearFaults>(raw) ?? LinearFaults {}
-        if !faults.errors.is_empty() { fail Error.Storage { message: "Linear refused to list $what: ${faults.errors[0].message}" } }
-        let info = read_page<T>(raw, mut out) catch {
-            std.json.Bad { .. } => fail Error.Storage { message: "Linear sent something unexpected while listing $what." }
-        }
+        let raw = ask_linear(std.json.encode(LinearRequest { query: query.clone(), variables: LinearVariables { after: after.clone() } }), what)?
+        let info = read_page<T>(raw, mut out) catch { std.json.Bad { .. } => fail unexpected(what) }
         std.sys.Stdio.eprintln("  read ${out.len()} $what")
         if !info.has_next_page || info.end_cursor is .None { break }
         after = info.end_cursor.clone()
@@ -191,7 +222,10 @@ priv fn read_all<T: std.Json>(which: u64) -> Vec<T> needs { LinearApi, std.sys.S
 }
 
 pub fn read_linear() -> LinearData needs { LinearApi, std.sys.Stdio } fails { Error } {
+    let (workspace, names) = read_workspace()?
     LinearData {
+        workspace: workspace,
+        names: names,
         teams: read_all<LinearTeam>(0)?,
         users: read_all<LinearUser>(1)?,
         projects: read_all<LinearProject>(2)?,
@@ -942,15 +976,16 @@ priv fn linear_issue(address: str) -> Option<str> {
         // Past a `..` it can lead to another issue than the one that it names first. So it can with a
         // backslash, which browsers read as a slash.
         if parts.contains("..") || path.contains("\\") { return .None }
-        if parts.len() > 2 && parts[1] == "issue" { return .Some("${parts[0]}/${parts[2]}") }
+        if parts.len() > 2 && !parts[0].is_empty() && parts[1] == "issue" { return .Some("${parts[0]}/${parts[2]}") }
     }
     .None
 }
 
-/// Turns links to Linear issues that ptrack has into plain identifiers, which ptrack links itself. A
-/// link's label stays, unless it is only the issue's address. Its title doesn't, because that only shows
-/// when somebody points at the link.
-priv fn use_identifiers_in(text: str) -> str needs { sql.Db } fails { Error } {
+/// Turns links to issues of the Linear workspace with one of these `names` into plain identifiers, which
+/// ptrack links itself. `own` has the ptrack ids of the issues that came from there. A link's label stays,
+/// unless it is only the issue's address. Its title doesn't, because that only shows when somebody points
+/// at the link.
+priv fn use_identifiers_in(text: str, names: [str], own: Set<i64>) -> str needs { sql.Db } fails { Error } {
     let out = ""
     let from: u64 = 0
     while (try text[from..].find(LINEAR_SITE)).ok() is .Some(skip) {
@@ -962,10 +997,13 @@ priv fn use_identifiers_in(text: str) -> str needs { sql.Db } fails { Error } {
         let parts = url.split("/")
         // https: / / linear.app / workspace / issue / ENG-7 / title
         let name = if parts.len() > 5 && parts[4] == "issue" { parts[5].clone() } else { "" }
-        let known = !name.is_empty()
+        // Another workspace can have an issue with the same identifier.
+        let (target, lower) = (linear_issue(url) ?? "", std.text.ascii_lower_str(name))
+        let known = !name.is_empty() && names.any({ w => target == "$w/$lower" })
         if known {
             match try issue_id_in(name) {
-                .Ok(_) => {}
+                // It can be from another workspace too, or made in ptrack.
+                .Ok(id) => { known = own.contains(id) }
                 .Err(Error.Storage { message }) => fail Error.Storage { message }
                 .Err(_) => { known = false }
             }
@@ -993,7 +1031,7 @@ priv fn use_identifiers_in(text: str) -> str needs { sql.Db } fails { Error } {
                 // An address in it is the identifier already, unless it is written in another way.
                 let same = label == name
                 if !same && url_end(out, open + 1) == close && linear_issue(label) is .Some(issue) {
-                    same = linear_issue(url) is .Some(target) && issue == target
+                    same = issue == target
                 }
                 out = out[..open].clone()
                 from += length
@@ -1050,12 +1088,12 @@ priv fn name_cut_off_in(text: str) -> str needs { sql.Db } fails { Error } {
     std.text.join(lines, "\n")
 }
 
-priv fn rewrite_texts_in(copies: Map<str, str>) needs { sql.Db } fails { Error } {
+priv fn rewrite_texts_in(copies: Map<str, str>, names: [str], own: Set<i64>) needs { sql.Db } fails { Error } {
     for comments in [false, true] {
         for row in linear_texts_in(comments)? {
             // Joining the parts of an address takes its query, which a copy doesn't have.
             let named = if comments { row.text.clone() } else { name_cut_off_in(without_split_signatures(row.text))? }
-            let (id, text) = (row.id, use_identifiers_in(use_copies(named, copies))?)
+            let (id, text) = (row.id, use_identifiers_in(use_copies(named, copies), names, own)?)
             if text == row.text { continue }
             if comments { run_in(sql"UPDATE comments SET body = $text WHERE id = $id")? } else { run_in(sql"UPDATE issues SET description = $text WHERE id = $id")? }
         }
@@ -1604,6 +1642,19 @@ priv fn assignee_in(source: str, people: Map<str, str>) -> Option<i64> needs { s
     .Some(id)
 }
 
+/// The ptrack ids of the issues that this run and earlier ones imported from the same workspace.
+priv fn own_issues_in(data: LinearData) -> Set<i64> needs { sql.Db } fails { Error } {
+    let workspace = data.workspace.clone()
+    for i in data.issues {
+        let source = i.id.clone()
+        run_in(sql"UPDATE imports SET workspace = $workspace WHERE source = $source AND workspace IS NULL")?
+    }
+    let out: Set<i64> = Set.new()
+    let rows = sql"SELECT issue_id AS n FROM imports WHERE workspace = $workspace".query_as<NumberRow>() catch { e => fail storage(e) }
+    for r in rows { out.insert(r.n) }
+    out
+}
+
 priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached: Map<str, str>, links: Vec<LinearAttachment>, copies: Map<str, str>) -> ImportSummary needs { sql.Db } fails { Error } {
     let out = ImportSummary { images: copies.len() }
     recall_people_in(data.issues)?
@@ -1733,7 +1784,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
         }
     }
     // This comes last, when every issue that a text may mention exists.
-    rewrite_texts_in(copies)?
+    rewrite_texts_in(copies, data.names, own_issues_in(data)?)?
     // Rewriting changes how long a text is, so they are measured after it.
     for t in long_texts_in()? { if made.contains(t.id) { out.long.push(t.text.clone()) } }
     run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?
