@@ -421,15 +421,16 @@ priv fn clean_team_key(raw: str, mut taken: Set<str>) -> str {
     key
 }
 
+/// Whether a backslash before this byte escapes it in Markdown.
+priv fn is_punctuation(b: u8) -> bool { (b >= '!' && b <= '/') || (b >= ':' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~') }
+
 /// Escapes Markdown syntax so plain text such as an attachment subtitle renders as text in a
 /// description without creating links or formatting.
 priv fn escape_markdown(text: str) -> str {
     let out = ""
     let at: u64 = 0
     while at < text.len() {
-        let b = text.byte(at)
-        let special = (b >= '!' && b <= '/') || (b >= ':' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~')
-        if special { out.push("\\") }
+        if is_punctuation(text.byte(at)) { out.push("\\") }
         let next = std.text.decode_char(text, at)
         out.push(text[at..at + next.len])
         at += next.len

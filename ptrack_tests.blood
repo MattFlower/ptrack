@@ -1194,6 +1194,48 @@ test "a Linear import takes the signature out of the address of a file that it d
     }
 }
 
+test "a Linear import takes out a signature with backslashes before its punctuation" {
+    let copies: Map<str, str> = Map.new()
+    let (shot, file) = ("https://uploads.linear.app/w/shot", "https://uploads.linear.app/w/a.pdf")
+    copies.insert(shot.clone(), "42")
+    for (text, found, expected) in [
+        ("$file\\?signature=abc", file.clone(), file.clone()),
+        ("[a]($file\\?signature=abc)", file.clone(), "[a]($file)"),
+        ("$file?b=c\\&signature=abc", file.clone(), "$file?b=c"),
+        ("<$file\\?signature=abc> [$file\\?signature=abc]($file?b=c\\&signature=abc \"d\")", file.clone(), "<$file> [$file]($file?b=c \"d\")"),
+        // A shell escapes the `=` too, and other programs any punctuation.
+        ("curl $file\\?signature\\=abc\\&b\\=c -O", file.clone(), "curl $file\\?b\\=c -O"),
+        ("See $file\\?signature\\=ab\\.c\\-d\\_e\\.f\\_, $file\\?signature=abc\\_.", file.clone(), "See $file, $file."),
+        ("[a]($file\\?signature=a\\.b\\~c\\)d)", file.clone(), "[a]($file)"),
+        // The rest of the address stays as it was written.
+        ("$file\\?b=c\\&signature=abc\\&d=e#f $file\\?signature=abc\\#page=2", file.clone(), "$file\\?b=c\\&d=e#f $file\\#page=2"),
+        // The `?` too, because a browser reads a backslash before it as a `/` in the path.
+        ("[a]($file?signature=abc\\&b=c\\&d=e) [a]($file\\?signature=abc&signature=d&b=c)", file.clone(), "[a]($file?b=c\\&d=e) [a]($file\\?b=c)"),
+        ("[a]($file\\?signature=abc\\#page=2) [a]($file\\?b=c\\#signature=d)", file.clone(), "[a]($file\\#page=2) [a]($file\\?b=c\\#signature=d)"),
+        ("$file\\?b=c\\_d\\&e $file\\&signature=abc", file.clone(), "$file\\?b=c\\_d\\&e $file\\&signature=abc"),
+        // So does the text after it, with its own backslashes.
+        ("\\*\\*$file\\?signature=abc\\*\\* \\~$file?signature=abc\\~", file.clone(), "\\*\\*$file\\*\\* \\~$file\\~"),
+        ("Is it $file\\? {\\\"url\\\":\\\"$file\\?signature=abc\\\"}\\n", file.clone(), "Is it $file\\? {\\\"url\\\":\\\"$file\\\"}\\n"),
+        ("|$file\\?signature=abc\\|d|", file.clone(), "|$file\\|d|"),
+        ("$file\\?signature=abc,$shot\\?signature=def", file.clone(), "$file,/images/42"),
+        // A copy needs no query.
+        ("$shot\\?signature=abc ![]($shot\\?b=c\\&signature=abc)", shot.clone(), "/images/42 ![](/images/42)"),
+        ("\\*\\*$shot\\*\\* \\~$shot?b=c\\~ Is it $shot\\?", shot.clone(), "\\*\\*/images/42\\*\\* \\~/images/42\\~ Is it /images/42\\?"),
+        // In a link, which says where its address ends, the path can have backslashes as well.
+        ("[a](https://uploads.linear.app/w/a\\_\\(b\\).pdf?signature=abc)", "https://uploads.linear.app/w/a_(b).pdf", "[a](https://uploads.linear.app/w/a\\_\\(b\\).pdf)"),
+        ("[a]($file\\\\?signature=abc)", "$file\\", "[a]($file\\\\)"),
+        // Nothing closes these, so they are running text.
+        ("[a]($file\\) <$shot\\>", "$file $shot", "[a]($file\\) </images/42\\>"),
+    ] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert std.text.join(files, " ") == found
+        assert use_copies(text, copies) == expected
+    }
+    // In plain text a backslash before the query doesn't make the signature text.
+    assert use_copies(escape_around_files("At $file\\?signature=abc."), copies) == "At [${escape_markdown(file)}](<$file>)\\."
+}
+
 test "a Linear import recognizes its files with the port named, and keeps other text out of them" {
     let files: Vec<str> = []
     find_files("HTTPS://UPLOADS.LINEAR.APP:443/w/a?signature=abc https://uploads.linear.app/w/a https://uploads.linear.app:444/w/no https://uploads.linear.app.example.org/w/no", mut files)
@@ -1317,6 +1359,7 @@ test "a Linear import keeps punctuation that ends the address in a link" {
 
         // Links to issues become identifiers whole, too.
         assert use_identifiers_in("[the child](https://linear.app/acme/issue/ENG-9/child_) <https://linear.app/acme/issue/ENG-9/child!> https://linear.app/acme/issue/ENG-9/child.")? == "the child (ENG-9) ENG-9 ENG-9."
+        assert use_identifiers_in("[the child](https://linear.app/acme/issue/ENG-9/the\\_child) https://linear.app/acme/issue/ENG-9/child\\?a=b\\&c=d\\. \\*https://linear.app/acme/issue/ENG-9/child\\*")? == "the child (ENG-9) ENG-9\\. \\*ENG-9\\*"
     }
 }
 
