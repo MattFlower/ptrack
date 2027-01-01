@@ -604,20 +604,71 @@ priv fn is_divider(line: str) -> bool {
     columns > 1
 }
 
+/// `line`, a row of a table in Markdown, with a line break for each `|` that ends a cell.
+///
+/// One in the query of an address doesn't if the query goes on after it with another field, as in
+/// `?a=b|c&d=`. The line can also be one that only looks like a row, such as in code or right below a
+/// table, and the page shows such an address whole.
+priv fn split_cells(line: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    // Where the address or word around `at` starts. It is an address if it starts with a `/` or has a `//`,
+    // so the question `Yes/no?` isn't one.
+    let word: u64 = 0
+    let (address, query) = (false, false)
+    // Whether the query goes on after a `|` before `known`. Keeping that reads each byte only twice.
+    let (known, more): (u64, bool) = (0, false)
+    for at in 0..line.len() {
+        let c = line.byte(at)
+        if c == '|' {
+            if query && at >= known {
+                let field = false
+                more = false
+                known = at + 1
+                while known < line.len() && !more && line.byte(known) != '#' && !starts_after(line, known + 1) && !(line.byte(known) == ':' && line[known..].starts_with("://")) {
+                    // The name of a field has no `|` in it, so this holds for each `|` on the way.
+                    if line.byte(known) == '&' || line.byte(known) == '|' { field = line.byte(known) == '&' }
+                    more = field && line.byte(known) == '='
+                    known += 1
+                }
+            }
+            if query && more { continue }
+            out.push("${line[from..at]}\n")
+            from = at + 1
+        }
+        else if c == '/' {
+            if at == word || line.byte(at - 1) == '/' { address = true }
+            continue
+        }
+        else if c == '?' {
+            if address { query = true }
+            continue
+        }
+        // A `#` ends the query. Some sites have another address after it, as in `#/view?a=b`.
+        else if c != '#' && !starts_after(line, at + 1) { continue }
+        word = at + 1
+        address = false
+        query = false
+    }
+    out.push(line[from..])
+    out
+}
+
 /// `text` as `next_file` reads it, with every byte in the same place. It is in lower case, because
 /// capitals make no difference in the start of a file's address. In a row of a table in Markdown, each
-/// `|` is a line break, because it ends a cell and the address in it.
+/// `|` that ends a cell is a line break, because it ends the address in the cell too.
 ///
 /// A row is a line that starts with a `|`, also in a quote, or one from a table's header to the next empty
 /// line. In any other line, a `|` can be in an address of another site.
 priv fn searchable(text: str) -> str {
-    let lines = std.text.ascii_lower_str(text).split("\n")
+    // A carriage return ends a line too. With a line feed after it, both end the same one.
+    let lines = std.text.ascii_lower_str(text).replace("\r\n", " \n").replace("\r", "\n").split("\n")
     let table = false
     for i in 0..lines.len() {
         let line = lines[i].replace(">", "").trim().clone()
         if line.is_empty() { table = false }
         else if i + 1 < lines.len() && is_divider(lines[i + 1]) { table = true }
-        if table || line.starts_with("|") { lines[i] = lines[i].replace("|", "\n") }
+        if table || line.starts_with("|") { lines[i] = split_cells(lines[i]) }
     }
     std.text.join(lines, "\n")
 }
