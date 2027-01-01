@@ -955,7 +955,7 @@ test "a Linear import recognizes its files whatever the capitals before the path
         assert top.attachments.len() == 1 && top.attachments[0].url == "HTTPS://Example.com/Page"
         let copy = sql"SELECT id FROM images".scalar<str>()?
         assert top.issue.description.contains("- [Shot](/images/$copy)\n- [Plan](HTTPS://Uploads.Linear.App/w/plan)")
-        assert top.comments[0].body == "![](/images/$copy) ![](Https://uploads.LINEAR.app/w/lost?signature=abc) $nested"
+        assert top.comments[0].body == "![](/images/$copy) ![](Https://uploads.LINEAR.app/w/lost) $nested"
 
         let files: Vec<str> = []
         find_files("https://example.org/?u=https://uploads.linear.app/a&u=https://uploads.linear.app/b https://uploads.linear.app/c", mut files)
@@ -990,6 +990,60 @@ test "a Linear import recognizes its files whatever the capitals before the path
         run_in(sql"UPDATE issues SET description = ''")?
         let again = import_linear(data, ["ENG"], false)?
         assert again.left.len() == 1 && again.left[0].starts_with("https://uploads.linear.app/w/lost")
+    }
+}
+
+test "a Linear import takes the signature out of the address of a file that it doesn't copy" {
+    let copies: Map<str, str> = Map.new()
+    copies.insert("https://uploads.linear.app/w/shot", "42")
+    let file = "https://uploads.linear.app/w/report.pdf"
+    let signed = "$file?signature=abc.d-e_f"
+    for (text, expected) in [
+        ("[Report]($signed)", "[Report]($file)"),
+        ("[Report]($signed \"b\") ![](https://uploads.linear.app/w/shot?signature=abc)", "[Report]($file \"b\") ![](/images/42)"),
+        ("[$signed](<$signed>)", "[$file](<$file>)"),
+        ("See $signed, or (<$signed>).", "See $file, or (<$file>)."),
+        ("`$signed`", "`$file`"),
+        ("HTTPS://Uploads.Linear.App:443/w/a?signature=abc", "HTTPS://Uploads.Linear.App:443/w/a"),
+        // The rest of the address stays.
+        ("$signed&b=c $file?b=c&signature=abc&d=e $file?b=c&signature=abc", "$file?b=c $file?b=c&d=e $file?b=c"),
+        ("$signed&signature=def $signed,$signed,https://UPLOADS.linear.app:443/w/b?b=c&signature=d", "$file $file,$file,https://UPLOADS.linear.app:443/w/b?b=c"),
+        ("$signed,https://uploads.linear.app/w/shot?signature=abc", "$file,/images/42"),
+        // Also after another address in the query.
+        ("$file?b=$file&signature=abc [a]($file?b=https://uploads.linear.app.example.org/c&signature=abc)", "$file?b=$file [a]($file?b=https://uploads.linear.app.example.org/c)"),
+        // A link says where its address ends, so there a signature can have any character.
+        ("[a]($file?signature=(d)) <$file?signature=~a'b&b=c#d> [a]($signed~b)", "[a]($file) <$file?b=c#d> [a]($file)"),
+        // Only a field of the query is a signature.
+        ("$file&signature=abc.pdf $file?b=c?signature=abc&d=e $file#a?signature=b&signature=c", "$file&signature=abc.pdf $file?b=c?signature=abc&d=e $file#a?signature=b&signature=c"),
+        ("[a]($file?) [b]($file?&b) [c]($file?signature=)", "[a]($file?) [b]($file?&b) [c]($file)"),
+        ("[Report]($signed#page=2) [Report]($file#page?b=c)", "[Report]($file#page=2) [Report]($file#page?b=c)"),
+        // So does what the text has around it.
+        ("curl '$signed'", "curl '$file'"),
+        ("~~$signed~~ **$signed** _${signed}_", "~~$file~~ **$file** _${file}_"),
+        // An `_` at the end is the signature's, and a full stop is only in a link.
+        ("See ${signed}_, ${signed}__. [Report](${signed}_.)", "See $file, $file. [Report]($file)"),
+        ("See ${file}_.", "See ${file}_."),
+        // Other sites' addresses stay whole, also with a file's address in them.
+        ("https://example.org/a?signature=abc https://example.org/?u=$signed", "https://example.org/a?signature=abc https://example.org/?u=$signed"),
+    ] { assert use_copies(text, copies) == expected }
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments[1].body = "The report: $signed"
+        data.attachments = [LinearAttachment { title: "Report", url: signed.clone(), subtitle: .Some("Also at $signed"), issue: to }]
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.images == 0 && done.left.len() == 1 && done.left[0].starts_with("$file: ")
+        let top = get_issue("ENG-7")?
+        assert top.issue.description == "**Links from Linear**\n\n- [Report]($file) — Also at [${escape_markdown(file)}](<$file>)"
+        assert top.comments[0].body == "The report: $file"
+
+        // A later run does the same for what an older version of ptrack imported.
+        run_in(sql"UPDATE issues SET description = $signed WHERE description <> ''")?
+        let _ = import_linear(data, ["ENG"], false)?
+        assert get_issue("ENG-7")?.issue.description == file
     }
 }
 
