@@ -450,6 +450,40 @@ test "every MCP tool in the catalog runs" {
     }
 }
 
+test "the name a program gives itself over stdio is cleaned" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        migrate()?
+        let names: Vec<(str, str)> = [
+            ("claude-code", "claude-code"),
+            ("Build\u{202e}resU\u{202c}", "Build resU"),
+            ("\u{2066}two\nlines\u{2069}", "two lines"),
+            ("é".repeat(MAX_NAME), "é".repeat(MAX_NAME / 2)),
+            ("\u{202e}\t", "agent"),
+            ("", "agent"),
+        ]
+        let number: i64 = 0
+        for n in names {
+            let info = "{\"name\":${std.json.encode(n.0)},\"version\":\"1\"}"
+            // Older clients say it once at the start, and newer ones with every call.
+            for once in [true, false] {
+                number += 1
+                let meta = if once { "" } else { ",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":$info}" }
+                std.sys.Stdio.Capture.clear_stdout()
+                if once {
+                    std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":$info}}\n")
+                    std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                }
+                std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"create_issue\",\"arguments\":{\"title\":\"x\"}$meta}}\n")
+                std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"add_comment\",\"arguments\":{\"issue\":\"PT-$number\",\"body\":\"x\"}$meta}}\n")
+                serve_mcp()?
+                let issue = get_issue("PT-$number")?
+                assert issue.comments[0].author == n.1 && issue.activity[0].actor == n.1
+                assert !has_bidi(std.sys.Stdio.Capture.stdout_text()?)
+            }
+        }
+    }
+}
+
 test "MCP lists say when there are more issues" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?

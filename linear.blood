@@ -659,7 +659,8 @@ priv fn spaced_by(text: str, drop_bidi: bool) -> str {
     out
 }
 
-/// Makes a Linear name acceptable to ptrack, which allows one line of limited length.
+/// Makes a name from elsewhere, such as Linear, acceptable to ptrack, which allows one line of limited
+/// length.
 priv fn tidy(raw: str, max: u64, fallback: str) -> str { tidy_by(raw, max, fallback, true) }
 
 /// What an import from before bidi controls were refused would have stored for `raw`.
