@@ -686,6 +686,59 @@ test "a link that a Linear import adds to a description keeps the backslashes of
     }
 }
 
+test "a link that a Linear import adds to a description has the attachment's subtitle as plain text" {
+    assert escape_around_files("Second draft") == "Second draft"
+    assert escape_around_files("[Download](https://example.org/other)") == "\\[Download\\]\\(https\\:\\/\\/example\\.org\\/other\\)"
+    assert escape_around_files("**é** `b` ENG-7 \\") == "\\*\\*é\\*\\* \\`b\\` ENG\\-7 \\\\"
+
+    // The address of a file stays one, and nothing after it becomes a part of it.
+    let file = "https://uploads.linear.app/w/a"
+    let label = escape_markdown(file)
+    let copies: Map<str, str> = Map.new()
+    copies.insert(file.clone(), "42")
+    for (text, before, after) in [
+        (file.clone(), "", ""),
+        ("See ($file).", "See \\(", "\\)\\."),
+        ("**$file**", "\\*\\*", "\\*\\*"),
+        ("`$file`", "\\`", "\\`"),
+        ("<$file>", "\\<", "\\>"),
+        ("![Shot]($file)", "\\!\\[Shot\\]\\(", "\\)"),
+    ] {
+        let line = escape_around_files(text)
+        assert line == "$before[$label](<$file>)$after"
+        let files: Vec<str> = []
+        find_files(line, mut files)
+        assert files == [file.clone()]
+        assert use_copies(line, copies) == "$before[$label](</images/42>)$after"
+    }
+    // The signature isn't repeated in the link's text.
+    assert escape_around_files("HTTPS://Uploads.Linear.App/w/a?signature=abc") == "[$label](<HTTPS://Uploads.Linear.App/w/a?signature=abc>)"
+    // The same files are found as in the subtitle itself, so none inside another address.
+    for text in ["https://example.org/view?target=$file", "$file $file/b, $file/c", "[a]($file/b_(c)) <$file/d)e>", "$file/f\u{3000}g", "`$file/h`,`$file/i`"] {
+        let (files, found): (Vec<str>, Vec<str>) = ([], [])
+        find_files(text, mut files)
+        find_files(escape_around_files(text), mut found)
+        assert found == files
+    }
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        data.attachments = [
+            LinearAttachment { title: "Plan", url: "https://uploads.linear.app/w/plan", subtitle: .Some("[Download](https://example.org/other)"), issue: to.clone() },
+            LinearAttachment { title: "Lost", url: "https://uploads.linear.app/w/lost", subtitle: .Some("Like https://uploads.linear.app/w/shot?signature=abc."), issue: to },
+        ]
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.images == 1 && done.left.len() == 2
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        let shot = escape_markdown("https://uploads.linear.app/w/shot")
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Plan](https://uploads.linear.app/w/plan) — \\[Download\\]\\(https\\:\\/\\/example\\.org\\/other\\)\n- [Lost](https://uploads.linear.app/w/lost) — Like [$shot](</images/$copy>)\\."
+    }
+}
+
 test "a Linear import looks for no cut-off address when a file has no title" {
     let folder = "https://uploads.linear.app/w/${"a".repeat(200)}"
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
