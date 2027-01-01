@@ -557,6 +557,23 @@ priv fn subtitle_of(a: LinearAttachment) -> Option<str> {
     if line.is_empty() { .None } else { .Some(line) }
 }
 
+/// The text of the link to `address` in a description. A file kept at Linear goes by its name if it has
+/// no title, or only its address as one, because `find_files` would take a cut-off address for another
+/// file.
+priv fn link_text(title: str, address: str) -> str {
+    let (text, fallback) = (title.clone(), address.clone())
+    if files_prefix(std.text.ascii_lower_str(address)) is .Some {
+        let file = file_address(address)
+        let given = link_address(plain_address(title))
+        if files_prefix(std.text.ascii_lower_str(given)) is .Some && file.starts_with(file_address(given)) { text = "" }
+        let path = file[..file.find("#") ?? file.len()].clone()
+        let parts = path.split("/")
+        fallback = parts[parts.len() - 1].clone()
+        if fallback.is_empty() { fallback = "File" }
+    }
+    tidy(text, 200, fallback).replace("[", "(").replace("]", ")")
+}
+
 /// Splits Linear's attachments into the lines that go into issue descriptions, by the Linear id of
 /// their issue, and the links that stay attachments. Files kept at Linear go into the text, where
 /// images are copied, and so does anything else that can't be a link.
@@ -572,7 +589,7 @@ priv fn sort_attachments(attachments: [LinearAttachment]) -> (Map<str, str>, Vec
         let list = attached.get_cloned(a.issue.id) ?? ""
         let address = if web { link_address(a.url) } else { a.url.clone() }
         let about = if subtitle_of(a) is .Some(s) { " — $s" } else { "" }
-        list.push("- [${tidy(a.title, 200, address).replace("[", "(").replace("]", ")")}](${address})$about\n")
+        list.push("- [${link_text(a.title, address)}](${address})$about\n")
         attached.insert(a.issue.id.clone(), list)
     }
     (attached, links)
