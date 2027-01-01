@@ -1540,6 +1540,12 @@ test "a Linear import keeps parentheses in the address that a link leads to" {
         for (text, copied) in [
             ("[a]($url)", "[a](/images/42)"),
             ("([a]($url))", "([a](/images/42))"),
+            ("[a]( $url)", "[a]( /images/42)"),
+            ("[a](\t\n  $url )", "[a](\t\n  /images/42 )"),
+            ("[a]( <$url> 'b')", "[a]( </images/42> 'b')"),
+            ("[![a]($url)]( $url)", "[![a](/images/42)]( /images/42)"),
+            ("[\\[a\\]]( $url)", "[\\[a\\]]( /images/42)"),
+            ("[Press `]`]($url)", "[Press `]`](/images/42)"),
             ("![a](<$url>)", "![a](</images/42>)"),
             ("[a]($url \"b\")", "[a](/images/42 \"b\")"),
             ("[a]($url (b))", "[a](/images/42 (b))"),
@@ -1552,6 +1558,10 @@ test "a Linear import keeps parentheses in the address that a link leads to" {
             assert use_copies(text, copies) == copied
         }
     }
+    // Taking a signature out of its label doesn't change where a link leads.
+    copies = Map.new()
+    copies.insert("https://uploads.linear.app/w/shot_(v2)", "42")
+    assert use_copies("[a https://uploads.linear.app/w/b?signature=c~ d]( https://uploads.linear.app/w/shot_(v2))", copies) == "[a https://uploads.linear.app/w/b~ d]( /images/42)"
     // Angle brackets say where the address ends, so what is between them needs no pairs.
     for name in ["a)b", "a(b", ")("] {
         let files: Vec<str> = []
@@ -1560,7 +1570,7 @@ test "a Linear import keeps parentheses in the address that a link leads to" {
     }
     // Elsewhere one still ends the address: in running text, also in a link's label, and when it has no
     // other half or the link has no end.
-    for text in ["https://uploads.linear.app/w/a(b)", "See https://uploads.linear.app/w/a.(b)", "(https://uploads.linear.app/w/a)", "(see https://uploads.linear.app/w/a), (b)", "[See https://uploads.linear.app/w/a(b)](https://example.org)", "[https://uploads.linear.app/w/a(b) c](https://example.org)", "[a](https://uploads.linear.app/w/a)b)", "[a](https://uploads.linear.app/w/a) (b)", "[a](https://uploads.linear.app/w/a(b)", "[a](https://uploads.linear.app/w/a.(b", "[a](https://uploads.linear.app/w/a(b) c)", "<https://uploads.linear.app/w/a(b) c>", "<https://uploads.linear.app/w/a.(b)"] {
+    for text in ["https://uploads.linear.app/w/a(b)", "See https://uploads.linear.app/w/a.(b)", "(https://uploads.linear.app/w/a)", "(see https://uploads.linear.app/w/a), (b)", "[See https://uploads.linear.app/w/a(b)](https://example.org)", "[https://uploads.linear.app/w/a(b) c](https://example.org)", "[a](https://uploads.linear.app/w/a)b)", "[a](https://uploads.linear.app/w/a) (b)", "[a](https://uploads.linear.app/w/a(b)", "[a](https://uploads.linear.app/w/a.(b", "[a](https://uploads.linear.app/w/a(b) c)", "[a]( https://uploads.linear.app/w/a(b) c)", "[a](\n\nhttps://uploads.linear.app/w/a(b))", "[a] ( https://uploads.linear.app/w/a.(b))", "\\[a]( https://uploads.linear.app/w/a(b))", "[a\\]( https://uploads.linear.app/w/a(b))", "a]( https://uploads.linear.app/w/a(b))", "[a] b]( https://uploads.linear.app/w/a(b))", "<https://uploads.linear.app/w/a(b) c>", "<https://uploads.linear.app/w/a.(b)"] {
         let files: Vec<str> = []
         find_files(text, mut files)
         assert files == ["https://uploads.linear.app/w/a"]

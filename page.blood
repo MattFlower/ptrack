@@ -653,23 +653,57 @@ function markdown(text) {
   return out
 }
 const plain = (text) => text.replace(/\\([!-\/:-@[-`{-~])/g, '$1')
+/**
+ * Reads where a link leads, which starts at `at` in `text`: its address, its title and where the link ends. Returns null if it
+ * doesn't lead to a website or an image. An import from Linear reads links by the same rules, in `url_end` and `ends_link`.
+ */
+function destination(text, at) {
+  const start = at
+  let m
+  const take = (re) => { re.lastIndex = at; m = re.exec(text); if (m) at = re.lastIndex; return m }
+  // Spaces can go over to the next line but no further.
+  take(/[ \t]*(?:\n[ \t]*)?/y)
+  const angled = take(/<(?=[^\s<>]+>)/y)
+  // One without its `>` doesn't count.
+  if (!angled) take(/</y)
+  const from = at
+  let open = 0
+  if (!take(/\/images\/[0-9a-f]+/y)) {
+    if (!take(/[Hh][Tt][Tt][Pp][Ss]?:\/\/(?=[^\s)>])/y)) return null
+    // Angle brackets say where the address ends. Without them, it can have parentheses in pairs. Markdown allows a limit for
+    // how deep they go, and with one, a text full of them doesn't take long to read.
+    if (angled) take(/(?:[^\s<>\\]|\\[!-\/:;=?@[-`{-~]?)*/y)
+    else while (take(/(?:[^\s>()\\]|\\[!-\/:;=?@[-`{-~]?)*/y) && (text[at] === '(' ? open < 32 : text[at] === ')' && open)) open += text[at++] === '(' ? 1 : -1
+  }
+  const url = plain(text.slice(from, at))
+  if (angled ? take(/>/y) : !open) {
+    const title = take(/(?:[ \t]+(?:\n[ \t]*)?|\n[ \t]*)(?:"((?:\\[^]|[^"\\])*)"|'((?:\\[^]|[^'\\])*)'|\(((?:\\[^]|[^()\\])*)\))/y)
+    if (take(/[ \t]*(?:\n[ \t]*)?\)/y)) return { url, title: title && plain(title[1] || title[2] || title[3] || ''), end: at }
+  }
+  // Markdown has no link here, for example because a `(` has no other half. This still takes one that ends at the first `)`.
+  at = start
+  return take(/<?([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s)>]+|\/images\/[0-9a-f]+)>?\)/y) && { url: plain(m[1]), end: at }
+}
 function inline(text) {
   const out = []
-  // In order: an escaped character, code, bold, struck out, italic, a link or image, an address in angle brackets, a bare one, an issue, a line break.
-  // Angle brackets say where an address ends. Without them, one that a link leads to can have parentheses in pairs, up to three deep.
-  const re = /\\([!-\/:-@[-`{-~])|`([^`]+)`|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\s][^*]*)\*|(!?)\[((?:\\.|[^\]\\])*)\]\((?:<([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>]+)>|<?([Hh][Tt][Tt][Pp][Ss]?:\/\/(?:(?:[^\s()>]|\((?:[^\s()>]|\((?:[^\s()>]|\([^\s()>]*\))*\))*\))+|[^\s)>]+)|\/images\/[0-9a-f]+)>?)\)|<([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>]+)>|<?([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>)]+)>?|\b([A-Z][A-Z0-9]*-\d+)\b|(\n)/g
+  // In order: an escaped character, code, bold, struck out, italic, the start of a link or image, an address in angle brackets, a bare one, an issue, a line break.
+  const re = /\\([!-\/:-@[-`{-~])|`([^`]+)`|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\s][^*]*)\*|(!?)\[((?:\\.|[^\]\\])*)\]\(|<([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>]+)>|<?([Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s<>)]+)>?|\b([A-Z][A-Z0-9]*-\d+)\b|(\n)/g
   let last = 0
   for (let m; (m = re.exec(text)); last = re.lastIndex) {
-    const [, char, code, strong, struck, em, image, label, enclosed, target, auto, bare, id] = m
-    const url = enclosed || target || auto || bare
+    const [, char, code, strong, struck, em, image, label, auto, bare, id] = m
+    const link = label === undefined ? null : destination(text, re.lastIndex)
+    // If it isn't one after all, what comes after its first character can still be something else.
+    if (label !== undefined) re.lastIndex = link ? link.end : m.index + 1
+    if (label !== undefined && !link) { out.push(text.slice(last, re.lastIndex)); continue }
+    const url = link ? link.url : auto || bare
     out.push(text.slice(last, m.index))
     if (char) out.push(char)
     else if (code) out.push(h('code', null, code))
     else if (strong) out.push(h('strong', null, inline(strong)))
     else if (struck) out.push(h('s', null, inline(struck)))
     else if (em) out.push(h('em', null, inline(em)))
-    else if (image && url.startsWith('/')) out.push(picture(url, plain(label)))
-    else if (url) out.push(h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, plain(label || '') || url))
+    else if (image && url.startsWith('/')) out.push(picture(url, plain(label), link.title))
+    else if (url) out.push(h('a', { href: url, title: link && link.title, target: '_blank', rel: 'noopener noreferrer' }, plain(label || '') || url))
     else if (id) out.push(issue(id) ? h('a', { href: '/issue/' + id, onclick: (e) => { e.preventDefault(); e.stopPropagation(); openIssue(id) } }, id) : id)
     else out.push(h('br'))
   }
@@ -681,14 +715,14 @@ function inline(text) {
 
 const sizes = new Map()
 /** Once an image has loaded its size is kept, so that drawing the panel again doesn't move the text. */
-function picture(url, name) {
+function picture(url, name, title) {
   const size = sizes.get(url)
   const img = h('img', { src: url, alt: name || 'Image', width: size && size[0], height: size && size[1], onload: () => {
     const scale = Math.min(1, 480 / img.naturalHeight)
     sizes.set(url, [Math.round(img.naturalWidth * scale), Math.round(img.naturalHeight * scale)])
     ;[img.width, img.height] = sizes.get(url)
   } })
-  return h('a.shot', { href: url, target: '_blank', rel: 'noopener noreferrer', title: 'Open full size' }, img)
+  return h('a.shot', { href: url, target: '_blank', rel: 'noopener noreferrer', title: title || 'Open full size' }, img)
 }
 
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']

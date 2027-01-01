@@ -378,10 +378,33 @@ priv fn ends_link(text: str) -> bool {
     at < text.len() && text.byte(at) == ')'
 }
 
+/// Whether what comes right after `before` is where a link in Markdown leads. Spaces can come first,
+/// but then only after a whole label, because text can have a `](` in it too. Without spaces, that is
+/// taken for a link anyway: reading one as text would leave a part of its signature in.
+priv fn opens_link(before: str) -> bool {
+    let end = before.len()
+    while end > 0 && (before.byte(end - 1) == ' ' || before.byte(end - 1) == '\t' || before.byte(end - 1) == '\r' || before.byte(end - 1) == '\n') { end -= 1 }
+    if !before[..end].ends_with("](") || past_spaces(before, end) != before.len() { return false }
+    if end == before.len() { return true }
+    // The label can have brackets in it, such as those of an image, but only in pairs. A backslash makes
+    // one text. With a limit for how deep they go, a text full of them doesn't take long to read.
+    let open: u64 = 0
+    let at = end - 1
+    while at > 0 && open <= 32 {
+        at -= 1
+        let c = before.byte(at)
+        if (c != '[' && c != ']') || escape_start(before, at) != at { continue }
+        // None is open if the `]` right before the `(` is text.
+        if c == '[' && open <= 1 { return open == 1 }
+        if c == ']' { open += 1 } else { open -= 1 }
+    }
+    false
+}
+
 /// Whether a link in Markdown has an address between `before` and `after` that is whole as it stands:
 /// where the link leads, or all of its label. Angle brackets make a link of an address too.
 priv fn is_whole(before: str, after: str) -> bool {
-    if before.ends_with("](") { return ends_link(after) }
+    if opens_link(before) { return ends_link(after) }
     if before.ends_with("<") { return after.starts_with(">") }
     before.ends_with("[") && after.starts_with("](")
 }
@@ -417,7 +440,7 @@ priv fn url_end(text: str, at: u64) -> u64 {
     let before = text[..at]
     // A whole address can have a `|` in it, and parentheses: in pairs, or any between angle brackets.
     let any = before.ends_with("<")
-    let pairs = before.ends_with("](") || before.ends_with("[")
+    let pairs = opens_link(before) || before.ends_with("[")
     let first: Option<u64> = .None
     let open: u64 = 0
     let query = false
@@ -629,14 +652,16 @@ priv fn use_copies(text: str, copies: Map<str, str>) -> str {
     let out = ""
     let from: u64 = 0
     while next_file(lower, from) is .Some(at) {
-        let end = url_end(rest, at)
+        // What comes before `rest` can be the label of a link that leads to this file.
+        let start = text.len() - rest.len() + at
+        let end = url_end(text, start) - start + at
         out.push(rest[from..at])
         from = end
         match copies.get_cloned(file_address(rest[at..end])) {
             .Some(id) => out.push("/images/$id"),
             .None => {
                 from = signed_end(rest, at, end)
-                let (url, length) = without_signature(rest[at..from].clone(), is_whole(rest[..at], rest[end..]))
+                let (url, length) = without_signature(rest[at..from].clone(), is_whole(text[..start], rest[end..]))
                 out.push(url)
                 if at + length < from {
                     // `next_file` would take a file right after this for a part of the same address.
