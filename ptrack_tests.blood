@@ -2095,6 +2095,29 @@ test "a page can tell when somebody else signs in" {
     }
 }
 
+test "an open sign-in form can tell that somebody signed in and out again" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        provide { Web([]) } {
+            let form = http.TestReq.post("/api/session").host("localhost:7878").header("Origin", "https://localhost:7878")
+            let set = http.call_req(form.clone().body_json(r#"{"name":"ada","password":"correct horse"}"#)).headers_all("set-cookie")
+            assert set.len() == 2 && set[0].starts_with("ptrack_session=") && set[1].starts_with("ptrack_last=")
+            let token = http.Cookie.get(set[0], "ptrack_session") ?? ""
+            let last = http.Cookie.get(set[1], "ptrack_last") ?? ""
+            assert !last.is_empty() && !token.contains(last) && !last.contains(token)
+            // The page has to be able to read it, over plain HTTP too, and it must not run out while a form is open.
+            assert set[1] == "ptrack_last=$last; Path=/; SameSite=Strict"
+            // Signing out leaves it, and so does a wrong password. Every sign-in changes it.
+            assert send(token, .Delete, "/api/session", "").header("set-cookie") is .None
+            assert http.call_req(form.clone().body_json(r#"{"name":"ada","password":"wrong"}"#)).header("set-cookie") is .None
+            let next = http.call_req(form.body_json(r#"{"name":"ada","password":"correct horse"}"#)).headers_all("set-cookie")
+            let changed = http.Cookie.get(next[1], "ptrack_last") ?? ""
+            assert next.len() == 2 && !changed.is_empty() && changed != last
+        }
+    }
+}
+
 test "what a page sends after somebody else signed in is refused" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?

@@ -34,6 +34,8 @@ priv struct PasswordBody { current: str, password: str }
 priv struct SessionInfo { me: Option<str>, login: Option<str>, logins: bool }
 
 priv const COOKIE: str = "ptrack_session"
+/// Says nothing but which sign-in was the last one in this browser, for sign-in forms that are open in it.
+priv const LAST_COOKIE: str = "ptrack_last"
 /// The header in which a page says which login it was loaded for.
 priv const LOGIN_HEADER: str = "ptrack-login"
 
@@ -179,6 +181,15 @@ priv fn session_cookie(req: http.Request, token: str) -> str fails { Error } {
     }
 }
 
+/// The page reads and makes this one too, so it has nothing to do with the token. It lasts for as long as the
+/// browser runs: if it ran out, a form that is still open couldn't tell that from a sign-in.
+priv fn last_cookie() -> str needs { std.sys.Random } fails { Error } {
+    match http.Cookie.format(LAST_COOKIE, random_hex(8)?, http.CookieOptions { http_only: false, secure: false, same_site: .Strict }) {
+        .Some(text) => text,
+        .None => fail Error.Storage { message: "The sign-in cookie couldn't be made." },
+    }
+}
+
 /// ptrack must not answer other websites open in the same browser. The Host check stops DNS
 /// rebinding, and the Origin check stops cross-site writes.
 priv fn is_trusted(req: http.Request, hosts: [str]) -> bool {
@@ -246,7 +257,7 @@ priv fn respond(caller: Caller, req: http.Request) -> http.Response needs { sql.
             if caller is .Person { .. } { return failure(412, "Somebody is signed in already. Reload the page.") }
             let input = body<SignInBody>(req)?
             let token = sign_in(input.name, input.password)?
-            return done().with_header("Set-Cookie", session_cookie(req, token)?)
+            return done().with_header("Set-Cookie", session_cookie(req, token)?).with_added_header("Set-Cookie", last_cookie()?)
         }
         _ => (),
     }
