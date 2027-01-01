@@ -2496,7 +2496,14 @@ function manage() {
 
 /** While the sign-in form waits for an answer. Loading the page again then could lose who that signs in. */
 let signingIn = false
+/** Which sign-in was the last one in this browser, also once it is over. Its answer sets this together with the session. */
+const lastSignIn = () => document.cookie.split('; ').filter((c) => c.startsWith('ptrack_last=')).join()
+/** What that was when the form was made. */
+let madeAfter = ''
 function gate(logins) {
+  // Cookies can be cleared after a sign-in. With one from the start, that shows too.
+  if (!lastSignIn()) document.cookie = 'ptrack_last=' + Math.random() + '; path=/; samesite=strict'
+  madeAfter = lastSignIn()
   for (const id of ['bar', 'stage']) $(id).hidden = true
   $('gate').hidden = false
   const brand = h('div.brand', null, h('img', { src: '/favicon.svg', alt: '' }), 'ptrack')
@@ -2781,12 +2788,15 @@ async function check() {
     if (!dragging && !pressed && (now.revision !== ws.revision || (detail && detail.failed > detail.asked))) await refresh()
   } catch (e) { if (unsure) explain(e.message) }
 }
-/** Finds out that somebody signed in when the tab they did it in was closed before it could tell the others. */
+/**
+ * Finds out that somebody signed in when the tab they did it in was closed before it could tell the others. They can
+ * have signed out again since, so that nobody is signed in now isn't enough.
+ */
 async function checkGate() {
   const before = turned
   try {
     const { me } = await api('GET', 'session')
-    if (me) leaveGate()
+    if (me || lastSignIn() !== madeAfter) leaveGate()
     // Somebody can have signed in while the tab was hidden, after this was asked. That is asked again.
     // So is an answer that was cut off, which has no `me` at all.
     else if (me === null && unsure && !replaced && before === turned) unsure.end()
