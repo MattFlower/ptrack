@@ -176,15 +176,61 @@ priv fn read_page<T: std.Json>(raw: str, mut into: Vec<T>) -> LinearPageInfo fai
 }
 
 @derive(std.Json)
-priv struct LinearFault { message: str }
-@derive(std.Json)
-priv struct LinearFaults { errors: Vec<LinearFault> = [] }
+priv struct LinearFaults { errors: Option<std.json.Value> = .None }
+
+/// Why Linear refused what it answered with `raw`, if it did. Even an error that isn't in the form it should
+/// have is one.
+priv fn refusal(raw: str) -> Option<str> {
+    let .Some(errors) = (std.json.decode<LinearFaults>(raw) ?? LinearFaults {}).errors else { return .None }
+    if errors.is_null() || (errors.is_array() && errors.at_view(0) is .None) { return .None }
+    let at: u64 = 0
+    while errors.at_view(at) is .Some(e) {
+        if e.get_first_view("message") is .Some(message) && message.as_str() is .Some(text) { return .Some(text) }
+        at += 1
+    }
+    .Some("it didn't say why")
+}
+
+/// `text` without its line breaks and other control characters, and without the spaces around those.
+priv fn unwrapped(text: str) -> str {
+    let out = ""
+    let broken = false
+    for c in text.chars() {
+        if is_control(c) { out = trim_end_space(out); broken = true; continue }
+        if broken && c == 32 { continue }
+        broken = false
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// Whether `text` can have an address with a query in it. A query can have the signature that opens a file.
+/// There are too many ways to write one to take only that out: in another address, encoded more than once,
+/// without the host or broken into lines.
+priv fn may_have_query(text: str) -> bool {
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, text)
+    // A line break can be inside the field's name too.
+    let joined = std.text.ascii_lower_str(unwrapped(text))
+    if decoded != text || text.contains("\\u") || joined.contains("signature=") || joined.contains("sig=") { return true }
+    if !text.contains("/") { return false }
+    // At the end of a question, nothing follows the `?` but punctuation.
+    let at = text.find("?") ?? text.len()
+    while at < text.len() {
+        if text.byte(at) > ' ' && !is_punctuation(text.byte(at)) { return true }
+        at += 1
+    }
+    false
+}
 
 /// Sends one request body to Linear. `what` is what it asks for.
 priv fn ask_linear(body: str, what: str) -> str needs { LinearApi } fails { Error } {
     let raw = LinearApi.send(body)?
-    let faults = std.json.decode<LinearFaults>(raw) ?? LinearFaults {}
-    if !faults.errors.is_empty() { fail Error.Storage { message: "Linear refused to list $what: ${faults.errors[0].message}" } }
+    if refusal(raw) is .Some(why) {
+        // Terminals and logs keep the message.
+        let shown = if may_have_query(why) { "its reason isn't shown, because it can have an address in it that opens a file" } else { spaced(why).trim() }
+        fail Error.Storage { message: "Linear refused to list $what: $shown" }
+    }
     raw
 }
 
@@ -1127,37 +1173,110 @@ priv fn linear_issue(address: str) -> Option<str> {
     .None
 }
 
-/// Turns links to issues of the Linear workspace with one of these `names` into plain identifiers, which
-/// ptrack links itself. `own` has the ptrack ids of the issues that came from there. A link's label stays,
-/// unless it is only the issue's address. Its title doesn't, because that only shows when somebody points
-/// at the link.
-priv fn use_identifiers_in(text: str, names: [str], own: Set<i64>) -> str needs { sql.Db } fails { Error } {
+/// Whether `at` in `text`, which is in `searchable` form, is inside an address that starts before it. That can
+/// be one that the page makes a link of, where a link in Markdown leads, or a path with a query.
+///
+/// No address is longer than the limit, which keeps a text full of them from taking long to read.
+priv fn is_inside_address(text: str, at: u64) -> bool {
+    let start = at
+    // Whether all of this is still one word, and how many parentheses end in it that start before it.
+    let word = true
+    let closed: u64 = 0
+    let asked = false
+    // A `*` or `~` right before `at` can end bold, italic or struck out text that has all of the other address
+    // in it. Then the same one is before that too.
+    let mark = if at > 0 && (text.byte(at - 1) == '*' || text.byte(at - 1) == '~') { text.byte(at - 1) } else { ' ' }
+    let inside = false
+    while start > 0 && at - start < MAX_URL && text.byte(start - 1) != '\n' {
+        start -= 1
+        let c = text.byte(start)
+        if c == ']' && text.byte(start + 1) == '(' {
+            let to = past_spaces(text, start + "](".len())
+            return to < at && url_end(text, to) > at
+        }
+        if c <= ' ' || c == '<' || c == '>' || c == '`' || is_page_space(text, start) { word = false }
+        if word {
+            if c == ')' { closed += 1 }
+            else if c == '(' && closed > 0 { closed -= 1 }
+            else if closed == 0 {
+                if c == '?' { asked = true }
+                if (c == '/' && asked) || (c == 'h' && is_web(text[start..])) {
+                    if mark == ' ' { return true }
+                    inside = true
+                    word = false
+                }
+            }
+        }
+        else if inside && c == mark { return false }
+        if c != '<' || start + 1 == at { continue }
+        // Between angle brackets an address can have any parenthesis, and where a link leads also spaces.
+        let link = opens_link(text[..start])
+        if !link && !is_web(text[start + 1..]) { continue }
+        let end = start + 1
+        while end < text.len() && text.byte(end) != '>' && text.byte(end) != '<' && text.byte(end) != '\n' && (link || (text.byte(end) > ' ' && !is_page_space(text, end))) { end += 1 }
+        if end > at && end < text.len() && text.byte(end) == '>' { return true }
+    }
+    inside
+}
+
+priv fn is_web(text: str) -> bool { text.starts_with("http://") || text.starts_with("https://") }
+
+/// Whether a space outside ASCII starts at `at` in `text`, which ends an address for the page.
+priv fn is_page_space(text: str, at: u64) -> bool {
+    if text.byte(at) < 192 { return false }
+    let c = std.text.decode_char(text, at).c
+    is_wide_space(c) || c == 0x2028 || c == 0x2029
+}
+
+/// The address of the comment that `url`, the address of an issue at Linear, leads to if it has one after its
+/// `#`. Anything else in there, such as a query, can have a file's address with a signature, so then only
+/// the parts that it takes to find the comment stay.
+priv fn comment_address(url: str) -> Option<str> {
+    let plain = unescaped(url)
+    let .Some(hash) = (try plain.find("#")).ok() else { return .None }
+    let comment = ""
+    let end = hash + 1
+    while end < plain.len() {
+        let encoded = encoded_byte(plain, end)
+        let c = encoded ?? plain.byte(end)
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '-' { break }
+        std.text.push_scalar(mut comment, c.to_u32())
+        end += if encoded.is_some() { "%2d".len() } else { 1 }
+    }
+    if !comment.starts_with("comment-") || comment.len() == "comment-".len() { return .None }
+    if end == plain.len() && !plain.contains("?") && !plain.contains("%") { return .Some(url.clone()) }
+    // https: / / linear.app / workspace / issue / ENG-7 / title
+    let parts = plain[..std.num.min(plain.find("?") ?? hash, hash)].clone().split("/")
+    if parts.len() < 6 { return .None }
+    .Some("$LINEAR_SITE${parts[3]}/issue/${parts[5]}#$comment")
+}
+
+/// Turns links to the issues at Linear that `issues` has into plain identifiers, which ptrack links itself.
+/// `issues` comes from `linked_issues_in`. A link's label stays, unless it only says which issue it is. Its
+/// title doesn't, because that only shows when somebody points at the link. A link to a comment stays one.
+priv fn use_identifiers(text: str, issues: Map<str, str>) -> str {
+    let lower = searchable(text)
     let out = ""
     let from: u64 = 0
-    while (try text[from..].find(LINEAR_SITE)).ok() is .Some(skip) {
+    while (try lower[from..].find(LINEAR_SITE)).ok() is .Some(skip) {
         let at = from + skip
         let end = url_end(text, at)
+        // No address that Linear gives an issue ends like this, so it strikes the address out.
+        if text[at..end].ends_with("~~") && !is_whole(text[..at], text[end..]) { end -= 2 }
         out.push(text[from..at])
         from = end
         let url = text[at..end].clone()
-        let parts = url.split("/")
-        // https: / / linear.app / workspace / issue / ENG-7 / title
-        let name = if parts.len() > 5 && parts[4] == "issue" { parts[5].clone() } else { "" }
-        // Another workspace can have an issue with the same identifier.
-        let (target, lower) = (linear_issue(url) ?? "", std.text.ascii_lower_str(name))
-        let known = !name.is_empty() && names.any({ w => target == "$w/$lower" })
-        if known {
-            match try issue_id_in(name) {
-                // It can be from another workspace too, or made in ptrack.
-                .Ok(id) => { known = own.contains(id) }
-                .Err(Error.Storage { message }) => fail Error.Storage { message }
-                .Err(_) => { known = false }
-            }
-        }
-        if !known {
-            out.push(text[at..end])
+        let target = linear_issue(url) ?? ""
+        if !issues.contains(target) || is_inside_address(lower, at) {
+            out.push(url)
             continue
         }
+        if comment_address(url) is .Some(comment) {
+            // The identifier would only lead to the issue.
+            out.push(comment)
+            continue
+        }
+        let name = issues.get_cloned(target) ?? ""
         let closed = false
         if out.ends_with("<") && text[from..].starts_with(">") {
             out = out[..out.len() - 1].clone()
@@ -1174,8 +1293,9 @@ priv fn use_identifiers_in(text: str, names: [str], own: Set<i64>) -> str needs 
             while open > 0 && out.byte(open) != '[' { open -= 1 }
             if sure && out.byte(open) == '[' {
                 let label = out[open + 1..close].clone()
-                // An address in it is the identifier already, unless it is written in another way.
-                let same = label == name
+                // An address in it is the identifier already, unless it is written in another way. Linear can
+                // have another identifier for the issue than ptrack.
+                let same = label == name || target.ends_with("/${std.text.ascii_lower_str(label)}")
                 if !same && url_end(out, open + 1) == close && linear_issue(label) is .Some(issue) {
                     same = issue == target
                 }
@@ -1235,12 +1355,12 @@ priv fn name_cut_off_in(text: str) -> str needs { sql.Db } fails { Error } {
     std.text.join(lines, "\n")
 }
 
-priv fn rewrite_texts_in(copies: Map<str, str>, names: [str], own: Set<i64>) needs { sql.Db } fails { Error } {
+priv fn rewrite_texts_in(copies: Map<str, str>, issues: Map<str, str>) needs { sql.Db } fails { Error } {
     for comments in [false, true] {
         for row in linear_texts_in(comments)? {
             // Joining the parts of an address takes its query, which a copy doesn't have.
             let named = if comments { row.text.clone() } else { name_cut_off_in(without_split_signatures(row.text))? }
-            let (id, text) = (row.id, use_identifiers_in(use_copies(named, copies), names, own)?)
+            let (id, text) = (row.id, use_identifiers(use_copies(named, copies), issues))
             if text == row.text { continue }
             if comments { run_in(sql"UPDATE comments SET body = $text WHERE id = $id")? } else { run_in(sql"UPDATE issues SET description = $text WHERE id = $id")? }
         }
@@ -1848,16 +1968,65 @@ priv fn assignee_in(source: str, people: Map<str, str>) -> Option<i64> needs { s
     .Some(id)
 }
 
-/// The ptrack ids of the issues that this run and earlier ones imported from the same workspace.
-priv fn own_issues_in(data: LinearData) -> Set<i64> needs { sql.Db } fails { Error } {
+@derive(sql.Row)
+priv struct LinkedRow { source: str, name: str }
+
+/// Whether the page links `name`, a team's key with a `-` and an issue's number, where a text has it.
+priv fn is_linked_name(name: str) -> bool {
+    let at: u64 = 0
+    while at < name.len() {
+        let c = name.byte(at)
+        if !(c >= 'A' && c <= 'Z') && !(at > 0 && c >= '0' && c <= '9') { break }
+        at += 1
+    }
+    if at == 0 || at == name.len() || name.byte(at) != '-' { return false }
+    at += 1
+    while at < name.len() {
+        if name.byte(at) < '0' || name.byte(at) > '9' { return false }
+        at += 1
+    }
+    true
+}
+
+/// The identifiers in ptrack of the issues that this run and earlier ones imported from the workspace, by
+/// what `linear_issue` says for their addresses.
+///
+/// What Linear calls an issue now comes first, because a team there can get a key that another one had.
+/// An issue that Linear doesn't list by an identifier can have had it earlier, when it was imported.
+priv fn linked_issues_in(data: LinearData) -> Map<str, str> needs { sql.Db } fails { Error } {
     let workspace = data.workspace.clone()
     for i in data.issues {
         let source = i.id.clone()
         run_in(sql"UPDATE imports SET workspace = $workspace WHERE source = $source AND workspace IS NULL")?
     }
-    let out: Set<i64> = Set.new()
-    let rows = sql"SELECT issue_id AS n FROM imports WHERE workspace = $workspace".query_as<NumberRow>() catch { e => fail storage(e) }
-    for r in rows { out.insert(r.n) }
+    let imported: Map<str, str> = Map.new()
+    let found: Map<str, str> = Map.new()
+    let rows = sql"SELECT m.source, t.key || '-' || i.number AS name FROM imports m JOIN issues i ON i.id = m.issue_id JOIN teams t ON t.id = i.team_id WHERE m.workspace = $workspace".query_as<LinkedRow>() catch { e => fail storage(e) }
+    for r in rows {
+        // Teams from older imports can have any key. Even an address with a signature can be one.
+        if !is_linked_name(r.name) { continue }
+        imported.insert(r.source.clone(), r.name.clone())
+        found.insert(std.text.ascii_lower_str(r.name), r.name.clone())
+    }
+    let keys: Map<str, str> = Map.new()
+    for t in data.teams { keys.insert(t.id.clone(), std.text.ascii_lower_str(t.key)) }
+    let listed: Map<str, str> = Map.new()
+    for i in data.issues {
+        let .Some(key) = keys.get_view(i.team.id) else { continue }
+        let name = "$key-${i.number.to_i64()}"
+        if listed.get_view(name) is .Some(id) {
+            // Linear also lists archived teams. If two issues have the same identifier, it isn't clear which is
+            // meant. But the same issue can be on two pages.
+            if id != i.id { let _ = found.remove(name) }
+            continue
+        }
+        listed.insert(name.clone(), i.id.clone())
+        if imported.get_view(i.id) is .Some(here) { found.insert(name, here.to_owned()) } else { let _ = found.remove(name) }
+    }
+    let out: Map<str, str> = Map.new()
+    for name in found.keys_view() {
+        for workspace in data.names { out.insert("$workspace/$name", found.get_cloned(name) ?? "") }
+    }
     out
 }
 
@@ -1990,7 +2159,7 @@ priv fn import_linear_in(data: LinearData, teams: Map<str, LinearTeam>, attached
         }
     }
     // This comes last, when every issue that a text may mention exists.
-    rewrite_texts_in(copies, data.names, own_issues_in(data)?)?
+    rewrite_texts_in(copies, linked_issues_in(data)?)?
     // Rewriting changes how long a text is, so they are measured after it.
     for t in long_texts_in()? { if made.contains(t.id) { out.long.push(t.text.clone()) } }
     run_in(sql"UPDATE teams SET next_number = MAX(next_number, 1 + COALESCE((SELECT MAX(i.number) FROM issues i WHERE i.team_id = teams.id), 0))")?
