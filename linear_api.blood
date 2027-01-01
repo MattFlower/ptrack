@@ -544,9 +544,9 @@ priv fn by_id(list: [NamedRec], id: Option<i64>) -> Option<NamedRec> {
     .None
 }
 
-/// The person who wrote something. Their number says who that is, or nobody if they are gone. Without
-/// one there is only the name in history or on a comment, such as "Sam (deploy script)". A name
-/// given with `createAsUser` is only what a program said, so it never counts as that person.
+/// The person who wrote something. The number says who that is, or nobody if they are gone or it was a
+/// program. Without one there is only the name in history or on a comment, such as "Sam (deploy script)".
+/// A name given with `createAsUser` is only what a program said, so it never counts as that person.
 /// People can't have such a name themselves.
 priv fn Api.person(a: Api, id: Option<i64>, author: str) -> Option<NamedRec> {
     if id is .Some(_) { return by_id(a.users, id) }

@@ -107,6 +107,8 @@ Limited keys work with `/graphql`. With `/mcp` they need Read and all teams, and
 
 Every change is recorded as `Your Name (key name)`. A program that acts for other people can pass `createAsUser` when it creates something, and ptrack then shows `That Name (via key name)`. No person can have ` (via ` in their name, so such a name is never taken for a person. Somebody may still have one from an older version of ptrack. What they wrote before ptrack stored who writes something counts as written by a program, even after they are renamed. So does what you wrote back then with a key that is itself called something like `via Slack`. What you write with such a key now counts as yours, although its text looks like a program's.
 
+A program that uses `ptrack mcp` has no key and writes under the name it gives itself. That counts as written by a program, even if a person has the same name. Only what such programs wrote with an older version of ptrack still counts as that person's.
+
 ## What there is
 
 **Queries:** `viewer`, `organization`, `teams`, `team`, `users`, `user`, `workflowStates`, `workflowState`, `issueLabels`, `issueLabel`, `projects`, `project`, `issues`, `issue`, `searchIssues`, `issueRelation`, `comments`, `comment`, `attachments`, `attachment`, `attachmentsForURL`.

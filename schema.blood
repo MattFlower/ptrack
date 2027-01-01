@@ -308,10 +308,10 @@ priv fn schema_v12() -> str {
 priv const SCHEMA_V13: str = "CREATE TABLE IF NOT EXISTS import_cleaned(kind TEXT NOT NULL, source TEXT NOT NULL, target_id INTEGER NOT NULL, PRIMARY KEY(kind, source))"
 
 // Until now only a name told who wrote something, and "Sam (laptop)" can be Sam with a key called
-// "laptop" or somebody with that whole name. This is their number in `users`. It is empty for what
-// programs write in nobody's name, for what is imported, and for everything from before. It doesn't
-// refer to `users`, so that it stays when they are deleted: then it is nobody's, and not of whoever gets
-// that name next.
+// "laptop" or somebody with that whole name. This is their number in `users`, or 0 for a program that
+// writes in nobody's name. It is empty for what is imported and for everything from before, also for
+// what programs wrote until they got the 0. It doesn't refer to `users`, so that it stays when they are
+// deleted: then it is nobody's, and not of whoever gets that name next.
 priv const SCHEMA_V14: str = r#"
 ALTER TABLE comments ADD COLUMN author_id INTEGER;
 ALTER TABLE activity ADD COLUMN actor_id INTEGER;

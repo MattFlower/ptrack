@@ -641,6 +641,41 @@ test "what somebody writes stays theirs, whatever they and others are called" {
     }
 }
 
+/// Runs `ptrack mcp` for a program called `name`, which creates an issue and comments on PT-1.
+priv fn write_over_stdio(name: str) needs { sql.Db, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":${std.json.encode(name)},\"version\":\"1\"}}}\n")
+    std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"create_issue\",\"arguments\":{\"title\":\"x\"}}}\n")
+    std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"add_comment\",\"arguments\":{\"issue\":\"PT-1\",\"body\":\"x\"}}}\n")
+    serve_mcp()?
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    assert out.contains("\"id\":3") && !out.contains("\"isError\":true") && !out.contains("\"error\":")
+}
+
+test "what a program writes over stdio isn't a person's, even with their name" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        migrate()?
+        let _ = ada()?
+        let caller = key_caller(key_for("laptop", [], .None)?)?
+        let read = "{ issues { nodes { creator { name } } } comments { nodes { user { name } botActor { name } } } viewer { createdIssues { nodes { identifier } } } }"
+        for name in ["ada", "ada (laptop)"] {
+            write_over_stdio(name)?
+            assert late(caller, read).1 == "{\"data\":{\"issues\":{\"nodes\":[{\"creator\":null}]},\"comments\":{\"nodes\":[{\"user\":null,\"botActor\":{\"name\":\"$name\"}}]},\"viewer\":{\"createdIssues\":{\"nodes\":[]}}}}"
+            // The texts still say what the program calls itself.
+            let made = get_issue("PT-1")?
+            assert made.comments[0].author == name && made.activity[0].actor == name
+            run_in(sql"DELETE FROM issues")?
+            run_in(sql"UPDATE teams SET next_number = 1")?
+        }
+
+        // What was written before the numbers were stored has none, and goes by its text.
+        let _ = create_issue(Actor.of("ada"), NewIssue { title: "x" })?
+        let _ = add_comment(Actor.of("ada"), "PT-1", "x")?
+        assert late(caller, read).1 == r#"{"data":{"issues":{"nodes":[{"creator":{"name":"ada"}}]},"comments":{"nodes":[{"user":{"name":"ada"},"botActor":null}]},"viewer":{"createdIssues":{"nodes":[{"identifier":"PT-1"}]}}}}"#
+    }
+}
+
 test "the id of another team's status means the same status here" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
