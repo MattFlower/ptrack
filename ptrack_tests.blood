@@ -1203,6 +1203,9 @@ test "a Linear import takes the signature out of the address of a file that it d
         // Only a field of the query is a signature.
         ("$file&signature=abc.pdf $file?b=c?signature=abc&d=e $file#a?signature=b&signature=c", "$file&signature=abc.pdf $file?b=c?signature=abc&d=e $file#a?signature=b&signature=c"),
         ("[a]($file?) [b]($file?&b) [c]($file?signature=)", "[a]($file?) [b]($file?&b) [c]($file)"),
+        // A server reads its name the same if that is percent-encoded.
+        ("$file?%73ignature=abc.d, [a]($file?b=c&sig%6Eatur%65=(d)) $file\\?\\%73ignature\\=abc", "$file, [a]($file?b=c) $file"),
+        ("$file?%73ign=abc $file?signature%3Dabc $file?%2573ignature=abc $file?%zz=a", "$file?%73ign=abc $file?signature%3Dabc $file?%2573ignature=abc $file?%zz=a"),
         ("[Report]($signed#page=2) [Report]($file#page?b=c)", "[Report]($file#page=2) [Report]($file#page?b=c)"),
         // So does what the text has around it.
         ("curl '$signed'", "curl '$file'"),
@@ -1276,6 +1279,83 @@ test "a Linear import takes out a signature with backslashes before its punctuat
     }
     // In plain text a backslash before the query doesn't make the signature text.
     assert use_copies(escape_around_files("At $file\\?signature=abc."), copies) == "At [${escape_markdown(file)}](<$file>)\\."
+}
+
+test "a Linear import takes out a signature that an older version split from its address in a subtitle" {
+    let (file, image) = ("https://uploads.linear.app/w/a.pdf", "/images/42")
+    let label = escape_markdown(file)
+    // What was before the backslash became a link, and the rest text.
+    for (url, rest, clean, left) in [
+        (file.clone(), "\\?signature=ab.c-d_e", file.clone(), ""),
+        (file.clone(), "\\?signature\\=abc\\&b=c, and more", "$file\\?b=c", ", and more"),
+        (file.clone(), "\\?%73ignature=abc_. More", file.clone(), ". More"),
+        ("$file?b=c", "\\&signature=abc é", "$file?b=c", " é"),
+        // A copy needs no query.
+        (image.clone(), "\\?b=c\\&signature=abc more", image.clone(), " more"),
+        // It has no query either, so that can start with a `&`.
+        (image.clone(), "\\&signature=abc\\&d=e more", image.clone(), " more"),
+        // The signature can be split too.
+        ("$file?signature=", "\\_abc more", file.clone(), " more"),
+        ("$file?b=c&signature=ab", "\\-c", "$file?b=c", ""),
+    ] {
+        let (text, expected) = ("- [a]($file) — See [$label](<$url>)${escape_markdown(rest)}", "- [a]($file) — See [$label](<$clean>)${escape_markdown(left)}")
+        assert without_split_signatures(text) == expected
+        // Each one, up to the next link or line.
+        assert without_split_signatures("$text [$label](<$url>)${escape_markdown(rest)}\n$text") == "$expected [$label](<$clean>)${escape_markdown(left)}\n$expected"
+        assert without_split_signatures(expected) == expected
+    }
+    // These have no signature there, or aren't a subtitle's.
+    for text in [
+        "[$label](<$file>)\\\\\\?b\\=c", "[$label](<$file>) signature\\=abc", "[$label](<$file>)\n\\\\\\?signature\\=abc", "[$label](<$file>)", "[$label](<$file", "[$label", "[$label]($file)\\\\\\?signature\\=abc",
+        "[$label](</images/42>)\\\\\\&b\\=c", "[$label](<$file?signature=a(b)>) more", "[$label](<$file?signature=abc>)s are ready", "[$label](<$file?signature=a(b)>)\\\\\\&b\\=c", "[$label](<$file?signature=abc>)\\, more",
+        "[$label](<https://example.org/a>)\\\\\\?signature\\=abc", "[a](<$file>)\\\\\\?signature\\=abc",
+    ] { assert without_split_signatures(text) == text }
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        data.attachments = [LinearAttachment { title: "Report", url: file.clone(), subtitle: .Some("At https://uploads.linear.app/w/shot"), issue: to }]
+        let _ = import_linear(data, ["ENG"], false)?
+        // The address of a copied file is only in the link's text, with backslashes.
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        let shot = "[${escape_markdown("https://uploads.linear.app/w/shot")}](</images/$copy>)"
+        for (before, after) in [("[$label](<$file>)\\\\\\?signature\\=abc", "[$label](<$file>)"), ("$shot\\\\\\?signature\\=abc", shot.clone()), ("$shot\\\\\\&signature\\=abc", shot.clone()),
+            // This run makes the link lead to the copy.
+            ("${shot.replace("/images/$copy", "https://uploads.linear.app/w/shot?b=c")}\\\\\\&signature\\=abc", shot.clone()), ("[$label](<$file?signature=>)\\\\\\_abc", "[$label](<$file>)"),
+        ] {
+            run_in(sql"UPDATE issues SET description = $before WHERE description <> ''")?
+            let _ = import_linear(data, ["ENG"], false)?
+            assert get_issue("ENG-7")?.issue.description == after
+        }
+    }
+}
+
+test "a Linear import takes signatures out of the title and subtitle of a link that stays an attachment" {
+    let file = "https://uploads.linear.app/w/a.pdf"
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        data.attachments = [
+            LinearAttachment { title: "Like $file?signature=abc", url: "https://example.org/a", subtitle: .Some("See $file\\?signature=abc, or https://uploads.linear.app/w/shot?signature=def."), issue: to.clone() },
+            LinearAttachment { title: "Other", url: "https://example.org/b?u=$file?signature=abc", subtitle: .Some("https://linear.app/acme/issue/ENG-9/child?signature=abc"), issue: to.clone() },
+            LinearAttachment { title: "None", url: "https://example.org/c", issue: to },
+        ]
+        let _ = import_linear(data, ["ENG"], false)?
+        let (top, _) = (get_issue("ENG-7")?, run_in(sql"UPDATE attachments SET updated_at = 'before', subtitle = CASE title WHEN 'None' THEN $file || '?signature=abc' ELSE subtitle END")?)
+        assert top.attachments.len() == 3
+        // This is plain text, so it can't show a copy.
+        assert top.attachments[0].title == "Like $file" && top.attachments[0].subtitle == .Some("See $file, or https://uploads.linear.app/w/shot.")
+        assert top.attachments[1].url == "https://example.org/b?u=$file?signature=abc" && top.attachments[1].subtitle == .Some("https://linear.app/acme/issue/ENG-9/child?signature=abc")
+        assert top.attachments[2].title == "None" && top.attachments[2].subtitle is .None
+        // A later run does the same for what an older version of ptrack imported.
+        let _ = import_linear(data, ["ENG"], false)?
+        assert get_issue("ENG-7")?.attachments[2].subtitle == .Some(file.clone())
+        assert sql"SELECT group_concat(title) FROM attachments WHERE updated_at <> 'before'".scalar<str>()? == "None"
+    }
 }
 
 test "a Linear import recognizes its files with the port named, and keeps other text out of them" {

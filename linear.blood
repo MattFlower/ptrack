@@ -551,6 +551,16 @@ priv fn in_signature(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '%' || c == '+' || c == '/' || c == '='
 }
 
+/// Whether `field`, from the query of an address, is a signature. A server reads the field's name the
+/// same if that is percent-encoded.
+priv fn is_signature(field: str) -> bool {
+    let plain = unescaped(field)
+    let .Some(equals) = (try plain.find("=")).ok() else { return false }
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, plain[..equals])
+    name == "signature"
+}
+
 /// `url` without a `signature` in its query, and where in `url` it ends. Everything else in it stays.
 /// Only one that isn't `whole`, because it is in running text, can end before `url` does: after its
 /// signature. Any punctuation in it can have a backslash that escapes it in Markdown.
@@ -566,8 +576,8 @@ priv fn without_signature(url: str, whole: bool) -> (str, u64) {
     while at < hash {
         let next = url[..hash].find_from("&", at + 1) ?? hash
         let end = escape_start(url, next)
-        if unescaped(url[at + 1..end]).starts_with("signature=") {
-            let stop = if whole { end } else { at + "?signature".len() }
+        if is_signature(url[at + 1..end]) {
+            let stop = if whole { end } else { url.find_from("=", at) ?? end }
             while stop < end {
                 let c = if url.byte(stop) == '\\' && stop + 1 < end { stop + 1 } else { stop }
                 if !in_signature(url.byte(c)) { break }
@@ -589,6 +599,15 @@ priv fn without_signature(url: str, whole: bool) -> (str, u64) {
     (out, url.len())
 }
 
+/// Where the address from `at` to `end` in `text` ends with its signature. `url_end` leaves out an `_` at
+/// the end, which can be the signature's. With one before the address too, they are a pair around it.
+priv fn signed_end(text: str, at: u64, end: u64) -> u64 {
+    if text[..at].ends_with("_") { return end }
+    let out = end
+    while text[out..].starts_with("_") || text[out..].starts_with("\\_") { out += if text.byte(out) == '_' { 1 } else { 2 } }
+    out
+}
+
 /// Points files that were copied at their copies. The address of any other file loses its signature,
 /// with which everyone who reads the text could open the file until it expires.
 priv fn use_copies(text: str, copies: Map<str, str>) -> str {
@@ -603,9 +622,7 @@ priv fn use_copies(text: str, copies: Map<str, str>) -> str {
         match copies.get_cloned(file_address(rest[at..end])) {
             .Some(id) => out.push("/images/$id"),
             .None => {
-                // `url_end` leaves out an `_` at the end, which can be the signature's. With one before
-                // the address too, they are a pair around it.
-                while !rest[..at].ends_with("_") && (rest[from..].starts_with("_") || rest[from..].starts_with("\\_")) { from += if rest.byte(from) == '_' { 1 } else { 2 } }
+                from = signed_end(rest, at, end)
                 let (url, length) = without_signature(rest[at..from].clone(), is_whole(rest[..at], rest[end..]))
                 out.push(url)
                 if at + length < from {
@@ -618,6 +635,56 @@ priv fn use_copies(text: str, copies: Map<str, str>) -> str {
         }
     }
     out.push(rest[from..])
+    out
+}
+
+/// Where text that `escape_markdown` wrote, and that starts at `from`, ends in its line.
+priv fn escaped_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text.byte(end) != '\n' {
+        let escaped = text.byte(end) == '\\' && end + 1 < text.len() && is_punctuation(text.byte(end + 1))
+        if !escaped && is_punctuation(text.byte(end)) { break }
+        end += if escaped { 2 } else { 1 }
+    }
+    end
+}
+
+/// `text`, a description, without the signatures that an older version of ptrack split from a file's
+/// address in an attachment's subtitle. It ended the address at a backslash, so `escape_around_files`
+/// made a link of the part before that and wrote the signature as text after it.
+priv fn without_split_signatures(text: str) -> str {
+    let start = "[${escape_markdown(LINEAR_FILES)}"
+    let out = ""
+    let from: u64 = 0
+    while (try text.find_from(start, from)).ok() is .Some(at) {
+        let label = escaped_end(text, at + 1)
+        let target = label + "](<".len()
+        let close = target
+        while close < text.len() && text.byte(close) > ' ' && text.byte(close) != '>' { close += 1 }
+        if !text[label..].starts_with("](<") || !text[close..].starts_with(">)") {
+            out.push(text[from..label])
+            from = label
+            continue
+        }
+        let after = close + ">)".len()
+        let end = escaped_end(text, after)
+        let (file, url) = (unescaped(text[at + 1..label]), text[target..close].clone())
+        let copied = url.starts_with("/images/")
+        let rest = unescaped(text[after..end])
+        // A copy has lost the start of the query, which a `&` goes on with.
+        if copied && rest.starts_with("\\&") { file.push("?") }
+        let whole = "${if copied { file } else { url }}$rest"
+        let (clean, length) = without_signature(whole[..signed_end(whole, 0, url_end(whole, 0))].clone(), false)
+        let same = copied || (files_prefix(std.text.ascii_lower_str(url)) is .Some(_) && file_address(url) == file)
+        // Without a backslash, what follows is other text. `use_copies` takes out a signature that is all in
+        // the link.
+        if same && rest.starts_with("\\") && clean.len() < length && (copied || length > url.len()) {
+            out.push("${text[from..target]}${if copied { url } else { clean }}>)${escape_markdown(whole[length..])}")
+        }
+        else { out.push(text[from..end]) }
+        from = end
+    }
+    out.push(text[from..])
     out
 }
 
@@ -671,20 +738,34 @@ priv fn use_identifiers_in(text: str) -> str needs { sql.Db } fails { Error } {
 @derive(sql.Row)
 priv struct TextRow { id: i64, text: str }
 
-/// Imported descriptions and comments that still mention Linear.
+@derive(sql.Row)
+priv struct AttachmentTextRow { id: i64, title: str, subtitle: Option<str> }
+
+/// Imported descriptions and comments that still mention Linear. In a description that can also be in an
+/// attachment's subtitle, which has a backslash before the dot.
 priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails { Error } {
     let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(lower(c.body), 'linear.app') > 0" }
-        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(lower(i.description), 'linear.app') > 0" }
+        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(replace(lower(i.description), '\\', ''), 'linear.app') > 0" }
     q.query_as<TextRow>() catch { e => fail storage(e) }
 }
 
 priv fn rewrite_texts_in(copies: Map<str, str>) needs { sql.Db } fails { Error } {
     for comments in [false, true] {
         for row in linear_texts_in(comments)? {
-            let (id, text) = (row.id, use_identifiers_in(use_copies(row.text, copies))?)
+            // Joining the parts of an address takes its query, which a copy doesn't have.
+            let joined = if comments { row.text.clone() } else { without_split_signatures(row.text) }
+            let (id, text) = (row.id, use_identifiers_in(use_copies(joined, copies))?)
             if text == row.text { continue }
             if comments { run_in(sql"UPDATE comments SET body = $text WHERE id = $id")? } else { run_in(sql"UPDATE issues SET description = $text WHERE id = $id")? }
         }
+    }
+    // An attachment has plain text, which can't show a copy. So each address stays, without its signature.
+    let none: Map<str, str> = Map.new()
+    let rows = sql"SELECT a.id, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(lower(a.title || ' ' || COALESCE(a.subtitle, '')), 'uploads.linear.app') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
+    for row in rows {
+        let (id, title, subtitle) = (row.id, use_copies(row.title, none), row.subtitle.clone())
+        if row.subtitle is .Some(s) { subtitle = .Some(use_copies(s, none)) }
+        if title != row.title || subtitle != row.subtitle { run_in(sql"UPDATE attachments SET title = $title, subtitle = $subtitle, updated_at = ${sql.frag(NOW)} WHERE id = $id")? }
     }
 }
 
