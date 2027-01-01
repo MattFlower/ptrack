@@ -714,7 +714,7 @@ test "a link that a Linear import adds to a description has the attachment's sub
     // The signature isn't repeated in the link's text.
     assert escape_around_files("HTTPS://Uploads.Linear.App/w/a?signature=abc") == "[$label](<HTTPS://Uploads.Linear.App/w/a?signature=abc>)"
     // The same files are found as in the subtitle itself, so none inside another address.
-    for text in ["https://example.org/view?target=$file", "//example.org/preview/$file", "$file $file/b, $file/c", "[a]($file/b_(c)) <$file/d)e>", "$file/f\u{3000}g", "`$file/h`,`$file/i`"] {
+    for text in ["https://example.org/view?target=$file", "//example.org/preview/$file", "$file $file/b, $file/c", "[a]($file/b_(c)) <$file/d)e>", "$file/f\u{3000}g", "`$file/h`,`$file/i`", "|$file/j|$file/k|**$file/l**|"] {
         let (files, found): (Vec<str>, Vec<str>) = ([], [])
         find_files(text, mut files)
         find_files(escape_around_files(text), mut found)
@@ -1067,6 +1067,74 @@ test "a Linear import leaves a file's address inside one that starts with // alo
         find_files("$before$file", mut files)
         assert files == [file.clone()]
         assert use_copies("$before$file", copies) == "$before/images/42"
+    }
+}
+
+test "a Linear import ends an address in a table at the end of its cell" {
+    let (shot, plan) = ("https://uploads.linear.app/w/shot", "https://uploads.linear.app/w/plan")
+    let copies: Map<str, str> = Map.new()
+    copies.insert(shot.clone(), "42")
+    for (text, found, copied) in [
+        ("|$shot?signature=abc|Keep|", shot.clone(), "|/images/42|Keep|"),
+        ("|$shot|ready|", shot.clone(), "|/images/42|ready|"),
+        ("$shot|ready", shot.clone(), "/images/42|ready"),
+        ("| $shot | ready |", shot.clone(), "| /images/42 | ready |"),
+        ("|$plan?signature=abc|Keep|", plan.clone(), "|$plan|Keep|"),
+        ("|![a]($shot?signature=abc)|[b](<$shot>)|Keep|", shot.clone(), "|![a](/images/42)|[b](</images/42>)|Keep|"),
+        // The next cells can have files too, whatever is around them.
+        ("|$shot?signature=abc|$plan?signature=def|", "$shot $plan", "|/images/42|$plan|"),
+        ("|$plan?signature=def|$shot?signature=abc|", "$plan $shot", "|$plan|/images/42|"),
+        ("|**$shot**|**$plan?signature=def**|", "$shot $plan", "|**/images/42**|**$plan**|"),
+        ("|See $shot.|After:$plan?signature=def|", "$shot $plan", "|See /images/42.|After:$plan|"),
+        ("|Is it $shot?|$plan?signature=def|", "$shot $plan", "|Is it /images/42?|$plan|"),
+        ("|![a]($shot)|$plan?signature=def|", "$shot $plan", "|![a](/images/42)|$plan|"),
+        // Also after a cell that would hide them if it were part of theirs.
+        ("|$shot|Ready?|$plan?signature=def|", "$shot $plan", "|/images/42|Ready?|$plan|"),
+        ("|$plan?signature=def|https://example.org/a|$shot?signature=abc|", "$plan $shot", "|$plan|https://example.org/a|/images/42|"),
+        // But not one inside another address there.
+        ("|$shot|https://example.org/?u=$plan|", shot.clone(), "|/images/42|https://example.org/?u=$plan|"),
+        // Nothing closes these links, so they are running text.
+        ("|[a]($shot|Keep|", shot.clone(), "|[a](/images/42|Keep|"),
+        ("|<$shot|Keep|", shot.clone(), "|</images/42|Keep|"),
+    ] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert std.text.join(files, " ") == found
+        assert use_copies(text, copies) == copied
+    }
+    // A link says where its address ends, so there a `|` is part of it.
+    for text in ["[a]($shot|b)", "<$shot|b>", "[a]($shot|b_(c|d) \"e\")"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert files.len() == 1 && files[0].starts_with("$shot|b")
+        assert use_copies(text, copies) == text
+    }
+    // One in the address of another site doesn't make a file of what follows it there.
+    for text in ["https://example.org/view?label=a|b&target=$shot&token=private", "https://example.org/view?u=$shot|$shot"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert files.is_empty()
+        assert use_copies(text, copies) == text
+    }
+    // One in an attachment's address is encoded, so that the address is whole in any text.
+    assert link_address("https://uploads.linear.app/w/a|b?c=d|e") == "https://uploads.linear.app/w/a%7Cb?c=d%7Ce"
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments[1].body = "|Shot|State|\n|-|-|\n|$shot?signature=abc|Keep|\n|$shot|ready|"
+        data.attachments = [LinearAttachment { title: "", url: "https://uploads.linear.app/w/a|b", issue: to }]
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.images == 1 && done.left.len() == 1 && done.left[0].starts_with("https://uploads.linear.app/w/a%7Cb: ")
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        let top = get_issue("ENG-7")?
+        assert top.comments[0].body == "|Shot|State|\n|-|-|\n|/images/$copy|Keep|\n|/images/$copy|ready|"
+        assert top.issue.description == "**Links from Linear**\n\n- [a%7Cb](https://uploads.linear.app/w/a%7Cb)"
+
+        // Links to issues end there too.
+        assert use_identifiers_in("|https://linear.app/acme/issue/ENG-9/child|Keep|https://linear.app/acme/issue/ENG-7|")? == "|ENG-9|Keep|ENG-7|"
     }
 }
 
