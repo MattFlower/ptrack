@@ -666,6 +666,40 @@ test "a link to a file at Linear without a title goes by the file's name" {
     assert link_text("", "https://example.org/a") == "https://example.org/a"
 }
 
+test "a later Linear import names files whose cut-off address an earlier one used as a link's text" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        data.attachments = []
+        let _ = import_linear(data, ["ENG"], false)?
+
+        let file = "https://uploads.linear.app/w/${"a".repeat(200)}/plan.pdf"
+        let cut = file[..200].clone()
+        let shot = "https://uploads.linear.app/w/${"b".repeat(200)}/shot.png"
+        let copy = "c".repeat(32)
+        let _ = sql"INSERT INTO images(id, mime, source, created_at, data) VALUES($copy, 'image/png', $shot, '2026-01-01T00:00:00.000Z', x'00')".exec()?
+        // The second file was copied. A space in a title ends the address there, however short it is.
+        let spaced = "https://uploads.linear.app/w/my plan.pdf"
+        // These stay: a whole address, another file's, a title, and an image that wasn't copied from Linear.
+        let whole = "https://uploads.linear.app/w/whole"
+        let kept = "- [$whole]($whole)\n- [$whole]($file)\n- [C:\\\\a]($file)\n- [$whole](/images/none)"
+        let old = "See\n\n**Links from Linear**\n\n- [$cut]($file) — Draft\n- [${shot[..200]}](/images/$copy)\n- [$spaced](https://uploads.linear.app/w/my%20plan.pdf)\n$kept"
+        let new = "See\n\n**Links from Linear**\n\n- [plan.pdf]($file) — Draft\n- [shot.png](/images/$copy)\n- [my%20plan.pdf](https://uploads.linear.app/w/my%20plan.pdf)\n$kept"
+        let _ = sql"UPDATE issues SET description = $old WHERE id = (SELECT issue_id FROM imports WHERE source = 'i1')".exec()?
+
+        for dry_run in [true, false, false] {
+            let done = import_linear(data, ["ENG"], dry_run)?
+            assert done.left.len() == 3
+            assert done.left[0].starts_with("$file: ")
+            assert done.left[1].starts_with("https://uploads.linear.app/w/my%20plan.pdf: ")
+            assert done.left[2].starts_with("$whole: ")
+            assert get_issue("ENG-7")?.issue.description == (if dry_run { old.clone() } else { new.clone() })
+        }
+    }
+}
+
 test "a link that a Linear import adds to a description keeps the backslashes of its title" {
     let file = "https://uploads.linear.app/w/a"
     assert link_text("abc\\", file) == "abc\\\\"
