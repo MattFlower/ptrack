@@ -1062,7 +1062,7 @@ priv fn rewrite_texts_in(copies: Map<str, str>) needs { sql.Db } fails { Error }
     }
     // An attachment has plain text, which can't show a copy. So each address stays, without its signature.
     let none: Map<str, str> = Map.new()
-    let rows = sql"SELECT a.id, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(lower(a.title || ' ' || COALESCE(a.subtitle, '')), 'uploads.linear.app') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
+    let rows = sql"SELECT a.id, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '')), '\\', ''), 'uploads.linear.app') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
     for row in rows {
         let (id, title, subtitle) = (row.id, use_copies(row.title, none), row.subtitle.clone())
         if row.subtitle is .Some(s) { subtitle = .Some(use_copies(s, none)) }

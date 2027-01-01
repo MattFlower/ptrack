@@ -1626,15 +1626,20 @@ test "a Linear import takes signatures out of the title and subtitle of a link t
         data.attachments = [
             LinearAttachment { title: "Like $file?signature=abc", url: "https://example.org/a", subtitle: .Some("See $file\\?signature=abc, or https://uploads.linear.app/w/shot?signature=def."), issue: to.clone() },
             LinearAttachment { title: "Other", url: "https://example.org/b?u=$file?signature=abc", subtitle: .Some("https://linear.app/acme/issue/ENG-9/child?signature=abc"), issue: to.clone() },
-            LinearAttachment { title: "None", url: "https://example.org/c", issue: to },
+            LinearAttachment { title: "None", url: "https://example.org/c", issue: to.clone() },
+            // A backslash in the host, where nothing else in the row names Linear's files.
+            LinearAttachment { title: "Plan", url: "https://example.org/d", subtitle: .Some("See https://uploads\\.linear.app/w/plan?signature=abc"), issue: to.clone() },
+            LinearAttachment { title: "At https://uploads\\.linear\\.app/w/plan?signature=abc", url: "https://example.org/e", issue: to },
         ]
         let _ = import_linear(data, ["ENG"], false)?
         let (top, _) = (get_issue("ENG-7")?, run_in(sql"UPDATE attachments SET updated_at = 'before', subtitle = CASE title WHEN 'None' THEN $file || '?signature=abc' ELSE subtitle END")?)
-        assert top.attachments.len() == 3
+        assert top.attachments.len() == 5
         // This is plain text, so it can't show a copy.
         assert top.attachments[0].title == "Like $file" && top.attachments[0].subtitle == .Some("See $file, or https://uploads.linear.app/w/shot.")
         assert top.attachments[1].url == "https://example.org/b?u=$file?signature=abc" && top.attachments[1].subtitle == .Some("https://linear.app/acme/issue/ENG-9/child?signature=abc")
         assert top.attachments[2].title == "None" && top.attachments[2].subtitle is .None
+        assert top.attachments[3].subtitle == .Some("See https://uploads\\.linear.app/w/plan")
+        assert top.attachments[4].title == "At https://uploads\\.linear\\.app/w/plan"
         // A later run does the same for what an older version of ptrack imported.
         let _ = import_linear(data, ["ENG"], false)?
         assert get_issue("ENG-7")?.attachments[2].subtitle == .Some(file.clone())
