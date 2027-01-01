@@ -1629,17 +1629,24 @@ test "a Linear import takes signatures out of the title and subtitle of a link t
             LinearAttachment { title: "None", url: "https://example.org/c", issue: to.clone() },
             // A backslash in the host, where nothing else in the row names Linear's files.
             LinearAttachment { title: "Plan", url: "https://example.org/d", subtitle: .Some("See https://uploads\\.linear.app/w/plan?signature=abc"), issue: to.clone() },
-            LinearAttachment { title: "At https://uploads\\.linear\\.app/w/plan?signature=abc", url: "https://example.org/e", issue: to },
+            LinearAttachment { title: "At https://uploads\\.linear\\.app/w/plan?signature=abc", url: "https://example.org/e", issue: to.clone() },
+            LinearAttachment { title: "Colon", url: "https://example.org/f", subtitle: .Some("See https\\://uploads\\.linear.app/w/plan?signature=abc"), issue: to.clone() },
+            LinearAttachment { title: "At https://uploads%2elinear%2Eapp/w/plan?signature=abc", url: "https://example.org/g", issue: to.clone() },
+            // This leads to the file itself, so it goes into the description.
+            LinearAttachment { title: "File", url: "https://uploads%2elinear.app/w/plan?signature=abc", issue: to },
         ]
         let _ = import_linear(data, ["ENG"], false)?
         let (top, _) = (get_issue("ENG-7")?, run_in(sql"UPDATE attachments SET updated_at = 'before', subtitle = CASE title WHEN 'None' THEN $file || '?signature=abc' ELSE subtitle END")?)
-        assert top.attachments.len() == 5
+        assert top.attachments.len() == 7
         // This is plain text, so it can't show a copy.
         assert top.attachments[0].title == "Like $file" && top.attachments[0].subtitle == .Some("See $file, or https://uploads.linear.app/w/shot.")
         assert top.attachments[1].url == "https://example.org/b?u=$file?signature=abc" && top.attachments[1].subtitle == .Some("https://linear.app/acme/issue/ENG-9/child?signature=abc")
         assert top.attachments[2].title == "None" && top.attachments[2].subtitle is .None
         assert top.attachments[3].subtitle == .Some("See https://uploads\\.linear.app/w/plan")
         assert top.attachments[4].title == "At https://uploads\\.linear\\.app/w/plan"
+        assert top.attachments[5].subtitle == .Some("See https\\://uploads\\.linear.app/w/plan")
+        assert top.attachments[6].title == "At https://uploads%2elinear%2Eapp/w/plan"
+        assert top.issue.description.contains("- [File](https://uploads%2elinear.app/w/plan)") && !top.issue.description.contains("signature")
         // A later run does the same for what an older version of ptrack imported.
         let _ = import_linear(data, ["ENG"], false)?
         assert get_issue("ENG-7")?.attachments[2].subtitle == .Some(file.clone())
@@ -1837,13 +1844,13 @@ test "a Linear import keeps parentheses in the address that a link leads to" {
     }
 }
 
-test "a Linear import recognizes its files with a backslash in the host" {
+test "a Linear import recognizes its files with a backslash or an encoded dot before the path" {
     // The page takes a backslash before punctuation out of where a link leads, so these lead to Linear.
     let plain = "https://uploads.linear.app/w/shot"
     let copies: Map<str, str> = Map.new()
     copies.insert(plain.clone(), "42")
     let none: Map<str, str> = Map.new()
-    for start in ["https://uploads\\.linear.app/", "https://uploads\\.linear\\.app\\/", "HTTPS://Uploads.linear\\.app:443/", "https://uploads.linear.app\\:443/"] {
+    for start in ["https://uploads\\.linear.app/", "https://uploads\\.linear\\.app\\/", "HTTPS://Uploads.linear\\.app:443/", "https://uploads.linear.app\\:443/", "https\\://uploads.linear.app/", "https\\:\\/\\/uploads\\.linear.app/", "https://uploads%2elinear.app/", "https\\://uploads\\%2Elinear%2eapp:443/"] {
         for (text, copied, left) in [
             ("[a](${start}w/shot?signature=abc)", "[a](/images/42)", "[a](${start}w/shot)"),
             ("[a]( <${start}w/shot?signature=abc> 'b')", "[a]( </images/42> 'b')", "[a]( <${start}w/shot> 'b')"),
@@ -1858,7 +1865,7 @@ test "a Linear import recognizes its files with a backslash in the host" {
         }
     }
     // Other hosts, and a file inside the address of one.
-    for text in ["https://uploads\\.linear.app.example.org/w/shot", "https://uploads\\.linear.app:444/w/shot", "https://uploads\\linear.app/w/shot", "https://uploads\\.linear.app", "https://example.org/?u=https://uploads\\.linear.app/w/shot", "https://uploads-linear.app/w/shot"] {
+    for text in ["https://uploads\\.linear.app.example.org/w/shot", "https://uploads\\.linear.app:444/w/shot", "https://uploads\\linear.app/w/shot", "https://uploads\\.linear.app", "https://example.org/?u=https://uploads\\.linear.app/w/shot", "https://uploads-linear.app/w/shot", "https://uploads%2dlinear.app/w/shot", "https\\://example.org/?u=https\\://uploads.linear.app/w/shot", escape_markdown(plain), escape_markdown("https://example.org/?u=https://uploads%2elinear.app:443/w/shot?signature=abc")] {
         let files: Vec<str> = []
         find_files(text, mut files)
         assert files.is_empty()
@@ -1871,13 +1878,13 @@ test "a Linear import recognizes its files with a backslash in the host" {
         for i in 0..data.issues.len() { data.issues[i].description = .None }
         data.issues[0].description = .Some("![shot](https://uploads\\.linear\\.app/w/shot?signature=abc)")
         data.comments = data.comments.slice(1, 2)
-        data.comments[0].body = "[plan](https://uploads\\.linear\\.app/w/plan?signature=abc)"
+        data.comments[0].body = "[plan](https://uploads\\.linear\\.app/w/plan?signature=abc) [b](https\\://uploads%2Elinear%2eapp/w/plan?signature=abc)"
         data.attachments = []
         let done = import_linear(data, ["ENG"], false)?
         assert done.images == 1 && done.left.len() == 1 && done.left[0].starts_with("https://uploads.linear.app/w/plan: ")
         let copy = sql"SELECT id FROM images".scalar<str>()?
         assert get_issue("ENG-9")?.issue.description == "![shot](/images/$copy)"
-        assert sql"SELECT body FROM comments".scalar<str>()? == "[plan](https://uploads\\.linear\\.app/w/plan)"
+        assert sql"SELECT body FROM comments".scalar<str>()? == "[plan](https://uploads\\.linear\\.app/w/plan) [b](https\\://uploads%2Elinear%2eapp/w/plan)"
     }
 }
 

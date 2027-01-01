@@ -311,30 +311,34 @@ priv const LINEAR_FILES: str = "https://uploads.linear.app/"
 priv const LINEAR_SITE: str = "https://linear.app/"
 
 /// How long the start of a Linear file's address is, if `lower`, an address in lower case, is one.
-/// It can name the port that `https` has anyway.
-priv fn files_prefix(lower: str) -> Option<u64> {
-    for start in [LINEAR_FILES, "https://uploads.linear.app:443/"] {
-        if lower.starts_with(start) { return .Some(start.len()) }
-    }
-    .None
-}
+/// It can name the port that `https` has anyway. A backslash in it isn't Markdown's.
+priv fn files_prefix(lower: str) -> Option<u64> { files_start(lower, 0, false) }
 
 /// Where the path of a file stored by Linear starts, if its address is at `at` in the Markdown `text`.
-/// Capitals make no difference before that. Any punctuation after the `https://` can have a backslash
-/// that escapes it, because the page takes that out of where a link leads.
-priv fn files_path(text: str, at: u64) -> Option<u64> {
+/// Any punctuation before that can have a backslash that escapes it, because the page takes that out of
+/// where a link leads. With one before all of it, this is text that `escape_markdown` wrote, and no file.
+priv fn files_path(text: str, at: u64) -> Option<u64> { files_start(text, at, true) }
+
+/// Where the path of a file stored by Linear starts, if its address is at `at` in `text`. Capitals make
+/// no difference before that, and a browser reads a `%2e` in the host as a dot. Only if it `escapes` can
+/// punctuation have a backslash, and not all of it.
+priv fn files_start(text: str, at: u64, escapes: bool) -> Option<u64> {
     for start in [LINEAR_FILES, "https://uploads.linear.app:443/"] {
         let end = at
         let same: u64 = 0
+        let plain = false
         while same < start.len() && end < text.len() {
             let c = start.byte(same)
-            if same >= "https://".len() && is_punctuation(c) && text.byte(end) == '\\' && end + 1 < text.len() { end += 1 }
+            if is_punctuation(c) {
+                if escapes && text.byte(end) == '\\' && end + 1 < text.len() { end += 1 } else { plain = true }
+            }
             let given = text.byte(end)
-            if given != c && !(given >= 'A' && given <= 'Z' && given + 32 == c) { break }
-            end += 1
+            if c == '.' && (text[end..].starts_with("%2e") || text[end..].starts_with("%2E")) { end += "%2e".len() }
+            else if given == c || (given >= 'A' && given <= 'Z' && given + 32 == c) { end += 1 }
+            else { break }
             same += 1
         }
-        if same == start.len() { return .Some(end) }
+        if same == start.len() && plain { return .Some(end) }
     }
     .None
 }
@@ -698,9 +702,9 @@ priv fn searchable(text: str) -> str {
 priv fn next_file(lower: str, from: u64) -> Option<u64> {
     let next = from
     let search = from
-    while (try lower[search..].find("https://uploads")).ok() is .Some(skip) {
+    while (try lower[search..].find("https")).ok() is .Some(skip) {
         let at = search + skip
-        search = at + "https://uploads".len()
+        search = at + "https".len()
         let .Some(path) = files_path(lower, at) else { continue }
         search = path
         let start = at
@@ -1013,11 +1017,11 @@ priv struct TextRow { id: i64, text: str }
 @derive(sql.Row)
 priv struct AttachmentTextRow { id: i64, title: str, subtitle: Option<str> }
 
-/// Imported descriptions and comments that still mention Linear. That can have a backslash before the
-/// dot, as in an attachment's subtitle.
+/// Imported descriptions and comments that still mention Linear. The dot can have a
+/// backslash before it or be percent-encoded, as in an attachment's title and subtitle.
 priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails { Error } {
-    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(replace(lower(c.body), '\\', ''), 'linear.app') > 0" }
-        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(replace(lower(i.description), '\\', ''), 'linear.app') > 0" }
+    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(replace(replace(lower(c.body), '\\', ''), '%2e', '.'), 'linear.app') > 0" }
+        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(replace(replace(lower(i.description), '\\', ''), '%2e', '.'), 'linear.app') > 0" }
     q.query_as<TextRow>() catch { e => fail storage(e) }
 }
 
@@ -1062,7 +1066,7 @@ priv fn rewrite_texts_in(copies: Map<str, str>) needs { sql.Db } fails { Error }
     }
     // An attachment has plain text, which can't show a copy. So each address stays, without its signature.
     let none: Map<str, str> = Map.new()
-    let rows = sql"SELECT a.id, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '')), '\\', ''), 'uploads.linear.app') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
+    let rows = sql"SELECT a.id, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '')), '\\', ''), '%2e', '.'), 'uploads.linear.app') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
     for row in rows {
         let (id, title, subtitle) = (row.id, use_copies(row.title, none), row.subtitle.clone())
         if row.subtitle is .Some(s) { subtitle = .Some(use_copies(s, none)) }
