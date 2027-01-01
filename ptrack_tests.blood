@@ -1180,6 +1180,52 @@ test "a Linear import ends an address in a table at the end of its cell" {
     }
 }
 
+test "a Linear import finds a file in a table whatever the cell before it says" {
+    let (shot, plan) = ("https://uploads.linear.app/w/shot", "https://uploads.linear.app/w/plan")
+    let signed = "$plan?signature=def"
+    let copies: Map<str, str> = Map.new()
+    copies.insert(shot.clone(), "42")
+    for before in [
+        "Ready?", "Ready now?", "**Ready?**", "/search?q=a", "https://example.org/a", "See https://example.org/a?b=c", "<https://example.org/a>", "[a](https://example.org/a)", "//example.org/a",
+        "https://example.org/?u=$shot", "Is it é?", "",
+    ] {
+        // A table can be in a list or a quote, and a row after other lines.
+        for start in ["", "  ", "\t", "> ", "> > ", "Ready?\n", "|a|b|\r\n|-|-|\r\n"] {
+            for (cell, found, copied) in [
+                (shot.clone(), shot.clone(), "/images/42"),
+                ("$shot?signature=abc", shot.clone(), "/images/42"),
+                (signed.clone(), plan.clone(), plan.clone()),
+                ("![a]($signed)", plan.clone(), "![a]($plan)"),
+                ("[$signed]($signed)", plan.clone(), "[$plan]($plan)"),
+                ("($signed)", plan.clone(), "($plan)"),
+                // The first address ends before the comma here, and the row goes on after that.
+                ("$signed,|$before|$signed", plan.clone(), "$plan,|$before|$plan"),
+                ("$shot|Ready now?|$signed", "$shot $plan", "/images/42|Ready now?|$plan"),
+            ] {
+                let text = "$start|$before|$cell|"
+                let files: Vec<str> = []
+                find_files(text, mut files)
+                assert std.text.join(files, " ") == found
+                assert use_copies(text, copies) == "$start|$before|$copied|"
+            }
+        }
+    }
+    // A file inside another address in its own cell is still part of that one.
+    for text in ["|Ready?|https://example.org/?u=$signed|", "|$shot/|/search?u=$signed|", "|a|//example.org/$signed|"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert !files.contains(plan)
+        assert use_copies(text, copies) == text
+    }
+    // Any other line can have a `|` in an address, also next to a table.
+    for text in ["https://example.org/view?label=a|b&target=$signed", "|a|b|\nhttps://example.org/view?label=a|b&target=$signed\n|a|b|", "See |https://example.org/view?label=a|b&target=$signed"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert files.is_empty()
+        assert use_copies(text, copies) == text
+    }
+}
+
 test "a Linear import takes the signature out of the address of a file that it doesn't copy" {
     let copies: Map<str, str> = Map.new()
     copies.insert("https://uploads.linear.app/w/shot", "42")

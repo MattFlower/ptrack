@@ -486,8 +486,21 @@ priv fn has_short_address(text: str) -> bool {
     false
 }
 
-/// Where the next file stored by Linear starts in `text`. Capitals make no difference in the start of
-/// its address. `lower` is `text` in lower case, which has every byte in the same place.
+/// `text` as `next_file` reads it, with every byte in the same place. It is in lower case, because
+/// capitals make no difference in the start of a file's address. In a row of a table in Markdown, each
+/// `|` is a line break, because it ends a cell and the address in it.
+///
+/// A row is a line that starts with a `|`, also in a quote. In any other line, a `|` can be in an address
+/// of another site.
+priv fn searchable(text: str) -> str {
+    let lines = std.text.ascii_lower_str(text).split("\n")
+    for i in 0..lines.len() {
+        if lines[i].replace(">", "").trim().starts_with("|") { lines[i] = lines[i].replace("|", "\n") }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Where the next file stored by Linear starts in the text that `lower` is the `searchable` form of.
 ///
 /// One inside another address, such as in its query, is part of that address and not a file.
 priv fn next_file(lower: str, from: u64) -> Option<u64> {
@@ -535,7 +548,7 @@ priv fn file_address(url: str) -> str {
 
 /// Adds every file stored by Linear that `text` mentions to `into`, once.
 priv fn find_files(text: str, mut into: Vec<str>) {
-    let lower = std.text.ascii_lower_str(text)
+    let lower = searchable(text)
     let from: u64 = 0
     while next_file(lower, from) is .Some(at) {
         let end = url_end(text, at)
@@ -612,7 +625,7 @@ priv fn signed_end(text: str, at: u64, end: u64) -> u64 {
 /// with which everyone who reads the text could open the file until it expires.
 priv fn use_copies(text: str, copies: Map<str, str>) -> str {
     let rest = text.clone()
-    let lower = std.text.ascii_lower_str(text)
+    let lower = searchable(text)
     let out = ""
     let from: u64 = 0
     while next_file(lower, from) is .Some(at) {
@@ -790,7 +803,7 @@ priv fn imported_in() -> Map<str, i64> needs { sql.Db } fails { Error } {
 /// rest of the address, up to the second place. What follows an address decides where it ends, so the cut
 /// can also be after it.
 priv fn cut_off_file(whole: str, line: str) -> Option<(u64, Option<u64>)> {
-    let lower = std.text.ascii_lower_str(whole)
+    let lower = searchable(whole)
     let none = line.len()
     let at = next_file(lower, 0) ?? none
     let found = next_file(lower[..none], 0) ?? none
@@ -828,7 +841,7 @@ priv fn subtitle_of(a: LinearAttachment) -> Option<str> {
 /// at Linear becomes a link, because `find_files` and `use_copies` would miss an escaped one. The link's
 /// text leaves out the signature, which `use_copies` wouldn't see there.
 priv fn escape_around_files(text: str) -> str {
-    let lower = std.text.ascii_lower_str(text)
+    let lower = searchable(text)
     let out = ""
     let from: u64 = 0
     while next_file(lower, from) is .Some(at) {
