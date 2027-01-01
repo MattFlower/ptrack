@@ -655,7 +655,7 @@ function markdown(text) {
 const plain = (text) => text.replace(/\\([!-\/:-@[-`{-~])/g, '$1')
 /**
  * Reads where a link leads, which starts at `at` in `text`: its address, its title and where the link ends. Returns null if it
- * doesn't lead to a website or an image. An import from Linear reads links by the same rules, in `url_end` and `ends_link`.
+ * doesn't lead to a website or an image. An import from Linear reads links by the same rules, in `url_end` and `link_end`.
  */
 function destination(text, at) {
   const start = at

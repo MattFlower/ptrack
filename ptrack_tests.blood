@@ -1594,6 +1594,110 @@ test "a Linear import keeps parentheses in the address that a link leads to" {
     }
 }
 
+test "a Linear import recognizes its files with a backslash in the host" {
+    // The page takes a backslash before punctuation out of where a link leads, so these lead to Linear.
+    let plain = "https://uploads.linear.app/w/shot"
+    let copies: Map<str, str> = Map.new()
+    copies.insert(plain.clone(), "42")
+    let none: Map<str, str> = Map.new()
+    for start in ["https://uploads\\.linear.app/", "https://uploads\\.linear\\.app\\/", "HTTPS://Uploads.linear\\.app:443/", "https://uploads.linear.app\\:443/"] {
+        for (text, copied, left) in [
+            ("[a](${start}w/shot?signature=abc)", "[a](/images/42)", "[a](${start}w/shot)"),
+            ("[a]( <${start}w/shot?signature=abc> 'b')", "[a]( </images/42> 'b')", "[a]( <${start}w/shot> 'b')"),
+            ("See ${start}w/shot?signature=abc.", "See /images/42.", "See ${start}w/shot."),
+            ("${start}w/shot. $plain", "/images/42. /images/42", "${start}w/shot. $plain"),
+        ] {
+            let files: Vec<str> = []
+            find_files(text, mut files)
+            assert files.len() == 1 && files[0] == plain
+            assert use_copies(text, copies) == copied
+            assert use_copies(text, none) == left
+        }
+    }
+    // Other hosts, and a file inside the address of one.
+    for text in ["https://uploads\\.linear.app.example.org/w/shot", "https://uploads\\.linear.app:444/w/shot", "https://uploads\\linear.app/w/shot", "https://uploads\\.linear.app", "https://example.org/?u=https://uploads\\.linear.app/w/shot", "https://uploads-linear.app/w/shot"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert files.is_empty()
+        assert use_copies(text, copies) == text
+    }
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.issues[0].description = .Some("![shot](https://uploads\\.linear\\.app/w/shot?signature=abc)")
+        data.comments = data.comments.slice(1, 2)
+        data.comments[0].body = "[plan](https://uploads\\.linear\\.app/w/plan?signature=abc)"
+        data.attachments = []
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.images == 1 && done.left.len() == 1 && done.left[0].starts_with("https://uploads.linear.app/w/plan: ")
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        assert get_issue("ENG-9")?.issue.description == "![shot](/images/$copy)"
+        assert sql"SELECT body FROM comments".scalar<str>()? == "[plan](https://uploads\\.linear\\.app/w/plan)"
+    }
+}
+
+test "a Linear import keeps brackets and quotes in the address that a link leads to" {
+    let copies: Map<str, str> = Map.new()
+    for name in ["a[b].png", "a]b[.png", "{a}.png", "a\"b\".png", "a`b.png", "a[(b)].png?c=[d]"] {
+        let url = "https://uploads.linear.app/w/$name"
+        let file = url[..url.find("?") ?? url.len()].clone()
+        copies.insert(file.clone(), "42")
+        for (text, copied) in [
+            ("[a]($url)", "[a](/images/42)"),
+            ("![a]( $url \"b\")", "![a]( /images/42 \"b\")"),
+            ("[a](<$url>)", "[a](</images/42>)"),
+            ("<$url>", "</images/42>"),
+        ] {
+            let files: Vec<str> = []
+            find_files(text, mut files)
+            assert files.len() == 1 && files[0] == file
+            assert use_copies(text, copies) == copied
+        }
+    }
+    // Parentheses can go as deep as on the page.
+    for (depth, file) in [(32u64, "https://uploads.linear.app/w/${"(".repeat(32)}a${")".repeat(32)}"), (33, "https://uploads.linear.app/w/")] {
+        let files: Vec<str> = []
+        find_files("[a](https://uploads.linear.app/w/${"(".repeat(depth)}a${")".repeat(depth)})", mut files)
+        assert files.len() == 1 && files[0] == file
+    }
+    // In a link's label, brackets need pairs.
+    let url = "https://uploads.linear.app/w/a[b].png"
+    assert use_copies("[$url]($url)", copies) == "[/images/42](/images/42)"
+    // In running text they still end the address, and where a link has no end.
+    for text in ["https://uploads.linear.app/w/a[b]", "{\"url\":\"https://uploads.linear.app/w/a\"}", "`https://uploads.linear.app/w/a`", "[https://uploads.linear.app/w/a]", "[https://uploads.linear.app/w/a[b](https://example.org)", "[https://uploads.linear.app/w/a]b](https://example.org)", "[a](https://uploads.linear.app/w/a[b] c)", "[a](https://uploads.linear.app/w/a{b", "<https://uploads.linear.app/w/a\"b c>"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert files == ["https://uploads.linear.app/w/a"]
+    }
+}
+
+test "a Linear import turns links to issues into identifiers also with a title or spaces" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = import_linear(read_linear()?, ["ENG"], false)?
+        let url = "https://linear.app/acme/issue/ENG-9/child"
+        for (text, now) in [
+            ("[the child]($url \"A title\").", "the child (ENG-9)."),
+            ("[the child]( $url )", "the child (ENG-9)"),
+            ("[the child](\n<$url>\n'A (title)')", "the child (ENG-9)"),
+            ("[ENG-9]($url (A title))", "ENG-9"),
+            ("[$url]($url \"A title\")", "ENG-9"),
+            ("[a \\[b\\]]( $url) [c](https://example.org)", "a \\[b\\] (ENG-9) [c](https://example.org)"),
+            ("[a [b]]($url \"A title\")", "a [b] (ENG-9)"),
+            // No links, or to an issue that isn't here.
+            ("a]( $url)", "a]( ENG-9)"),
+            ("[a]($url \"A title", "[a](ENG-9 \"A title"),
+            ("[a]($url \"A\" title)", "[a](ENG-9 \"A\" title)"),
+            // What only looks like a title stays.
+            ("\\[a]($url \"A title\")", "\\[a](ENG-9 \"A title\")"),
+            ("[a]($url \"A\n# Heading\")", "[a](ENG-9 \"A\n# Heading\")"),
+            ("[a](https://linear.app/acme/issue/ENG-404/gone \"A title\")", "[a](https://linear.app/acme/issue/ENG-404/gone \"A title\")"),
+        ] { assert use_identifiers_in(text)? == now }
+    }
+}
+
 test "a Linear import keeps people apart whose names look the same" {
     let long = "a".repeat(MAX_NAME)
     let users = [
