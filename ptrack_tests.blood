@@ -1244,6 +1244,20 @@ test "a Linear import finds a file in a table whatever the cell before it says" 
             }
         }
     }
+    // The line of dashes below its header makes a table too, whose rows don't need a `|` at the start. In
+    // a list, the header can come right after the bullet.
+    for before in ["Ready?", "Ready now?", "https://example.org/a", "See https://example.org/a?b=c", "https://example.org/?u=$shot"] {
+        for (start, end) in [
+            ("a|b\n-|-\n", ""), ("a|b\n-|-\nc\nd|e\n", "\nf|g"), ("a | b\r\n:-: | --:\r\n", "\r\n"), ("> a|b\n> |:--|---|\n> ", ""), ("Text\n", "\n-|-"), ("> ", "\n> -|-"),
+            ("- ", "\n  -|-"), ("- |", "|\n  |-|-|"), ("* > |", "|\n  > |-|-|"), ("1. |", "|\n   | --- | --- |\n   |c|d|"),
+        ] {
+            let text = "$start$before|$signed|$shot?signature=abc$end"
+            let files: Vec<str> = []
+            find_files(text, mut files)
+            assert std.text.join(files, " ") == "$plan $shot"
+            assert use_copies(text, copies) == "$start$before|$plan|/images/42$end"
+        }
+    }
     // A file inside another address in its own cell is still part of that one.
     for text in ["|Ready?|https://example.org/?u=$signed|", "|$shot/|/search?u=$signed|", "|a|//example.org/$signed|"] {
         let files: Vec<str> = []
@@ -1252,7 +1266,12 @@ test "a Linear import finds a file in a table whatever the cell before it says" 
         assert use_copies(text, copies) == text
     }
     // Any other line can have a `|` in an address, also next to a table.
-    for text in ["https://example.org/view?label=a|b&target=$signed", "|a|b|\nhttps://example.org/view?label=a|b&target=$signed\n|a|b|", "See |https://example.org/view?label=a|b&target=$signed"] {
+    for text in ["https://example.org/view?label=a|b&target=$signed", "|a|b|\nhttps://example.org/view?label=a|b&target=$signed\n|a|b|", "See |https://example.org/view?label=a|b&target=$signed",
+        // An empty line ends a table, and these lines aren't the one below a header.
+        "a|b\n-|-\n\nhttps://example.org/view?label=a|b&target=$signed", "> a|b\n> -|-\n>\n> https://example.org/view?label=a|b&target=$signed", "-|-\nhttps://example.org/view?label=a|b&target=$signed",
+        "https://example.org/view?label=a|b&target=$signed\n---", "https://example.org/view?label=a|b&target=$signed\n\n-|-", "https://example.org/view?label=a|b&target=$signed\n- |\n  a", "https://example.org/view?label=a|b&target=$signed\n-||-", "https://example.org/view?label=a|b&target=$signed\n-|a",
+        "https://example.org/view?label=a|b&target=$signed\n---:---|---", "https://example.org/view?label=a|b&target=$signed\n---|--->---", "https://example.org/view?label=a|b&target=$signed\n---|::", "https://example.org/view?label=a|b&target=$signed\n:|---",
+    ] {
         let files: Vec<str> = []
         find_files(text, mut files)
         assert files.is_empty()

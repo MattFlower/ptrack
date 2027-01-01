@@ -542,16 +542,41 @@ priv fn has_short_address(text: str) -> bool {
     false
 }
 
+/// Whether `line` is the one below the header of a table in Markdown, such as `--|:-:`, also in a quote.
+/// One with a single column doesn't count, because it has no cell before another.
+priv fn is_divider(line: str) -> bool {
+    let start: u64 = 0
+    while start < line.len() && (line.byte(start) == '>' || line.byte(start) == ' ' || line.byte(start) == '\t') { start += 1 }
+    let cells = line[start..].trim().split("|")
+    let columns: u64 = 0
+    for i in 0..cells.len() {
+        let cell = cells[i].trim()
+        // The `|` at the start and the end of a row can be left out.
+        if cell.is_empty() && (i == 0 || i == cells.len() - 1) { continue }
+        // Only dashes, with a colon at either end.
+        let from: u64 = if cell.starts_with(":") { 1 } else { 0 }
+        let to = if cell.len() > from && cell.ends_with(":") { cell.len() - 1 } else { cell.len() }
+        let dashes = cell[from..to].clone()
+        if dashes.is_empty() || !dashes.replace("-", "").is_empty() { return false }
+        columns += 1
+    }
+    columns > 1
+}
+
 /// `text` as `next_file` reads it, with every byte in the same place. It is in lower case, because
 /// capitals make no difference in the start of a file's address. In a row of a table in Markdown, each
 /// `|` is a line break, because it ends a cell and the address in it.
 ///
-/// A row is a line that starts with a `|`, also in a quote. In any other line, a `|` can be in an address
-/// of another site.
+/// A row is a line that starts with a `|`, also in a quote, or one from a table's header to the next empty
+/// line. In any other line, a `|` can be in an address of another site.
 priv fn searchable(text: str) -> str {
     let lines = std.text.ascii_lower_str(text).split("\n")
+    let table = false
     for i in 0..lines.len() {
-        if lines[i].replace(">", "").trim().starts_with("|") { lines[i] = lines[i].replace("|", "\n") }
+        let line = lines[i].replace(">", "").trim().clone()
+        if line.is_empty() { table = false }
+        else if i + 1 < lines.len() && is_divider(lines[i + 1]) { table = true }
+        if table || line.starts_with("|") { lines[i] = lines[i].replace("|", "\n") }
     }
     std.text.join(lines, "\n")
 }
