@@ -639,7 +639,7 @@ priv fn clean_bidi_in_db() needs { sql.Db } fails { sql.Error } {
                 // so the link isn't lost and no attachment exceeds the API limit.
                 let address = link_address(clean_url)
                 let about = if subtitle is .Some(s) { " — ${escape_markdown(s)}" } else { "" }
-                let line = "- [${tidy(title, 200, address).replace("[", "(").replace("]", ")")}](${address})$about"
+                let line = "- [${link_text(title, address)}](${address})$about"
                 let desc = sql"SELECT description FROM issues WHERE id = $issue".scalar<str>()?
                 let joined = if desc.trim().is_empty() { line } else { "${trim_end_space(desc)}\n\n$line" }
                 let _ = sql"UPDATE issues SET description = $joined, updated_at = ${sql.frag(NOW)} WHERE id = $issue".exec()?

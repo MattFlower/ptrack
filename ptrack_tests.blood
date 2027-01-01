@@ -615,6 +615,43 @@ test "a first Linear import copies and lists the files that are attached to an i
     }
 }
 
+test "a link to a file at Linear without a title goes by the file's name" {
+    let folder = "https://uploads.linear.app/w/${"a".repeat(200)}"
+    assert link_text(" \n", "$folder/plan.pdf?signature=abc") == "plan.pdf"
+    assert link_text("", "$folder/${"b".repeat(300)}") == "b".repeat(200)
+    assert link_text("", "HTTPS://Uploads.Linear.App/w/plan") == "plan"
+    assert link_text("", "$folder/plan.pdf#page/2") == "plan.pdf"
+    assert link_text("", "$folder/") == "File"
+    // The address says no more as a title, whole or cut off, and however it is written.
+    assert link_text("\n$folder/a (b).pdf", "$folder/a%20%28b%29.pdf?signature=abc") == "a%20%28b%29.pdf"
+    assert link_text(folder[..150], "$folder/plan.pdf") == "plan.pdf"
+    // Other titles stay, and so does the address of another site.
+    assert link_text("[Plan] B", "$folder/plan.pdf") == "(Plan) B"
+    assert link_text("https://uploads.linear.app/w/other", "$folder/plan.pdf") == "https://uploads.linear.app/w/other"
+    assert link_text("", "https://example.org/a") == "https://example.org/a"
+}
+
+test "a Linear import looks for no cut-off address when a file has no title" {
+    let folder = "https://uploads.linear.app/w/${"a".repeat(200)}"
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        data.attachments = [
+            LinearAttachment { title: "", url: "$folder/plan.pdf", issue: LinearRef { id: "i1" } },
+            LinearAttachment { title: "$folder/draft.pdf", url: "$folder/draft.pdf", issue: LinearRef { id: "i1" } },
+        ]
+        // The second run reads the description that the first one made.
+        for issues in [2u64, 0] {
+            let done = import_linear(data, ["ENG"], false)?
+            assert done.issues == issues && done.images == 0 && done.left.len() == 2
+            assert done.left[0].starts_with("$folder/plan.pdf: ") && done.left[1].starts_with("$folder/draft.pdf: ")
+        }
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [plan.pdf]($folder/plan.pdf)\n- [draft.pdf]($folder/draft.pdf)"
+    }
+}
+
 test "a Linear import leaves out a parent that would close a loop" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?
@@ -777,7 +814,7 @@ test "a Linear import keeps the whole address in a link in a description" {
         ]
         let _ = import_linear(data, ["ENG"], false)?
         let top = get_issue("ENG-7")?
-        assert top.issue.description.ends_with("**Links from Linear**\n\n- [File](https://uploads.linear.app/w/a%29%20b)\n- [https://uploads.linear.app/w/%28c%29](https://uploads.linear.app/w/%28c%29)\n- [Long]($long%29)\n- [Elsewhere](file:a (b))")
+        assert top.issue.description.ends_with("**Links from Linear**\n\n- [File](https://uploads.linear.app/w/a%29%20b)\n- [%28c%29](https://uploads.linear.app/w/%28c%29)\n- [Long]($long%29)\n- [Elsewhere](file:a (b))")
         // Attachments don't need it.
         assert top.attachments.len() == 1 && top.attachments[0].url == "https://example.org/a) b"
 
@@ -967,7 +1004,7 @@ test "a Linear import keeps punctuation that ends the address in a link" {
         let done = import_linear(data, ["ENG"], false)?
         assert done.images == 1 && done.left.len() == 1 && done.left[0].starts_with("https://uploads.linear.app/w/shot_: ")
         let copy = sql"SELECT id FROM images".scalar<str>()?
-        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Last](/images/$copy)\n- [/images/$copy](/images/$copy)\n- [Other](https://uploads.linear.app/w/shot_)"
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Last](/images/$copy)\n- [last_](/images/$copy)\n- [Other](https://uploads.linear.app/w/shot_)"
 
         // Links to issues become identifiers whole, too.
         assert use_identifiers_in("[the child](https://linear.app/acme/issue/ENG-9/child_) <https://linear.app/acme/issue/ENG-9/child!> https://linear.app/acme/issue/ENG-9/child.")? == "the child (ENG-9) ENG-9 ENG-9."
