@@ -1387,6 +1387,64 @@ test "a Linear import takes out a signature after a parenthesis in running text"
     assert use_copies(escape_around_files("At $file(1).pdf?signature=abc."), copies) == "At [${escape_markdown("$file(1).pdf")}](<$file(1).pdf>)\\."
 }
 
+test "a Linear import takes out a signature after a bracket or backslash in running text" {
+    let (file, shot) = ("https://uploads.linear.app/w/a", "https://uploads.linear.app/w/shot")
+    let copies: Map<str, str> = Map.new()
+    copies.insert(shot.clone(), "42")
+    copies.insert("$shot[1][2].png", "43")
+    copies.insert("${shot}_b.png", "44")
+    for (text, found, expected) in [
+        // In the path, these say which file it is.
+        ("See $file[1]{2}(3).pdf?signature=abc, and [more].", "$file[1]{2}(3).pdf", "See $file[1]{2}(3).pdf, and [more]."),
+        ("$shot[1][2].png?signature=abc $file[1](2).pdf?signature=abc", "$shot[1][2].png $file[1](2).pdf", "/images/43 $file[1](2).pdf"),
+        ("$file\\.pdf\\?signature\\=abc. $shot\\_b.png?b=c&signature=abc", "$file.pdf ${shot}_b.png", "$file\\.pdf. /images/44"),
+        ("$file\\_v\\(2\\)\\[3\\].pdf?b=c\\&signature=a\\.b\\&d=e $file\\\\?signature=abc", "${file}_v(2)[3].pdf $file\\", "$file\\_v\\(2\\)\\[3\\].pdf?b=c\\&d=e $file\\\\"),
+        // In the query too, and more than once.
+        ("$shot?b=[c]&signature=abc $file?b={c}&signature=abc&d=e $file[1]?signature=abc&b=[c]&signature=def", "$shot $file $file[1]", "/images/42 $file?b={c}&d=e $file[1]?b=[c]"),
+        ("_$file[1]?signature=abc_ **$file[1]?%73ignature=abc** $file[1]?signature=abc,$file[2]?signature=abc", "$file[1]", "_$file[1]_ **$file[1]** $file[1],$file[2]"),
+        // What is around the address isn't in it.
+        ("[$file[1].pdf?signature=abc] {$file?signature=abc} [See $file[1].pdf?signature=abc](/b?signature=abc)", "$file[1].pdf $file", "[$file[1].pdf] {$file} [See $file[1].pdf](/b?signature=abc)"),
+        // Any character can come after the address, or be in the name.
+        ("[a]($shot)、これ ($shot)—é $file(é)、[日本]\\_é.pdf?signature=abc", "$shot $file(é)、[日本]_é.pdf", "[a](/images/42)、これ (/images/42)—é $file(é)、[日本]\\_é.pdf"),
+        // Without a signature, the first one ends it.
+        ("$shot[1] $shot{1}?b=c $shot\\_b.png?b=c", shot.clone(), "/images/42[1] /images/42{1}?b=c /images/42\\_b.png?b=c"),
+    ] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert std.text.join(files, " ") == found
+        assert use_copies(text, copies) == expected
+    }
+    // These signatures are of something else, or not in a query.
+    for text in [
+        "[See $file](b?signature=abc)", "($file)[b](c?signature=abc)", "$file[b](c?signature=abc)", "$file(1)[b](c?signature=abc)", "[a]($file)[b](c?signature=abc)", "$file[b](https://example.org/a?signature=abc)",
+        "[See $file][b?signature=abc]", "[$file][b?signature=abc]", "$file[b][c?signature=abc]", "[See $file]/b?signature=abc", "{$file}/b?signature=abc",
+        "$file[1]&signature=abc", "$file[1]?b=c?signature=abc", "$file[1]#b?signature=abc", "$file[1]?signatures=abc", "$file[1] ?signature=abc", "$file[1]\u{3000}?signature=abc", "$file[1]|?signature=abc", "$file\\|?signature=abc",
+        "$file\\n?signature=abc", "$file[", "$file\\",
+    ] { assert use_copies(text, copies) == text }
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        let to = data.attachments[0].issue.clone()
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        data.attachments = [
+            LinearAttachment { title: "See $file\\.pdf?signature=abc", url: file.clone(), subtitle: .Some("At $file[1].pdf?signature=abc."), issue: to.clone() },
+            LinearAttachment { title: "$file[1]?signature=abc", url: "https://example.org/a", subtitle: .Some("$file\\_b?signature=abc"), issue: to },
+        ]
+        let _ = import_linear(data, ["ENG"], false)?
+        let top = get_issue("ENG-7")?
+        assert top.issue.description == "**Links from Linear**\n\n- [See $file\\\\.pdf]($file) — At [${escape_markdown("$file[1].pdf")}](<$file[1].pdf>)\\."
+        assert top.attachments[0].title == "$file[1]" && top.attachments[0].subtitle == .Some("$file\\_b")
+
+        // A later run does the same for what an older version of ptrack imported.
+        let label = escape_markdown(file)
+        run_in(sql"UPDATE issues SET description = ${"[$label](<$file>)\\[1\\]\\.pdf\\?signature\\=abc\\."} WHERE description <> ''")?
+        let _ = import_linear(data, ["ENG"], false)?
+        assert get_issue("ENG-7")?.issue.description == "[$label](<$file>)\\[1\\]\\.pdf\\."
+    }
+}
+
 test "a Linear import keeps the text after the signature of a file that it copies" {
     let (file, shot) = ("https://uploads.linear.app/w/a", "https://uploads.linear.app/w/shot")
     let copies: Map<str, str> = Map.new()
@@ -1466,6 +1524,11 @@ test "a Linear import takes out a signature that an older version split from its
         (file.clone(), "\\?signature\\=abc\\&b=c, and more", "$file\\?b=c", ", and more"),
         (file.clone(), "\\?%73ignature=abc_. More", file.clone(), ". More"),
         ("$file?b=c", "\\&signature=abc é", "$file?b=c", " é"),
+        // A bracket or another backslash can come before it. In the file's name, that stays text.
+        (file.clone(), "(final)[1]?signature=abc, and more", file.clone(), "(final)[1], and more"),
+        (file.clone(), "\\_b\\?signature\\=abc\\&c=d", file.clone(), "\\_b\\?c=d"),
+        (image.clone(), "{1}?signature=abc more", image.clone(), "{1} more"),
+        ("$file?b=c", "[d]\\&signature=abc more", "$file?b=c[d]", " more"),
         // A copy needs no query.
         (image.clone(), "\\?b=c\\&signature=abc more", image.clone(), " more"),
         // It has no query either, so that can start with a `&`.

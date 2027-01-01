@@ -462,19 +462,38 @@ priv fn signature_after(text: str, from: u64, query: bool) -> u64 {
     let slash = false
     let open: u64 = 0
     let closed = false
+    let square: u64 = 0
+    let curly: u64 = 0
+    // How many parentheses were open before one right after a `]`, where a link leads in Markdown.
+    let link: Option<u64> = .None
     let at = from
     while at < text.len() {
         let escaped = text.byte(at) == '\\' && at + 1 < text.len() && is_punctuation(text.byte(at + 1))
         let mark = if escaped { at + 1 } else { at }
         let c = text.byte(mark)
         // After two slashes or another `?`, the signature can be another address's, as in `(one),https://two`
-        // or `(one?a=b),/two?c=d`. The same goes for a `/` after a parenthesis that closes nothing, because
-        // a file's name is the last part of its path.
+        // or `(one?a=b),/two?c=d`. The same goes for a `/` after a bracket that closes nothing, because a
+        // file's name is the last part of its path.
         if c == '|' || c == '#' || (c == '/' && (slash || (closed && !asked))) || (c == '?' && asked) { break }
-        if (c != '(' && c != ')' && ends_url(c)) || (c >= 192 && is_gap(std.text.decode_char(text, mark).c)) { break }
+        // So can one in a link that comes right after the address, or that has the address in its label.
+        if c == '?' && (link.is_some() || square > 0) { break }
+        let next = if at + 1 < text.len() { text.byte(at + 1) } else { ' ' }
+        if square == 0 && text.byte(at) == ']' && (next == '(' || next == '[') { break }
+        let bracket = c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+        if (!bracket && ends_url(c) && !(escaped && c == '\\')) || (c >= 192 && is_gap(std.text.decode_char(text, mark).c)) { break }
         slash = c == '/'
-        if c == '(' { open += 1 }
-        if c == ')' { if open > 0 { open -= 1 } else { closed = true } }
+        if c == '(' {
+            if link is .None && !escaped && at > from && text.byte(at - 1) == ']' { link = .Some(open) }
+            open += 1
+        }
+        if c == ')' {
+            if open > 0 { open -= 1 } else { closed = true }
+            if link is .Some(before) && open <= before { link = .None }
+        }
+        if c == '[' && !escaped { square += 1 }
+        if c == ']' && !escaped { if square > 0 { square -= 1 } else { closed = true } }
+        if c == '{' { curly += 1 }
+        if c == '}' { if curly > 0 { curly -= 1 } else { closed = true } }
         if c == (if asked { '&' } else { '?' }) {
             asked = true
             field = .Some(mark)
@@ -489,12 +508,12 @@ priv fn signature_after(text: str, from: u64, query: bool) -> u64 {
 }
 
 /// Where the address that starts at `at` in `text` ends. In running text, that is at a `|` too, which
-/// ends the cell in a table in Markdown. It is also at a parenthesis, unless the address is a file's and has
-/// a signature after that, which would otherwise be left in the text.
+/// ends the cell in a table in Markdown. It is also at a bracket or parenthesis, unless the address is a
+/// file's and has a signature after that, which would otherwise be left in the text.
 ///
 /// Markdown allows a backslash before any punctuation, and a shell puts one before a `?`, `&` or `=`. In
-/// running text, one only belongs to the address from the `?` on, or text after a file's address would
-/// make it another file's.
+/// running text, one only belongs to the address from the `?` on or before such a signature, or text after a
+/// file's address would make it another file's.
 priv fn url_end(text: str, at: u64) -> u64 {
     let before = text[..at]
     // A whole address can have a `|`, quotes and brackets in it. Between angle brackets that is all.
@@ -506,7 +525,7 @@ priv fn url_end(text: str, at: u64) -> u64 {
     let open: u64 = 0
     let square: u64 = 0
     let query = false
-    // Up to here, a parenthesis is part of the address in running text too.
+    // Up to here, a bracket or backslash is part of the address in running text too.
     let signed: u64 = 0
     let path = files_path(text, at)
     let end = path ?? at
@@ -517,7 +536,7 @@ priv fn url_end(text: str, at: u64) -> u64 {
             let next = text.byte(end + 1)
             if next == '?' { query = true }
             if !query || next == '|' || ends_url(next) {
-                if path is .Some(_) && signed == 0 && (next == '(' || next == ')') { signed = signature_after(text, end, query) }
+                if path is .Some(_) && signed == 0 { signed = signature_after(text, end, query) }
                 // The page ends a link at any `>`.
                 if (!(any || pairs) && end >= signed) || next == '<' || next == '>' { break }
                 if first is .None && end >= signed { first = .Some(end) }
@@ -526,7 +545,7 @@ priv fn url_end(text: str, at: u64) -> u64 {
             continue
         }
         if c == '|' || ends_url(c) {
-            if path is .Some(_) && signed == 0 && (c == '(' || c == ')') { signed = signature_after(text, end, query) }
+            if path is .Some(_) && signed == 0 { signed = signature_after(text, end, query) }
             if (!(any || pairs) && end >= signed) || c <= ' ' || c == '<' || c == '>' || c == '\\' { break }
             if pairs && ((c == ')' && open == 0) || (label && c == ']' && square == 0)) { break }
             // The page has this limit too. It keeps a text full of them from taking long to read.
@@ -815,8 +834,8 @@ priv fn escaped_end(text: str, from: u64) -> u64 {
 }
 
 /// `text`, a description, without the signatures that an older version of ptrack split from a file's
-/// address in an attachment's subtitle. It ended the address at a backslash, so `escape_around_files`
-/// made a link of the part before that and wrote the signature as text after it.
+/// address in an attachment's subtitle. It ended the address at a backslash or bracket, so
+/// `escape_around_files` made a link of the part before that and wrote the signature as text after it.
 priv fn without_split_signatures(text: str) -> str {
     let start = "[${escape_markdown(LINEAR_FILES)}"
     let out = ""
@@ -839,12 +858,16 @@ priv fn without_split_signatures(text: str) -> str {
         // A copy has lost the start of the query, which a `&` goes on with.
         if copied && rest.starts_with("\\&") { file.push("?") }
         let whole = "${if copied { file } else { url }}$rest"
+        let linked = whole.len() - rest.len()
         let (clean, length) = without_signature(whole[..signed_end(whole, 0, url_end(whole, 0))].clone(), false)
         let same = copied || (files_prefix(std.text.ascii_lower_str(url)) is .Some(_) && file_address(url) == file)
-        // Without a backslash, what follows is other text. `use_copies` takes out a signature that is all in
-        // the link.
-        if same && rest.starts_with("\\") && clean.len() < length && (copied || length > url.len()) {
-            out.push("${text[from..target]}${if copied { url } else { clean }}>)${escape_markdown(whole[length..])}")
+        // Without a backslash or bracket, what follows is other text. `use_copies` takes out a signature that
+        // is all in the link.
+        if same && !rest.is_empty() && ends_url(rest.byte(0)) && clean.len() < length && length > linked {
+            // The rest of the file's name stays text, as it was. The rest of its query goes into the link.
+            let named = escape_start(whole, whole.find("?") ?? whole.len()) > linked
+            let left = if named { "${clean[linked..]}${whole[length..]}" } else { whole[length..].clone() }
+            out.push("${text[from..target]}${if copied || named { url } else { clean }}>)${escape_markdown(left)}")
         }
         else { out.push(text[from..end]) }
         from = end
