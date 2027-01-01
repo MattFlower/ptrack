@@ -714,7 +714,7 @@ test "a link that a Linear import adds to a description has the attachment's sub
     // The signature isn't repeated in the link's text.
     assert escape_around_files("HTTPS://Uploads.Linear.App/w/a?signature=abc") == "[$label](<HTTPS://Uploads.Linear.App/w/a?signature=abc>)"
     // The same files are found as in the subtitle itself, so none inside another address.
-    for text in ["https://example.org/view?target=$file", "$file $file/b, $file/c", "[a]($file/b_(c)) <$file/d)e>", "$file/f\u{3000}g", "`$file/h`,`$file/i`"] {
+    for text in ["https://example.org/view?target=$file", "//example.org/preview/$file", "$file $file/b, $file/c", "[a]($file/b_(c)) <$file/d)e>", "$file/f\u{3000}g", "`$file/h`,`$file/i`"] {
         let (files, found): (Vec<str>, Vec<str>) = ([], [])
         find_files(text, mut files)
         find_files(escape_around_files(text), mut found)
@@ -1041,6 +1041,35 @@ test "a Linear import recognizes its files whatever the capitals before the path
     }
 }
 
+test "a Linear import leaves a file's address inside one that starts with // alone" {
+    let file = "https://uploads.linear.app/w/shot"
+    let copies: Map<str, str> = Map.new()
+    copies.insert(file.clone(), "42")
+    for outer in [
+        "//example.org/preview/", "//Example.org:8080/a#", "//example.org#", "//localhost/a/", "//localhost:3000/a/", "//preview:3000/a/",
+        "//[::1]/a/", "//[::1]:3000/a/", "//me@example.org/a/", "//build+bot@example.org/a/", "//münchen.example/a/", "'//example.org/a/", "src=//example.org/a/", "**//example.org/a/",
+        // Also in a comment in code.
+        "////example.org/a/", "//see//example.org/a/",
+    ] {
+        for text in ["$outer$file", "[a]($outer$file)", "<$outer$file>", "See $outer$file,$file."] {
+            let files: Vec<str> = []
+            find_files(text, mut files)
+            assert files.is_empty()
+            assert use_copies(text, copies) == text
+        }
+    }
+    // What comes before these is a comment in code, other text or a name in Markdown.
+    for before in [
+        "//", "///", "// ", "//see:", "//TODO:", "//before/after:", "//src/main.js:", "//note:a/b:", "//img.src='", "//img.src=a/b+'", "//example.org:", "//example.org ",
+        "a//b/", "[//example.org/a]:", "[//example.org/a](", "|//example.org/a|", "|//example.org/a|Shot:",
+    ] {
+        let files: Vec<str> = []
+        find_files("$before$file", mut files)
+        assert files == [file.clone()]
+        assert use_copies("$before$file", copies) == "$before/images/42"
+    }
+}
+
 test "a Linear import takes the signature out of the address of a file that it doesn't copy" {
     let copies: Map<str, str> = Map.new()
     copies.insert("https://uploads.linear.app/w/shot", "42")
@@ -1071,6 +1100,8 @@ test "a Linear import takes the signature out of the address of a file that it d
         // An `_` at the end is the signature's, and a full stop is only in a link.
         ("See ${signed}_, ${signed}__. [Report](${signed}_.)", "See $file, $file. [Report]($file)"),
         ("See ${file}_.", "See ${file}_."),
+        // An address in the cell before it in a table is another one.
+        ("|//example.org/a|$signed|", "|//example.org/a|$file|"),
         // Other sites' addresses stay whole, also with a file's address in them.
         ("https://example.org/a?signature=abc https://example.org/?u=$signed", "https://example.org/a?signature=abc https://example.org/?u=$signed"),
     ] { assert use_copies(text, copies) == expected }

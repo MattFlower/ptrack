@@ -415,6 +415,34 @@ priv fn url_end(text: str, at: u64) -> u64 {
     end
 }
 
+/// Whether a host in an address can have this byte, with a port or a user's name too.
+priv fn in_host(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':' || c == '@' || c == '+' || c == '%' || c == '[' || c == ']' || c >= 128
+}
+
+/// Whether `text` has an address in it that starts with `//` and a host, and goes on after that. A
+/// comment in code can have a word there, as in `//before/after`, so a host has a dot, a port or the
+/// brackets of an IPv6 address, or is `localhost`.
+priv fn has_short_address(text: str) -> bool {
+    // In a table in Markdown, a `|` ends the cell and the address in it.
+    let from = text.len()
+    while from > 0 && text.byte(from - 1) != '|' { from -= 1 }
+    while (try text.find_from("//", from)).ok() is .Some(at) {
+        let end = at + 2
+        while end < text.len() && in_host(text.byte(end)) { end += 1 }
+        if end < text.len() && (text.byte(end) == '/' || text.byte(end) == '#') {
+            let host = text[at + 2..end]
+            if host == "localhost" || host.contains(".") || host.starts_with("[") { return true }
+            if (try host.find(":")).ok() is .Some(colon) {
+                let port: Option<u64> = try std.num.parse_u64(host[colon + 1..])
+                if port.is_some() { return true }
+            }
+        }
+        from = at + 1
+    }
+    false
+}
+
 /// Where the next file stored by Linear starts in `text`. Capitals make no difference in the start of
 /// its address. `lower` is `text` in lower case, which has every byte in the same place.
 ///
@@ -437,7 +465,8 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         let reference = before.ends_with("]:") && (before.starts_with("[") || !before.contains("/"))
         let query = false
         if (try before.find("?")).ok() is .Some(q) && !reference { query = before[..q].contains("/") || !before[q + 1..].starts_with("=") }
-        if !joined && !before.contains("://") && !query { return .Some(at) }
+        let short = !reference && has_short_address(before)
+        if !joined && !before.contains("://") && !query && !short { return .Some(at) }
         next = search
     }
     .None
