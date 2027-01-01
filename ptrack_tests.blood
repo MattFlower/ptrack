@@ -1250,7 +1250,7 @@ test "a Linear import finds a file in a table whatever the cell before it says" 
     // a list, the header can come right after the bullet.
     for before in ["Ready?", "Ready now?", "https://example.org/a", "See https://example.org/a?b=c", "https://example.org/?u=$shot"] {
         for (start, end) in [
-            ("a|b\n-|-\n", ""), ("a|b\n-|-\nc\nd|e\n", "\nf|g"), ("a | b\r\n:-: | --:\r\n", "\r\n"), ("> a|b\n> |:--|---|\n> ", ""), ("Text\n", "\n-|-"), ("> ", "\n> -|-"),
+            ("a|b\n-|-\n", ""), ("a|b\n-|-\nc\nd|e\n", "\nf|g"), ("a | b\r\n:-: | --:\r\n", "\r\n"), ("a|b\r-|-\r", "\rc|d"), ("> a|b\n> |:--|---|\n> ", ""), ("Text\n", "\n-|-"), ("> ", "\n> -|-"),
             ("- ", "\n  -|-"), ("- |", "|\n  |-|-|"), ("* > |", "|\n  > |-|-|"), ("1. |", "|\n   | --- | --- |\n   |c|d|"),
         ] {
             let text = "$start$before|$signed|$shot?signature=abc$end"
@@ -1268,16 +1268,61 @@ test "a Linear import finds a file in a table whatever the cell before it says" 
         assert use_copies(text, copies) == text
     }
     // Any other line can have a `|` in an address, also next to a table.
-    for text in ["https://example.org/view?label=a|b&target=$signed", "|a|b|\nhttps://example.org/view?label=a|b&target=$signed\n|a|b|", "See |https://example.org/view?label=a|b&target=$signed",
+    let other = "https://example.org/view?u=a|$signed"
+    for text in [
+        other.clone(), "|a|b|\n$other\n|a|b|", "See |$other",
         // An empty line ends a table, and these lines aren't the one below a header.
-        "a|b\n-|-\n\nhttps://example.org/view?label=a|b&target=$signed", "> a|b\n> -|-\n>\n> https://example.org/view?label=a|b&target=$signed", "-|-\nhttps://example.org/view?label=a|b&target=$signed",
-        "https://example.org/view?label=a|b&target=$signed\n---", "https://example.org/view?label=a|b&target=$signed\n\n-|-", "https://example.org/view?label=a|b&target=$signed\n- |\n  a", "https://example.org/view?label=a|b&target=$signed\n-||-", "https://example.org/view?label=a|b&target=$signed\n-|a",
-        "https://example.org/view?label=a|b&target=$signed\n---:---|---", "https://example.org/view?label=a|b&target=$signed\n---|--->---", "https://example.org/view?label=a|b&target=$signed\n---|::", "https://example.org/view?label=a|b&target=$signed\n:|---",
+        "a|b\n-|-\n\n$other", "a|b\r\n-|-\r\n\r\n$other", "a|b\r-|-\r\r$other", "> a|b\n> -|-\n>\n> $other", "-|-\n$other",
+        "$other\n---", "$other\n\n-|-", "$other\n- |\n  a", "$other\n-||-", "$other\n-|a", "$other\n---:---|---", "$other\n---|--->---", "$other\n---|::", "$other\n:|---",
     ] {
         let files: Vec<str> = []
         find_files(text, mut files)
         assert files.is_empty()
         assert use_copies(text, copies) == text
+    }
+}
+
+test "a Linear import keeps a `|` in the query of another site's address, also in a table" {
+    let (shot, signed) = ("https://uploads.linear.app/w/shot", "https://uploads.linear.app/w/plan?signature=def")
+    let copies: Map<str, str> = Map.new()
+    copies.insert(shot.clone(), "42")
+    // The query goes on after it with another field.
+    for before in [
+        "https://example.org/view?label=a|b&target=", "https://example.org/?q=a|b|c&d=e&u=", "https://example.org/?q=(a|b)&u=", "https://example.org/?a[]=b|c&d[]=", "https://example.org/?q=é|ü&u=",
+        "https://example.org/#/view?label=a|b&target=", "//example.org/?a=b|c&u=", "/search?q=a|b&u=", "[a](https://example.org/?q=a|b&u=",
+    ] {
+        for file in [shot.clone(), signed.clone()] {
+            let outer = "$before$file"
+            for text in [
+                "|$outer|", "|Ready?|$outer|b|", "a|b\n-|-\n$outer|c",
+                // These only look like a row: right below a table, in code, and above a line with more columns.
+                "a|b\n-|-\nc|d\n- See $outer", "a|b\n-|-\n# $outer", "```\n| $outer\n```", "```\na|b\n-|-\n$outer\n```", "$outer\n-|-|-",
+            ] {
+                let files: Vec<str> = []
+                find_files(text, mut files)
+                assert files.is_empty()
+                assert use_copies(text, copies) == text
+            }
+            // The next cell can still have a file.
+            assert use_copies("|$outer|$shot?signature=abc|Ready?|$shot|", copies) == "|$outer|/images/42|Ready?|/images/42|"
+        }
+    }
+    // Any other one ends the cell, wherever the row is.
+    for before in ["https://example.org/?a=b|", "https://example.org/?a=b|c=", "https://example.org/?a=b|R&D:", "https://example.org/?a=b |c&d=", "https://example.org/a|b&c=", "Ready?|b&c=", "$shot?signature=abc|b&c=", "https://example.org/?a=b|c|https://example.org/?d=e&f=g|",
+        // Neither a part of a field's name before it, nor anything after a `#`, is another field. And a slash doesn't make an address of a question.
+        "https://example.org/?a=b|c&d|e=", "https://example.org/?q=a#section|R&D=", "https://example.org/?q=a|b#c&d=", "https://example.org/?q=a&#section|R&D=", "https://example.org/?q=a|b&#c&d=", "https://example.org/?q=a|caf&#233;=", "Yes/no?|R&D=", "**Yes/no?**|R&D=",
+    ] {
+        for (start, end) in [("|", "|"), ("```\n|", "|\n```"), ("a|b\n-|-\n- ", "")] {
+            let files: Vec<str> = []
+            find_files("$start$before$signed$end", mut files)
+            assert files.contains("https://uploads.linear.app/w/plan")
+            assert !use_copies("$start$before$signed$end", copies).contains("signature")
+        }
+    }
+    // However a row repeats, reading it stays quick.
+    for part in ["/?|", "/?a|b&c=", "|", "?a&"] {
+        let row = "|${part.repeat(50000)}"
+        assert searchable(row).len() == row.len()
     }
 }
 
