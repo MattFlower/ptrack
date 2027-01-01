@@ -2520,6 +2520,8 @@ function gate(logins) {
     e.preventDefault()
     // A password manager can submit what is hidden.
     if (unsure) return
+    // Somebody signed in since the last check, so what is in here can be somebody else's.
+    if (lastSignIn() !== madeAfter) { checkGate(); return }
     button.disabled = signingIn = true
     try { await api('POST', 'session', { name: name.value, password: password.value }); tabs.postMessage('signed in'); location.reload() } catch (e) {
       signingIn = false
@@ -2794,9 +2796,12 @@ async function check() {
  */
 async function checkGate() {
   const before = turned
+  // The browser knows this without ptrack, so what was typed goes even if that can't be reached. The page loads again
+  // once it answers, because until then there would only be the browser's own error.
+  if ($('gate').firstChild && lastSignIn() !== madeAfter) { $('gate').replaceChildren(); hide() }
   try {
     const { me } = await api('GET', 'session')
-    if (me || lastSignIn() !== madeAfter) leaveGate()
+    if (me || lastSignIn() !== madeAfter || !$('gate').firstChild) leaveGate()
     // Somebody can have signed in while the tab was hidden, after this was asked. That is asked again.
     // So is an answer that was cut off, which has no `me` at all.
     else if (me === null && unsure && !replaced && before === turned) unsure.end()
