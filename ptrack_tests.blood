@@ -760,6 +760,54 @@ test "a Linear import looks for no cut-off address when a file has no title" {
     }
 }
 
+/// What a Linear import keeps of `text` in a subtitle that is cut off `at` bytes into it.
+priv fn kept(text: str, at: u64) -> str {
+    let before = "x".repeat(MAX_TITLE - at - 1)
+    let line = subtitle_of(LinearAttachment { title: "", url: "", subtitle: .Some("$before $text"), issue: LinearRef { id: "i1" } }) ?? ""
+    line[before.len()..].trim().clone()
+}
+
+test "cutting a subtitle from Linear off leaves no address of another file" {
+    let file = "https://uploads.linear.app/w/shot"
+    // Inside the address, also where the rest isn't the address of a file yet.
+    for at in [10u64, "https://uploads.linear.app".len(), "https://uploads.linear.app/".len(), file.len()] { assert kept("${file}gun and more", at) == "" }
+    assert kept("${file}.png", file.len() + 1) == ""
+    assert kept("See [it](${file}gun)", file.len() + 9) == "See [it]("
+    // Without the end of the link, the address would stop at its first parenthesis.
+    assert kept("[it](${file}_(v2) \"Title\")", file.len() + 15) == "[it]("
+    // Right after the address, or in the signature, it still leads to the same file.
+    for after in [" and more", ". More", "?signature=abc"] { assert kept("$file$after", file.len()) == file }
+    assert kept("$file?signature=abc", file.len() + 12) == "$file?signature=a"
+    // Without the `>`, the address would stop at its first parenthesis, and the one in its query would be a file.
+    let outer = "https://uploads.linear.app/a?q="
+    assert kept("<$outer(v)${file}gun>", "<$outer(v)$file".len()) == "<$outer(v)"
+    // Text after an address that leads to the same file stays.
+    assert kept("[it]($outer(v) \"Title\")", outer.len() + 13) == "[it]($outer(v) \"Tit"
+    // A link that loses its end to another cut-off address is looked at again.
+    assert kept("[it](${file}_(v2) \"Like ](${file}_(v3) \" ) \")", file.len() * 2 + 28) == "[it]("
+    // An earlier address stays, and so does a cut-off one of another site.
+    assert kept("$file ${file}gun", file.len() * 2 + 1) == file
+    assert kept("https://example.org/view?target=$file", 40) == "https://example.org/view?target=$file"[..40]
+    // Nothing else in it is no subtitle.
+    assert subtitle_of(LinearAttachment { title: "", url: "", subtitle: .Some("$file/${"a".repeat(MAX_TITLE)}"), issue: LinearRef { id: "i1" } }) is .None
+}
+
+test "a Linear import looks for no cut-off address when an attachment's subtitle is too long" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        let file = "https://uploads.linear.app/w/shot"
+        // What is left of the address is that of another file, which is an image.
+        let text = "x".repeat(MAX_TITLE - file.len() - 1)
+        data.attachments = [LinearAttachment { title: "Plan", url: "https://uploads.linear.app/w/plan", subtitle: .Some("$text ${file}gun"), issue: LinearRef { id: "i1" } }]
+        let done = import_linear(data, ["ENG"], false)?
+        assert done.images == 0 && done.left.len() == 1 && done.left[0].starts_with("https://uploads.linear.app/w/plan: ")
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Plan](https://uploads.linear.app/w/plan) — $text"
+    }
+}
+
 test "a Linear import leaves out a parent that would close a loop" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
         migrate()?

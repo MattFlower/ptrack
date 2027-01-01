@@ -609,9 +609,30 @@ priv fn imported_in() -> Map<str, i64> needs { sql.Db } fails { Error } {
     out
 }
 
-/// The attachment's subtitle as one line, if it says anything.
+/// Where the first file in `line`, which is the start of `whole`, is that isn't the same one there. What
+/// follows an address decides where it ends, so the cut can also be after it.
+priv fn cut_off_file(whole: str, line: str) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(whole)
+    let none = line.len()
+    let at = next_file(lower, 0) ?? none
+    let found = next_file(lower[..none], 0) ?? none
+    while at < none || found < none {
+        if at != found { return .Some(std.num.min(at, found)) }
+        let (end, left) = (url_end(whole, at), url_end(line, at))
+        if file_address(line[at..left]) != file_address(whole[at..end]) { return .Some(at) }
+        at = next_file(lower, end) ?? none
+        found = next_file(lower[..none], left) ?? none
+    }
+    .None
+}
+
+/// The attachment's subtitle as one line, if it says anything. If it is cut off inside the address of a
+/// file at Linear, that address is left out, because `find_files` would take the rest for another file.
+/// Without the end of its signature, an address still leads to the same file.
 priv fn subtitle_of(a: LinearAttachment) -> Option<str> {
-    let line = tidy(a.subtitle ?? "", MAX_TITLE, "")
+    let whole = tidy(a.subtitle ?? "", std.u64.MAX, "")
+    let line = tidy(whole, MAX_TITLE, "")
+    while cut_off_file(whole, line) is .Some(at) { line = line[..at].trim().clone() }
     if line.is_empty() { .None } else { .Some(line) }
 }
 
