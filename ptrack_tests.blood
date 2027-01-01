@@ -772,8 +772,8 @@ test "a link that a Linear import adds to a description has the attachment's sub
         assert files == [file.clone()]
         assert use_copies(line, copies) == "$before[$label](</images/42>)$after"
     }
-    // The signature isn't repeated in the link's text.
-    assert escape_around_files("HTTPS://Uploads.Linear.App/w/a?signature=abc") == "[$label](<HTTPS://Uploads.Linear.App/w/a?signature=abc>)"
+    // The signature goes, and no query is in the link's text.
+    assert escape_around_files("HTTPS://Uploads.Linear.App/w/a?signature=abc&b=c") == "[$label](<HTTPS://Uploads.Linear.App/w/a?b=c>)"
     // The same files are found as in the subtitle itself, so none inside another address.
     for text in ["https://example.org/view?target=$file", "//example.org/preview/$file", "$file $file/b, $file/c", "[a]($file/b_(c)) <$file/d)e>", "$file/f\u{3000}g", "`$file/h`,`$file/i`", "|$file/j|$file/k|**$file/l**|"] {
         let (files, found): (Vec<str>, Vec<str>) = ([], [])
@@ -1457,6 +1457,75 @@ test "a Linear import takes out a signature after a parenthesis in running text"
     assert url_end("$issue(1)?signature=abc", 0) == issue.len()
     // In the plain text of a subtitle too.
     assert use_copies(escape_around_files("At $file(1).pdf?signature=abc."), copies) == "At [${escape_markdown("$file(1).pdf")}](<$file(1).pdf>)\\."
+}
+
+test "an attachment's subtitle from Linear keeps the text right after the address of a file" {
+    let (shot, file) = ("https://uploads.linear.app/w/shot", "https://uploads.linear.app/w/a")
+    let (image, label) = ("[${escape_markdown(shot)}](</images/42>)", escape_markdown(file))
+    let copies: Map<str, str> = Map.new()
+    copies.insert(shot.clone(), "42")
+    for (text, found, expected) in [
+        ("$file?signature=abc,https://example.org/b.", file.clone(), "[$label](<$file>)\\,https\\:\\/\\/example\\.org\\/b\\."),
+        // That can be another file, which is found too.
+        ("$file?signature=abc,$shot?signature=def;$file?signature=ghi", "$file $shot", "[$label](<$file>)\\,$image\\;[$label](<$file>)"),
+        ("$file?signature=abc~~ '$shot?signature=abc' $file?signature=abc_é", "$file $shot", "[$label](<$file>)\\~\\~ \\'$image\\' [$label](<$file>)é"),
+        ("$file?signature=abc,https://example.org/b,$shot?signature=def.", "$file $shot", "[$label](<$file>)\\,https\\:\\/\\/example\\.org\\/b\\,$image\\."),
+        ("$file?signature=abc,https://example.org/(b),$shot?signature=def", "$file $shot", "[$label](<$file>)\\,https\\:\\/\\/example\\.org\\/\\(b\\)\\,$image"),
+        ("$file?signature=abc~~($shot?signature=def)", "$file $shot", "[$label](<$file>)\\~\\~\\($image\\)"),
+        // In the query of another address, it is text, but not its signature.
+        ("$file?signature=abc,https://example.org/?b=$shot?signature=def c", file.clone(), "[$label](<$file>)${escape_markdown(",https://example.org/?b=$shot c")}"),
+        ("$file?b=c,https://example.org/?d=e:$shot?signature=abc&f=g", file.clone(), "[$label](<$file?b=c>)${escape_markdown(",https://example.org/?d=e:$shot?f=g")}"),
+        ("$file?signature=abc,https://example.org/?b=$shot&token=c", file.clone(), "[$label](<$file>)${escape_markdown(",https://example.org/?b=$shot&token=c")}"),
+        ("$file?signature=abc,https://example.org/?b=$file?c=$shot&signature=def", file.clone(), "[$label](<$file>)${escape_markdown(",https://example.org/?b=$file?c=$shot")}"),
+        ("$file?signature=abc,https://example.org/?b=$file?c=$file&d?signature=def", file.clone(), "[$label](<$file>)${escape_markdown(",https://example.org/?b=$file?c=$file&d")}"),
+        ("$file?signature=abc,https://example.org/?b=$file?c=d,https://b.example/?e=$shot&signature=def", file.clone(), "[$label](<$file>)${escape_markdown(",https://example.org/?b=$file?c=d,https://b.example/?e=$shot&signature=def")}"),
+        ("$file?signature=abc,https://example.org/?b=$file?c=d,$shot&signature=def", file.clone(), "[$label](<$file>)${escape_markdown(",https://example.org/?b=$file?c=d,$shot")}"),
+        ("$file?signature=abc,https://example.org/?b=$file?c=$shot&signature=def&e=f?g", file.clone(), "[$label](<$file>)${escape_markdown(",https://example.org/?b=$file?c=$shot&e=f?g")}"),
+        ("$file?signature=abc,https://example.org/?b=$file?c=$shot&signature=def#/d?e=f", file.clone(), "[$label](<$file>)${escape_markdown(",https://example.org/?b=$file?c=$shot#/d?e=f")}"),
+        ("$file?signature=abc,https://example.org/?b=$file?c=$shot&signature=def&e=$file?signature=ghi", file.clone(), "[$label](<$file>)${escape_markdown(",https://example.org/?b=$file?c=$shot&e=$file")}"),
+        ("$file?b=camp;https://example.org/c", file.clone(), "[$label](<$file?b=camp>)\\;https\\:\\/\\/example\\.org\\/c"),
+        ("$file?signature=abc,https://example.org/?b=$file?c=$file?signature=def,$shot?signature=ghi", "$file $shot", "[$label](<$file>)${escape_markdown(",https://example.org/?b=$file?c=$file,")}$image"),
+        // The rest of the query stays in the link, up to another address.
+        ("**$file?signature=abc&b=c**,https://example.org/b", file.clone(), "\\*\\*[$label](<$file?b=c>)\\*\\*\\,https\\:\\/\\/example\\.org\\/b"),
+        ("$shot?b=c;HTTP://example.org/b $shot?b=c!d", shot.clone(), "$image\\;HTTP\\:\\/\\/example\\.org\\/b $image"),
+        ("$file?b=https://a.example,https://b.example&signature=abc", file.clone(), "[$label](<$file?b=https://a.example,https://b.example>)"),
+        ("$file?signature=abc&b=c_ $shot?signature=abc&b=c_", "$file $shot", "[$label](<$file?b=c>)\\_ $image\\_"),
+        ("_$file?signature=abc&b=c\\_ ${file}_?signature=abc ${file}_", "$file ${file}_", "\\_[$label](<$file?b=c>)\\\\\\_ [$label\\_](<${file}_>) [$label](<$file>)\\_"),
+        // Only the `?` tells the file's name from what comes after a `#`.
+        ("$file?signature=abc#b $shot?signature=abc#b $file#b", "$file $shot $file#b", "[$label](<$file?#b>) $image [$label\\#b](<$file#b>)"),
+        // A link says where its address ends.
+        ("[a]($shot?signature=a,b~c)", shot.clone(), "\\[a\\]\\($image\\)"),
+    ] {
+        let line = escape_around_files(text)
+        let files: Vec<str> = []
+        find_files(line, mut files)
+        assert std.text.join(files, " ") == found
+        // An import also repairs what older versions left, in the same text.
+        assert use_copies(without_split_signatures(line), copies) == expected
+    }
+}
+
+test "a Linear import takes out a signature after an & written as in HTML" {
+    let (shot, file) = ("https://uploads.linear.app/w/shot", "https://uploads.linear.app/w/a")
+    let copies: Map<str, str> = Map.new()
+    copies.insert(shot.clone(), "42")
+    for (text, expected) in [
+        ("[a]($file?b=c&amp;signature=abc) <$file?b=c&amp;signature=abc&amp;d=e>", "[a]($file?b=c) <$file?b=c&amp;d=e>"),
+        ("$file?b=c&amp;signature=abc, $file[1]?b=c&AMP;signature=abc. $shot?b=c&amp;signature=abc", "$file?b=c, $file[1]?b=c. /images/42"),
+        // The first field that stays needs only the `?`.
+        ("[a]($file?signature=abc&amp;b=c&amp;d=e) $file?signature=abc&amp;b=c", "[a]($file?b=c&amp;d=e) $file?b=c"),
+        ("$file\\?b=c\\&amp\\;signature\\=abc $file\\?signature=abc\\&amp\\;b=c", "$file\\?b=c $file\\?b=c"),
+        // Older versions left the second of two like this. It can be escaped twice too.
+        ("$file?amp;signature=abc $file?b=c&amp;amp;signature=abc", "$file $file?b=c"),
+        ("$file?amp;b=c $file?b=c&amp;signatures=abc $file?b=c&ampsignature=abc", "$file?amp;b=c $file?b=c&amp;signatures=abc $file?b=c&ampsignature=abc"),
+    ] { assert use_copies(text, copies) == expected }
+    // In a subtitle too, also from an older version, which split it at the backslash.
+    let label = escape_markdown(file)
+    assert escape_around_files("$file?b=c&amp;signature=abc.") == "[$label](<$file?b=c>)\\."
+    assert escape_around_files("$file?b=c&amp;https://example.org") == "[$label](<$file?b=c&amp;https://example.org>)"
+    assert escape_around_files("$file?b=c&amp;amp;https://example.org?d=e&amp;amp;signature=abc") == "[$label](<$file?b=c&amp;amp;https://example.org?d=e>)"
+    assert escape_around_files("$file?b=c&amp\\;amp;https://example.org?d=e&amp;signature=abc") == "[$label](<$file?b=c&amp\\;amp;https://example.org?d=e>)"
+    assert without_split_signatures("[$label](<$file?b=c>)${escape_markdown("\\&amp;signature=abc. More")}") == "[$label](<$file?b=c>)\\. More"
 }
 
 test "a Linear import takes out a signature after a bracket or backslash in running text" {

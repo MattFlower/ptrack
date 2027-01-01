@@ -819,10 +819,22 @@ priv fn in_signature(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '%' || c == '+' || c == '/' || c == '='
 }
 
+/// How much of `field`, which comes after a `?` or `&` in an address, is the rest of an `&amp;`. That is how
+/// HTML writes a `&`, and twice that if it was escaped again.
+priv fn amp_length(field: str) -> u64 {
+    let length: u64 = 0
+    while field[length..].starts_with("amp") || field[length..].starts_with("AMP") {
+        let end = escape_start(field, field.find_from(";", length) ?? field.len())
+        if end != length + "amp".len() || end == field.len() { break }
+        length = end + if field.byte(end) == '\\' { 2 } else { 1 }
+    }
+    length
+}
+
 /// Whether `field`, from the query of an address, is a signature. A server reads the field's name the
 /// same if that is percent-encoded.
 priv fn is_signature(field: str) -> bool {
-    let plain = unescaped(field)
+    let plain = unescaped(field[amp_length(field)..])
     let .Some(equals) = (try plain.find("=")).ok() else { return false }
     let name = ""
     std.enc.push_percent_decode_lossy(mut name, plain[..equals])
@@ -860,7 +872,8 @@ priv fn without_signature(url: str, whole: bool) -> (str, u64) {
             // The first one that stays gets the `?` as it was. A browser reads a backslash before that as
             // a `/`, so the one of a `&` would change the path.
             out.push(if kept { url[start..at + 1] } else { url[first..question + 1] })
-            out.push(url[at + 1..end])
+            let amp = if kept || at == question { 0 } else { amp_length(url[at + 1..end]) }
+            out.push(url[at + 1 + amp..end])
             kept = true
         }
         at = next
@@ -879,6 +892,20 @@ priv fn signed_end(text: str, at: u64, end: u64) -> u64 {
     out
 }
 
+/// Whether a `,` or `;` separates the address at `at` in `text` from what comes before it. The `;` of an
+/// `&amp;` doesn't.
+priv fn is_separate(text: str, at: u64) -> bool {
+    if text[..at].ends_with(",") { return true }
+    if !text[..at].ends_with(";") { return false }
+    let start = at
+    while start > 0 {
+        let c = text.byte(start - 1)
+        if c != ';' && c != '\\' && c != 'a' && c != 'm' && c != 'p' && c != 'A' && c != 'M' && c != 'P' { break }
+        start -= 1
+    }
+    !text[..start].ends_with("&") || amp_length(text[start..at]) < at - start
+}
+
 /// How much of `url`, the address of a file in running text, comes before a `,` or `;` and another address.
 /// That one is a part of this one if a `&` goes on with the query, as in `?from=https://a,https://b&c=d`.
 priv fn before_next_address(url: str) -> u64 {
@@ -889,7 +916,7 @@ priv fn before_next_address(url: str) -> u64 {
         let near = url[url.floor_char_boundary(at - "https".len())..at].clone()
         let scheme = std.text.ascii_lower_str(near)
         let start = if scheme.ends_with("https") { at - "https".len() } else if scheme.ends_with("http") { at - "http".len() } else { continue }
-        if url.byte(start - 1) != ',' && url.byte(start - 1) != ';' { continue }
+        if !is_separate(url, start) { continue }
         let field = url.find_from("&", at) ?? url.len()
         if field < url.len() && field < hash && !url[at..field].contains("?") { from = field; continue }
         // What is around this address stays too, such as the `**` after it.
@@ -1205,19 +1232,67 @@ priv fn subtitle_of(a: LinearAttachment) -> Option<str> {
 }
 
 /// `text` as it goes into a description, where the page shows it as it is. Only the address of a file
-/// at Linear becomes a link, because `find_files` and `use_copies` would miss an escaped one. The link's
-/// text leaves out the signature, which `use_copies` wouldn't see there.
+/// at Linear becomes a link, because `find_files` and `use_copies` would miss an escaped one. The link has
+/// no signature, and its text has no query either. So what isn't a part of the query has to come after it.
 priv fn escape_around_files(text: str) -> str {
+    let rest = text.clone()
     let lower = searchable(text)
     let out = ""
     let from: u64 = 0
     while next_file(lower, from) is .Some(at) {
-        let end = url_end(text, at)
-        let url = text[at..end]
-        out.push("${escape_markdown(text[from..at])}[${escape_markdown(file_address(url))}](<$url>)")
-        from = end
+        let start = text.len() - rest.len() + at
+        let end = url_end(text, start) - start + at
+        let file = file_address(rest[at..end])
+        let whole = is_whole(text[..start], rest[end..])
+        let before = escape_markdown(rest[from..at])
+        let stop = end
+        if !whole {
+            let near = at + before_next_address(rest[at..end])
+            if rest[at..near].contains("?") { stop = near }
+        }
+        let (url, length) = without_signature(rest[at..stop].clone(), whole)
+        from = at + length
+        if from == end {
+            // An `_` after that is only left out if it is the signature's.
+            let last = signed_end(rest, at, end)
+            let (same, _) = without_signature(rest[at..last].clone(), whole)
+            if same == url { from = last }
+        }
+        // Without its query, a `#` and what follows would be a part of the file's name.
+        if file_address(url) != file {
+            let query = escape_start(rest, at + (rest[at..end].find("?") ?? 0)) - at
+            url = "${url[..query]}?${url[query..]}"
+        }
+        out.push("$before[${escape_markdown(file)}](<$url>)")
+        if from >= end { continue }
+        // What comes after that is text, such as another address. A file in the query of that one stays text
+        // too, but not its signature.
+        let next = from
+        while next < end {
+            if files_path(rest, next) is .None { next += 1; continue }
+            if is_separate(rest, next) { break }
+            // Its query ends at another address, or at a file in it that has a query too. A `?` after a
+            // signature isn't that file's, because the signature shows that this query went on.
+            let near = next + before_next_address(rest[next..end])
+            let inner = next
+            for i in next + 1..near {
+                if files_path(rest, i) is .Some { inner = i }
+                if inner == next { continue }
+                if rest.byte(i) == '&' && is_signature(rest[i + 1..near]) { inner = next }
+                if rest.byte(i) == '?' { near = inner; break }
+            }
+            let (clean, kept) = without_signature(rest[next..near].clone(), false)
+            out.push(escape_markdown("${rest[from..next]}$clean"))
+            from = next + kept
+            next = from
+        }
+        out.push(escape_markdown(rest[from..next]))
+        // `next_file` would take a file after that for a part of the same address.
+        rest = rest[next..].clone()
+        lower = lower[next..].clone()
+        from = 0
     }
-    out.push(escape_markdown(text[from..]))
+    out.push(escape_markdown(rest[from..]))
     out
 }
 
