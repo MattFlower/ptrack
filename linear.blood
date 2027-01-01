@@ -704,17 +704,20 @@ priv fn imported_in() -> Map<str, i64> needs { sql.Db } fails { Error } {
     out
 }
 
-/// Where the first file in `line`, which is the start of `whole`, is that isn't the same one there. What
-/// follows an address decides where it ends, so the cut can also be after it.
-priv fn cut_off_file(whole: str, line: str) -> Option<u64> {
+/// What has to go from `line`, which is the start of `whole`, because the cut made the address of a file
+/// end earlier. That is everything from the address on if it leads to another file now, or else only the
+/// rest of the address, up to the second place. What follows an address decides where it ends, so the cut
+/// can also be after it.
+priv fn cut_off_file(whole: str, line: str) -> Option<(u64, Option<u64>)> {
     let lower = std.text.ascii_lower_str(whole)
     let none = line.len()
     let at = next_file(lower, 0) ?? none
     let found = next_file(lower[..none], 0) ?? none
     while at < none || found < none {
-        if at != found { return .Some(std.num.min(at, found)) }
+        if at != found { return .Some((std.num.min(at, found), .None)) }
         let (end, left) = (url_end(whole, at), url_end(line, at))
-        if file_address(line[at..left]) != file_address(whole[at..end]) { return .Some(at) }
+        if file_address(line[at..left]) != file_address(whole[at..end]) { return .Some((at, .None)) }
+        if left < end && left < none { return .Some((left, .Some(end))) }
         at = next_file(lower, end) ?? none
         found = next_file(lower[..none], left) ?? none
     }
@@ -723,11 +726,20 @@ priv fn cut_off_file(whole: str, line: str) -> Option<u64> {
 
 /// The attachment's subtitle as one line, if it says anything. If it is cut off inside the address of a
 /// file at Linear, that address is left out, because `find_files` would take the rest for another file.
-/// Without the end of its signature, an address still leads to the same file.
+/// Without the end of its query, an address still leads to the same file. But nothing of the query stays
+/// behind it as text, because that can be a signature, which `use_copies` wouldn't see there.
 priv fn subtitle_of(a: LinearAttachment) -> Option<str> {
     let whole = tidy(a.subtitle ?? "", std.u64.MAX, "")
     let line = tidy(whole, MAX_TITLE, "")
-    while cut_off_file(whole, line) is .Some(at) { line = line[..at].trim().clone() }
+    while cut_off_file(whole, line) is .Some((from, to)) {
+        let after = ""
+        if to is .Some(end) {
+            after = line[std.num.min(end, line.len())..].clone()
+            // `line` has to be the start of it.
+            whole = "${whole[..from]}${whole[end..]}"
+        }
+        line = "${line[..from]}$after".trim().clone()
+    }
     if line.is_empty() { .None } else { .Some(line) }
 }
 
