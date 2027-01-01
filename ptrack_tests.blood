@@ -780,9 +780,9 @@ test "cutting a subtitle from Linear off leaves no address of another file" {
     assert kept("$file?signature=abc", file.len() + 12) == "$file?signature=a"
     // Without the `>`, the address would stop at its first parenthesis, and the one in its query would be a file.
     let outer = "https://uploads.linear.app/a?q="
-    assert kept("<$outer(v)${file}gun>", "<$outer(v)$file".len()) == "<$outer(v)"
-    // Text after an address that leads to the same file stays.
-    assert kept("[it]($outer(v) \"Title\")", outer.len() + 13) == "[it]($outer(v) \"Tit"
+    assert kept("<$outer(v)${file}gun>", "<$outer(v)$file".len()) == "<$outer"
+    // Text after an address that leads to the same file stays, but not the rest of that address.
+    assert kept("[it]($outer(v) \"Title\")", outer.len() + 13) == "[it]($outer \"Tit"
     // A link that loses its end to another cut-off address is looked at again.
     assert kept("[it](${file}_(v2) \"Like ](${file}_(v3) \" ) \")", file.len() * 2 + 28) == "[it]("
     // An earlier address stays, and so does a cut-off one of another site.
@@ -790,6 +790,48 @@ test "cutting a subtitle from Linear off leaves no address of another file" {
     assert kept("https://example.org/view?target=$file", 40) == "https://example.org/view?target=$file"[..40]
     // Nothing else in it is no subtitle.
     assert subtitle_of(LinearAttachment { title: "", url: "", subtitle: .Some("$file/${"a".repeat(MAX_TITLE)}"), issue: LinearRef { id: "i1" } }) is .None
+}
+
+test "cutting a subtitle from Linear off leaves no signature of a file as text" {
+    let file = "https://uploads.linear.app/w/shot"
+    // Without what closes the link, each address but the last stops at its first parenthesis or `|`.
+    for (text, cut, left) in [
+        ("<$file?name=(x)&signature=ZZZ> and more", ">", "<$file?name="),
+        ("<$file?name=x|y&signature=ZZZ&b=c> and more", "&b", "<$file?name=x"),
+        ("<$file?signature=ZZ(Z)Z> and more", ">", "<$file?signature=ZZ"),
+        ("[it]($file?name=(x)&signature=ZZZ \"Title\") and more", "tle", "[it]($file?name= \"Ti"),
+        ("[$file?name=(x)&signature=ZZZ](https://example.org) and more", "(https", "[$file?name=]"),
+        ("<$file?a=(b)&signature=ZZZ> <$file?c=(d)&signature=ZZZ>, [it]($file?e=(f)&signature=ZZZ \"Title\")", "tle", "<$file?a=(b)&signature=ZZZ> <$file?c=(d)&signature=ZZZ>, [it]($file?e= \"Ti"),
+        ("$file?name=x.y&signature=ZZZ and more", "y&", "$file?name=x"),
+    ] {
+        assert kept(text, text.find(cut)?) == left
+        for at in 1..=text.len() {
+            let shown = use_copies(escape_around_files(kept(text, at)), Map.new())
+            assert !shown.contains("Z")
+        }
+        assert kept(text, text.len()) == text
+    }
+    // The query says that the `_` before it is the file's.
+    for at in ["${file}_?signature=Z".len(), "${file}_?signature=ZZZ".len()] {
+        let files: Vec<str> = []
+        find_files(escape_around_files(kept("${file}_?signature=ZZZ", at)), mut files)
+        assert files == ["${file}_"]
+    }
+
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        // Only the `>` is too much.
+        let text = "x".repeat(442)
+        let note = "$text <$file?name=(x)&signature=abc>"
+        assert note.len() == MAX_TITLE + 1
+        data.attachments = [LinearAttachment { title: "Plan", url: "https://uploads.linear.app/w/plan", subtitle: .Some(note), issue: LinearRef { id: "i1" } }]
+        let _ = import_linear(data, ["ENG"], false)?
+        let copy = sql"SELECT id FROM images".scalar<str>()?
+        assert get_issue("ENG-7")?.issue.description == "**Links from Linear**\n\n- [Plan](https://uploads.linear.app/w/plan) — $text \\<[${escape_markdown(file)}](</images/$copy>)"
+    }
 }
 
 test "a Linear import looks for no cut-off address when an attachment's subtitle is too long" {
