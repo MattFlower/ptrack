@@ -201,7 +201,7 @@ codex mcp add ptrack -- "$PWD/bin/ptrack" mcp
 agy mcp add ptrack "$PWD/bin/ptrack" mcp
 ```
 
-Other MCP clients can use either one. Anyone who can read the database file can use the second, so it needs no login; its changes are credited to the agent's own name. Changes show up in the browser within about two seconds.
+Other MCP clients can use either one. Anyone who can read the database file can use the second, so it needs no login; its changes are credited to the agent's own name, and don't count as a person's who has the same one. Changes show up in the browser within about two seconds.
 
 Tools: `get_workspace`, `list_issues`, `get_issue`, `create_issue`, `update_issue`, `delete_issue`, `add_comment`, `link_issues`, `unlink_issues`, `create_team`, `create_project`, `create_person`, `create_label`, `create_status`, `view_image`, `add_image`.
 

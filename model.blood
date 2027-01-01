@@ -81,6 +81,14 @@ pub fn Actor.of(name: str) -> Actor { Actor { name: name.clone(), person: .Some(
 /// A program with nobody behind it.
 pub fn Actor.program(name: str) -> Actor { Actor { name: name.clone(), person: .None } }
 
+/// The number that is stored with what a program writes in nobody's name. The numbers in `users` start
+/// at 1, so it is never a person's.
+priv const NO_PERSON: i64 = 0
+
+/// The number to store with what they write, next to the name. Without one, `Api.person` goes by the
+/// name, which for a program may be somebody else's.
+pub fn Actor.number(a: Actor) -> Option<i64> { if a.user is .None && a.person is .None { .Some(NO_PERSON) } else { a.user } }
+
 /// A change to one field of an issue.
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct Activity {

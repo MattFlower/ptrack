@@ -228,7 +228,7 @@ priv fn bump_in() needs { sql.Db } fails { Error } {
 }
 
 priv fn log_in(id: i64, actor: Actor, field: str, old: Option<str>, new: Option<str>) needs { sql.Db } fails { Error } {
-    run_in(sql"INSERT INTO activity(issue_id, actor, actor_id, field, old_value, new_value, created_at) VALUES($id, ${actor.name}, ${actor.user}, $field, $old, $new, ${sql.frag(NOW)})")?
+    run_in(sql"INSERT INTO activity(issue_id, actor, actor_id, field, old_value, new_value, created_at) VALUES($id, ${actor.name}, ${actor.number()}, $field, $old, $new, ${sql.frag(NOW)})")?
 }
 
 // ---- Reads ----
@@ -715,7 +715,7 @@ priv fn add_comment_in(actor: Actor, identifier: str, body: str) -> Comment need
     let text = clean_comment(body)?
     let id = issue_id_in(identifier)?
     run_in(sql"UPDATE issues SET updated_at = ${sql.frag(NOW)} WHERE id = $id")?
-    sql"INSERT INTO comments(issue_id, author, author_id, body, created_at, updated_at, uid) VALUES($id, ${actor.name}, ${actor.user}, $text, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id, author, body, created_at, updated_at".returning_one<Comment>() catch { e => fail storage(e) }
+    sql"INSERT INTO comments(issue_id, author, author_id, body, created_at, updated_at, uid) VALUES($id, ${actor.name}, ${actor.number()}, $text, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id, author, body, created_at, updated_at".returning_one<Comment>() catch { e => fail storage(e) }
 }
 
 priv fn clean_comment(body: str) -> str fails { Error } {
@@ -835,7 +835,7 @@ priv fn attach_in(issue: i64, actor: Actor, url: str, title: Option<str>, subtit
         return (id, false)
     }
     let name = clean("A title", title ?? link[..link.floor_char_boundary(MAX_TITLE)], MAX_TITLE)?
-    let made = sql"INSERT INTO attachments(issue_id, url, title, subtitle, metadata, creator, creator_id, created_at, updated_at, uid) VALUES($issue, $link, $name, $note, $metadata, ${actor.name}, ${actor.user}, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
+    let made = sql"INSERT INTO attachments(issue_id, url, title, subtitle, metadata, creator, creator_id, created_at, updated_at, uid) VALUES($issue, $link, $name, $note, $metadata, ${actor.name}, ${actor.number()}, ${sql.frag(NOW)}, ${sql.frag(NOW)}, ${sql.frag(NEW_UID)}) RETURNING id AS n".returning_one<NumberRow>() catch { e => fail storage(e) }
     log_in(issue, actor, "attachment", .None, .Some(name))?
     (made.n, true)
 }
