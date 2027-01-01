@@ -439,8 +439,6 @@ priv fn starts_after(text: str, at: u64) -> bool {
     if c == '\\' && at < text.len() && is_punctuation(text.byte(at)) { return false }
     // Only one right before the file ends what came before it. Further back the address went on, as
     // it does past a backtick that someone left unencoded in a query.
-    // Code that an address is in ends before a backslash too.
-    if c == '`' && at < text.len() && text.byte(at) == '\\' { return true }
     if c == ')' || c == '`' { return files_path(text, at) is .Some }
     // One that opens a link in Markdown, or stands by itself, follows `]` or an end. So does one after
     // the `?` of a question. With a backslash it is part of the address.
@@ -807,14 +805,21 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         search = path
         let start = at
         while start > next && !starts_after(lower, start) { start -= 1 }
-        // A parenthesis that closes none of the address ends it before a backslash, as in `(address)\\*`.
+        // A parenthesis that closes none of the address ends it before a backslash, as in `(address)\*`, and
+        // so does the backtick after code. Where a link leads, a backtick is part of the address, and
+        // between angle brackets so are both.
+        let angled = lower[..start].ends_with("<")
+        let target = angled || lower[..start].ends_with("](")
         let open: u64 = 0
         for i in start..at {
             let c = lower.byte(i)
-            if (c != '(' && c != ')') || escape_start(lower, i) < i { continue }
-            if c == '(' { open += 1 }
-            else if open > 0 { open -= 1 }
-            else if lower.byte(i + 1) == '\\' { start = i + 1 }
+            if (c != '(' && c != ')' && c != '`') || escape_start(lower, i) < i { continue }
+            if c == '(' { open += 1; continue }
+            if c == ')' && open > 0 { open -= 1; continue }
+            if lower.byte(i + 1) == '\\' && !(if c == ')' { angled } else { target }) {
+                start = i + 1
+                target = false
+            }
         }
         // Before `next` is an address looked at already. Going back no further reads each byte once. A
         // file's address in running text ended at a backslash, so this isn't part of that.
@@ -919,6 +924,15 @@ priv fn without_signature(url: str, whole: bool) -> (str, u64) {
     }
     out.push(url[hash..])
     (out, url.len())
+}
+
+/// `url`, which isn't in Markdown, without a `signature` in its query. A backslash in it escapes nothing:
+/// browsers read one as a `/` in the path, and as itself in the query.
+priv fn without_url_signature(url: str) -> str {
+    let query = url.find("?") ?? url.len()
+    let plain = "${url[..query].clone().replace("\\", "/")}${url[query..].clone().replace("\\", "%5C")}"
+    let (clean, _) = without_signature(plain, true)
+    if clean == plain { url.clone() } else { clean }
 }
 
 /// Where the address from `at` to `end` in `text` ends with its signature. `url_end` leaves out an `_` at
@@ -1141,7 +1155,7 @@ priv fn use_identifiers_in(text: str, names: [str], own: Set<i64>) -> str needs 
 priv struct TextRow { id: i64, text: str }
 
 @derive(sql.Row)
-priv struct AttachmentTextRow { id: i64, issue: i64, url: str, title: str, subtitle: Option<str> }
+priv struct AttachmentTextRow { id: i64, issue: i64, imported: bool, url: str, title: str, subtitle: Option<str> }
 
 /// Imported descriptions and comments that can still mention Linear. The dot can have a backslash before
 /// it, and any part of the host can be percent-encoded, as in an attachment's title and subtitle. So this
@@ -1194,19 +1208,19 @@ priv fn rewrite_texts_in(copies: Map<str, str>, names: [str], own: Set<i64>) nee
     // An attachment has plain text, which can't show a copy. So each address stays, without its signature.
     let none: Map<str, str> = Map.new()
     // An older version of ptrack kept the address of a file as a link if its host has encoded letters.
-    let rows = sql"SELECT a.id, a.issue_id AS issue, a.url, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '') || ' ' || a.url), '\\', ''), 'uploads.linear.app') > 0 OR instr(a.title || COALESCE(a.subtitle, '') || a.url, '%') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
+    let rows = sql"SELECT a.id, a.issue_id AS issue, a.creator = 'Linear' AS imported, a.url, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '') || ' ' || a.url), '\\', ''), 'uploads.linear.app') > 0 OR instr(a.title || COALESCE(a.subtitle, '') || a.url, '%') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
     for row in rows {
         let (id, title, subtitle) = (row.id, use_copies(row.title, none), row.subtitle.clone())
         if row.subtitle is .Some(s) { subtitle = .Some(use_copies(s, none)) }
         let (issue, url) = (row.issue, row.url.clone())
-        if files_prefix(std.text.ascii_lower_str(url)) is .Some {
-            let (clean, _) = without_signature(url, true)
-            url = clean
-        }
+        if row.imported && files_prefix(std.text.ascii_lower_str(url)) is .Some { url = without_url_signature(url) }
         if title == row.title && subtitle == row.subtitle && url == row.url { continue }
-        // An issue has each address once.
-        let clash = sql"SELECT count(*) FROM attachments WHERE issue_id = $issue AND url = $url AND id <> $id".scalar<i64>() catch { e => fail storage(e) }
-        if clash > 0 { run_in(sql"DELETE FROM attachments WHERE id = $id")?; continue }
+        // An issue has each address once. With a `#` at the end, it still leads to the same file.
+        while url != row.url {
+            let taken = sql"SELECT count(*) FROM attachments WHERE issue_id = $issue AND url = $url AND id <> $id".scalar<i64>() catch { e => fail storage(e) }
+            if taken == 0 { break }
+            url.push("#")
+        }
         run_in(sql"UPDATE attachments SET url = $url, title = $title, subtitle = $subtitle, updated_at = ${sql.frag(NOW)} WHERE id = $id")?
     }
 }
