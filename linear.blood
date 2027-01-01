@@ -386,8 +386,33 @@ priv fn is_whole(before: str, after: str) -> bool {
     before.ends_with("[") && after.starts_with("](")
 }
 
+/// Where the character at `at` in `text` starts, with the backslash that escapes it in Markdown. After
+/// two backslashes it isn't escaped, because the first one escapes the second.
+priv fn escape_start(text: str, at: u64) -> u64 {
+    let start = at
+    while start > 0 && text.byte(start - 1) == '\\' { start -= 1 }
+    if (at - start) % 2 == 1 { at - 1 } else { at }
+}
+
+/// `text` without the backslashes that escape something in Markdown.
+priv fn unescaped(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\\' && at + 1 < text.len() && is_punctuation(text.byte(at + 1)) { at += 1 }
+        let next = std.text.decode_char(text, at)
+        out.push(text[at..at + next.len])
+        at += next.len
+    }
+    out
+}
+
 /// Where the address that starts at `at` in `text` ends. In running text, that is at a `|` too, which
 /// ends the cell in a table in Markdown.
+///
+/// Markdown allows a backslash before any punctuation, and a shell puts one before a `?`, `&` or `=`. In
+/// running text, one only belongs to the address from the `?` on, or text after a file's address would
+/// make it another file's.
 priv fn url_end(text: str, at: u64) -> u64 {
     let before = text[..at]
     // A whole address can have a `|` in it, and parentheses: in pairs, or any between angle brackets.
@@ -395,9 +420,22 @@ priv fn url_end(text: str, at: u64) -> u64 {
     let pairs = before.ends_with("](") || before.ends_with("[")
     let first: Option<u64> = .None
     let open: u64 = 0
+    let query = false
     let end = at
     while end < text.len() {
         let c = text.byte(end)
+        if c == '?' { query = true }
+        if c == '\\' && end + 1 < text.len() && is_punctuation(text.byte(end + 1)) {
+            let next = text.byte(end + 1)
+            if next == '?' { query = true }
+            if !query || next == '|' || ends_url(next) {
+                // The page ends a link at any `>`.
+                if !(any || pairs) || next == '<' || next == '>' { break }
+                if first is .None { first = .Some(end) }
+            }
+            end += 2
+            continue
+        }
         if ((c == '(' || c == '|') && (any || pairs)) || (c == ')' && (any || open > 0)) {
             if first is .None { first = .Some(end) }
             if pairs && c != '|' { if c == '(' { open += 1 } else { open -= 1 } }
@@ -408,11 +446,14 @@ priv fn url_end(text: str, at: u64) -> u64 {
     if open == 0 && is_whole(before, text[end..]) { return end }
     // Anywhere else, the first one ends it.
     end = first ?? end
-    // In running text, punctuation at the end belongs to the sentence.
+    // In running text, punctuation at the end belongs to the sentence. With a backslash, that is any
+    // that a signature can't end with.
     while end > at {
         let c = text.byte(end - 1)
-        if c != '.' && c != ',' && c != ';' && c != ':' && c != '!' && c != '?' && c != '*' && c != '_' { break }
-        end -= 1
+        let start = escape_start(text, end - 1)
+        let sentence = c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '*' || c == '_'
+        if !sentence && (start == end - 1 || in_signature(c)) { break }
+        end = start
     }
     end
 }
@@ -485,10 +526,11 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
 }
 
 /// The address of a file stored by Linear, without its query, which only holds a signature that
-/// expires. It starts with `LINEAR_FILES` however that was written, so one file has one address.
+/// expires. It starts with `LINEAR_FILES` however that was written, and has no backslashes that escape
+/// something in Markdown, so one file has one address.
 priv fn file_address(url: str) -> str {
     let path = files_prefix(std.text.ascii_lower_str(url)) ?? LINEAR_FILES.len()
-    "$LINEAR_FILES${url[path..url.find("?") ?? url.len()]}"
+    "$LINEAR_FILES${unescaped(url[path..escape_start(url, url.find("?") ?? url.len())])}"
 }
 
 /// Adds every file stored by Linear that `text` mentions to `into`, once.
@@ -511,25 +553,37 @@ priv fn in_signature(c: u8) -> bool {
 
 /// `url` without a `signature` in its query, and where in `url` it ends. Everything else in it stays.
 /// Only one that isn't `whole`, because it is in running text, can end before `url` does: after its
-/// signature.
+/// signature. Any punctuation in it can have a backslash that escapes it in Markdown.
 priv fn without_signature(url: str, whole: bool) -> (str, u64) {
-    let hash = url.find("#") ?? url.len()
+    let hash = escape_start(url, url.find("#") ?? url.len())
     let at = url[..hash].find("?") ?? hash
-    let out = url[..at].clone()
-    let mark = "?"
-    // Each field of the query starts after the `?` or `&` that is `at`.
+    let start = escape_start(url, at)
+    let out = url[..start].clone()
+    let (first, question) = (start, at)
+    let kept = false
+    // Each field of the query starts after the `?` or `&` that is `at`. With its backslash, that is at
+    // `start`.
     while at < hash {
-        let end = url[..hash].find_from("&", at + 1) ?? hash
-        if url[at + 1..end].starts_with("signature=") {
-            let stop = at + "?signature=".len()
-            while stop < end && (whole || in_signature(url.byte(stop))) { stop += 1 }
+        let next = url[..hash].find_from("&", at + 1) ?? hash
+        let end = escape_start(url, next)
+        if unescaped(url[at + 1..end]).starts_with("signature=") {
+            let stop = if whole { end } else { at + "?signature".len() }
+            while stop < end {
+                let c = if url.byte(stop) == '\\' && stop + 1 < end { stop + 1 } else { stop }
+                if !in_signature(url.byte(c)) { break }
+                stop = c + 1
+            }
             if stop < end { return (out, stop) }
         }
         else {
-            out.push("$mark${url[at + 1..end]}")
-            mark = "&"
+            // The first one that stays gets the `?` as it was. A browser reads a backslash before that as
+            // a `/`, so the one of a `&` would change the path.
+            out.push(if kept { url[start..at + 1] } else { url[first..question + 1] })
+            out.push(url[at + 1..end])
+            kept = true
         }
-        at = end
+        at = next
+        start = end
     }
     out.push(url[hash..])
     (out, url.len())
@@ -551,7 +605,7 @@ priv fn use_copies(text: str, copies: Map<str, str>) -> str {
             .None => {
                 // `url_end` leaves out an `_` at the end, which can be the signature's. With one before
                 // the address too, they are a pair around it.
-                while !rest[..at].ends_with("_") && from < rest.len() && rest.byte(from) == '_' { from += 1 }
+                while !rest[..at].ends_with("_") && (rest[from..].starts_with("_") || rest[from..].starts_with("\\_")) { from += if rest.byte(from) == '_' { 1 } else { 2 } }
                 let (url, length) = without_signature(rest[at..from].clone(), is_whole(rest[..at], rest[end..]))
                 out.push(url)
                 if at + length < from {
