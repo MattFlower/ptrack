@@ -1745,12 +1745,14 @@ test "a Linear import takes signatures out of the title and subtitle of a link t
         assert top.attachments[6].title == "At https://uploads%2elinear%2Eapp/w/plan"
         assert top.issue.description.contains("- [File](https://uploads%2elinear.app/w/plan)") && !top.issue.description.contains("signature")
         // A later run does the same for what an older version of ptrack imported.
-        for (url, creator, uid) in [("https://%75ploads.linear.app/w/old?signature=abc", "Linear", "old1"), ("https://%75ploads.linear.app/w/old?signature=def", "Linear", "old2"), ("https://%75ploads.linear.app/w/old\\?signature=abc", "Linear", "old3"), ("https://%75ploads.linear.app/w/old?signature=mine", "Somebody", "old4")] {
+        for (url, creator, uid) in [("https://%75ploads.linear.app/w/old?signature=abc", "Linear", "old1"), ("https://%75ploads.linear.app/w/old?signature=def", "Linear", "old2"), ("https://%75ploads.linear.app/w/old\\?a=\\&amp;signature=b&%73ignature=abc#c", "Linear", "old3"), ("https://%75ploads.linear.app/w/old?signature=mine", "Somebody", "old4")] {
             run_in(sql"INSERT INTO attachments(issue_id, url, title, creator, created_at, updated_at, uid) SELECT issue_id, $url, 'Old', $creator, 'before', 'before', $uid FROM attachments LIMIT 1")?
         }
+        // This is by somebody in ptrack with that name.
+        run_in(sql"INSERT INTO attachments(issue_id, url, title, creator, creator_id, created_at, updated_at, uid) SELECT issue_id, 'https://uploads.linear.app/w/own?signature=mine', 'Old', 'Linear', 7, 'before', 'before', 'old5' FROM attachments LIMIT 1")?
         let _ = import_linear(data, ["ENG"], false)?
         // No link goes, and one that somebody made in ptrack stays as it is.
-        for (uid, url) in [("old1", "https://%75ploads.linear.app/w/old"), ("old2", "https://%75ploads.linear.app/w/old#"), ("old3", "https://%75ploads.linear.app/w/old/"), ("old4", "https://%75ploads.linear.app/w/old?signature=mine")] {
+        for (uid, url) in [("old1", "https://%75ploads.linear.app/w/old"), ("old2", "https://%75ploads.linear.app/w/old#"), ("old3", "https://%75ploads.linear.app/w/old\\?a=\\&amp;signature=b#c"), ("old4", "https://%75ploads.linear.app/w/old?signature=mine"), ("old5", "https://uploads.linear.app/w/own?signature=mine")] {
             assert sql"SELECT url FROM attachments WHERE uid = $uid".scalar<str>()? == url
         }
         run_in(sql"DELETE FROM attachments WHERE title = 'Old'")?
@@ -1984,9 +1986,9 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
         }
         assert use_copies("$outer$plain?signature=abc $plain?signature=abc", copies) == "$outer$plain?signature=abc /images/42"
     }
-    for text in ["[a](https://example.org/r`\\/$plain?signature=abc)", "[a](<https://example.org/r)\\/$plain?signature=abc>)", "[a](<https://example.org/r`\\/$plain?signature=abc>)"] { assert use_copies(text, copies) == text }
+    for text in ["[a]( https://example.org/r`\\/$plain?signature=abc)", "[a](https://example.org/r]\\/$plain?signature=abc)", "https://[::1]\\/$plain?signature=abc", "https://example.org/?u[]\\=$plain?signature=abc", "[a](https://example.org/r`\\/$plain?signature=abc)", "[a](<https://example.org/r)\\/$plain?signature=abc>)", "[a](<https://example.org/r`\\/$plain?signature=abc>)"] { assert use_copies(text, copies) == text }
     // Without an address before it, and after a bracket with a backslash, it is a file.
-    for before in ["a\\/b\\_", "\\(", "\\<", "https://example.org/a\\ ", "\\*", "|a\\/b|", "`https://example.org`\\*", "`see https://example.org`\\*", "(https://example.org)\\*", "[a](https://example.org)\\*", "[a](https://example.org/b_(c))\\*", "|https://example.org/?a=b|"] {
+    for before in ["a\\/b\\_", "\\(", "\\<", "https://example.org/a\\ ", "\\*", "|a\\/b|", "`https://example.org`\\*", "`see https://example.org`\\*", "[https://example.org]\\_", "[see https://example.org]\\_", "Screenshot?\\(", "(https://example.org)\\*", "[a](https://example.org)\\*", "[a](https://example.org/b_(c))\\*", "|https://example.org/?a=b|"] {
         for file in [plain.clone(), "https\\:\\/\\/uploads.linear.app/w/shot"] {
             assert use_copies("$before$file?x=1&signature=abc", copies) == "$before/images/42"
         }

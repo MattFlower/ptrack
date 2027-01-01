@@ -441,8 +441,9 @@ priv fn starts_after(text: str, at: u64) -> bool {
     // it does past a backtick that someone left unencoded in a query.
     if c == ')' || c == '`' { return files_path(text, at) is .Some }
     // One that opens a link in Markdown, or stands by itself, follows `]` or an end. So does one after
-    // the `?` of a question. With a backslash it is part of the address.
-    if c == '(' && escape_start(text, at - 1) < at - 1 { return false }
+    // the `?` of a question. With a backslash it is part of the address,
+    // unless that is a question.
+    if c == '(' && escape_start(text, at - 1) < at - 1 { return at > 2 && text.byte(at - 3) == '?' }
     if c == '(' { return at == 1 || text.byte(at - 2) == ']' || text.byte(at - 2) == '?' || ends_url(text.byte(at - 2)) }
     if c < 128 { return c != '[' && c != ']' && ends_url(c) }
     let first = at - 1
@@ -805,17 +806,22 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         search = path
         let start = at
         while start > next && !starts_after(lower, start) { start -= 1 }
-        // A parenthesis that closes none of the address ends it before a backslash, as in `(address)\*`, and
-        // so does the backtick after code. Where a link leads, a backtick is part of the address, and
-        // between angle brackets so are both.
+        // A bracket that closes none of the address ends it before a backslash, as in `(address)\*`, and so
+        // does the backtick after code. Where a link leads, only the parenthesis does, and between angle
+        // brackets nothing.
         let angled = lower[..start].ends_with("<")
-        let target = angled || lower[..start].ends_with("](")
-        let open: u64 = 0
+        let target = angled || opens_link(lower[..start])
+        let (open, square): (u64, u64) = (0, 0)
+        // One before the address, as in `[address]`, isn't a part of it.
+        let slash = false
         for i in start..at {
             let c = lower.byte(i)
-            if (c != '(' && c != ')' && c != '`') || escape_start(lower, i) < i { continue }
+            if c == '/' { slash = true }
+            if (c != '(' && c != ')' && c != '[' && c != ']' && c != '`') || escape_start(lower, i) < i { continue }
             if c == '(' { open += 1; continue }
+            if c == '[' { if slash { square += 1 }; continue }
             if c == ')' && open > 0 { open -= 1; continue }
+            if c == ']' && square > 0 { square -= 1; continue }
             if lower.byte(i + 1) == '\\' && !(if c == ')' { angled } else { target }) {
                 start = i + 1
                 target = false
@@ -939,13 +945,18 @@ priv fn without_signature(url: str, whole: bool) -> (str, u64) {
     (out, url.len())
 }
 
-/// `url`, which isn't in Markdown, without a `signature` in its query. A backslash in it escapes nothing:
-/// browsers read one as a `/` in the path, and as itself in the query.
+/// `url`, which isn't in Markdown, without a `signature` in its query. Everything else stays as it is.
 priv fn without_url_signature(url: str) -> str {
-    let query = url.find("?") ?? url.len()
-    let plain = "${url[..query].clone().replace("\\", "/")}${url[query..].clone().replace("\\", "%5C")}"
-    let (clean, _) = without_signature(plain, true)
-    if clean == plain { url.clone() } else { clean }
+    let hash = url.find("#") ?? url.len()
+    let query = url[..hash].find("?") ?? hash
+    if query == hash { return url.clone() }
+    let kept: Vec<str> = []
+    for field in url[query + 1..hash].clone().split("&") {
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, field[..field.find("=") ?? field.len()])
+        if name != "signature" { kept.push(field.clone()) }
+    }
+    "${url[..query]}${if kept.is_empty() { "" } else { "?" }}${std.text.join(kept, "&")}${url[hash..]}"
 }
 
 /// Where the address from `at` to `end` in `text` ends with its signature. `url_end` leaves out an `_` at
@@ -1235,7 +1246,7 @@ priv fn rewrite_texts_in(copies: Map<str, str>, names: [str], own: Set<i64>) nee
     // An attachment has plain text, which can't show a copy. So each address stays, without its signature.
     let none: Map<str, str> = Map.new()
     // An older version of ptrack kept the address of a file as a link if its host has encoded letters.
-    let rows = sql"SELECT a.id, a.issue_id AS issue, a.creator = 'Linear' AS imported, a.url, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '') || ' ' || a.url), '\\', ''), 'uploads.linear.app') > 0 OR instr(a.title || COALESCE(a.subtitle, '') || a.url, '%') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
+    let rows = sql"SELECT a.id, a.issue_id AS issue, a.creator = 'Linear' AND a.creator_id IS NULL AS imported, a.url, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '') || ' ' || a.url), '\\', ''), 'uploads.linear.app') > 0 OR instr(a.title || COALESCE(a.subtitle, '') || a.url, '%') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
     for row in rows {
         let (id, title, subtitle) = (row.id, use_copies(row.title, none), row.subtitle.clone())
         if row.subtitle is .Some(s) { subtitle = .Some(use_copies(s, none)) }
