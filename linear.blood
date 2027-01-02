@@ -410,27 +410,53 @@ priv fn files_prefix(lower: str) -> Option<u64> {
 
 /// Where the path of a file stored by Linear starts, if its address is at `at` in the Markdown `text`.
 /// Any punctuation before that can have a backslash that escapes it, because the page takes that out of
-/// where a link leads. With one before all of it, also in the rest, this is text that `escape_markdown`
+/// where a link leads. With one before all of it, also in the rest, this can be text that `escape_markdown`
 /// wrote, and no file.
 priv fn files_path(text: str, at: u64) -> Option<u64> {
     let .Some((path, plain)) = files_start(text, at, true) else { return .None }
-    if plain || goes_on_plain(text, path) { .Some(path) } else { .None }
+    if plain || stands_alone(text, at) || goes_on_plain(text, at, path) { .Some(path) } else { .None }
 }
 
-/// Whether the word that goes on at `from` in `text` has punctuation that `escape_markdown` would have
-/// escaped. A square bracket doesn't count, because `escape_around_files` puts those around such text.
-/// No address is longer than the limit, which keeps a text full of them from taking long to read.
-priv fn goes_on_plain(text: str, from: u64) -> bool {
-    let at = from
-    while at < text.len() && at - from < MAX_URL {
-        let c = text.byte(at)
-        if c <= ' ' || c == '[' || c == ']' { return false }
-        if c == '\\' && at + 1 < text.len() && is_punctuation(text.byte(at + 1)) { at += 2; continue }
+/// Whether the character before `at` in `text` shows that `escape_markdown` didn't write the address there.
+/// It escapes any punctuation before that. At the start of a word, `escape_around_files` makes a link of a
+/// file's address. Only the `[` of that link can be before an escaped one.
+priv fn stands_alone(text: str, at: u64) -> bool {
+    if at == 0 || text.byte(at - 1) <= ' ' { return true }
+    let c = text.byte(at - 1)
+    if c < 128 { return is_punctuation(c) && c != '[' && escape_start(text, at - 1) == at - 1 }
+    let first = at - 1
+    while first > 0 && text.byte(first) >= 128 && text.byte(first) < 192 { first -= 1 }
+    is_gap(std.text.decode_char(text, first).c)
+}
+
+/// Whether the word with the address at `at` in `text`, and its path at `from`, goes on in a way that
+/// `escape_markdown` wouldn't have written it: with punctuation that it would have escaped. After a `[`, it
+/// is the text of a link that `escape_around_files` made only if that ends with the address, which has no
+/// query.
+///
+/// With another file in the word, this reads no further than the longest address can be after that. Else a
+/// text full of them takes long to read.
+priv fn goes_on_plain(text: str, at: u64, from: u64) -> bool {
+    let label = at > 0 && text.byte(at - 1) == '[' && escape_start(text, at - 1) == at - 1
+    let end = from
+    let query = false
+    let limit = text.len()
+    while end < limit {
+        let c = text.byte(end)
+        if c <= ' ' { return label }
+        if c == '\\' && end + 1 < text.len() && is_punctuation(text.byte(end + 1)) {
+            if text.byte(end + 1) == '?' { query = true }
+            end += 2
+            continue
+        }
+        if c == '[' { return label || !text[end + 1..].starts_with(escape_markdown(LINEAR_FILES)) }
+        if c == ']' { return query || !text[end..].starts_with("](<") }
         if is_punctuation(c) { return true }
-        if c >= 192 && is_gap(std.text.decode_char(text, at).c) { return false }
-        at += 1
+        if c >= 192 && is_gap(std.text.decode_char(text, end).c) { return label }
+        if c == 'h' && limit == text.len() && files_start(text, end, true) is .Some(_) { limit = std.num.min(limit, end + MAX_URL) }
+        end += 1
     }
-    false
+    label
 }
 
 /// The value of a hexadecimal digit.
@@ -1117,9 +1143,35 @@ priv fn use_copies(text: str, copies: Map<str, str>) -> str { use_copies_by(text
 /// once backslashes are escaped: those of addresses with one. It sees any other address later, which still
 /// needs its signature then to show where it ends.
 priv fn without_hidden_signatures(title: str) -> str {
+    if !title.contains("\\") { return title.clone() }
+    // If it is only an address, all of it is, also with a parenthesis that has no other.
+    if files_start(title, 0, true) is .Some(_) && is_one_address(title) {
+        let (url, _) = without_signature(title.clone(), true)
+        return url
+    }
     let none: Map<str, str> = Map.new()
     let label = use_copies_by("[$title](", none, true)
     label["[".len()..label.len() - "](".len()].clone()
+}
+
+/// Whether `text`, which starts with an address, has nothing else in it: no space, angle bracket or other
+/// address. One that is the value of a field in its query is a part of it.
+priv fn is_one_address(text: str) -> bool {
+    if text.contains("<") || text.contains(">") { return false }
+    let plain = std.text.ascii_lower_str(unescaped(text))
+    let next = "https://".len()
+    while (try plain.find_from("://", next)).ok() is .Some(colon) {
+        let before = plain[..colon]
+        if !before.contains("?") || before.contains("#") || !(before.ends_with("=https") || before.ends_with("=http")) { return false }
+        next = colon + "://".len()
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if next.c <= 32 || is_gap(next.c) { return false }
+        at += next.len
+    }
+    true
 }
 
 /// Does what `use_copies` says, or only for addresses with a backslash if `hidden`.
@@ -1442,13 +1494,23 @@ priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails {
 /// `text`, a stored description, with the file's name as the text of each link that an import added with
 /// a cut-off address there, as they did before `link_text`. `find_files` would take that for another file.
 /// Where the file was copied, the link leads to the image, which knows the address it came from.
+///
+/// The text of each such link also loses the signatures that an earlier import hid by escaping backslashes.
 priv fn name_cut_off_in(text: str) -> str needs { sql.Db } fails { Error } {
     let lines: Vec<str> = []
-    for line in text.split("\n") {
+    for stored in text.split("\n") {
+        let line = stored.clone()
         lines.push(line.clone())
         if !line.starts_with("- [") { continue }
         let .Some(close) = (try line.find("](")).ok() else { continue }
         let label = line["- [".len()..close].clone()
+        // `link_text` has only written backslashes in pairs.
+        if label.contains("\\") && !label.replace("\\\\", "").contains("\\") {
+            label = without_hidden_signatures(label.replace("\\\\", "\\")).replace("\\", "\\\\")
+            line = "- [$label${line[close..]}"
+            close = "- [".len() + label.len()
+            lines[lines.len() - 1] = line.clone()
+        }
         if files_prefix(std.text.ascii_lower_str(label)) is .None { continue }
         let at = close + "](".len()
         let address = line[at..url_end(line, at)].clone()
@@ -1624,13 +1686,25 @@ priv fn is_start_of(title: str, file: str) -> bool {
     files_prefix(std.text.ascii_lower_str(given)) is .Some && file.starts_with(file_address(given))
 }
 
+/// `text` as one line that can be the label of a link, without the signatures that escaping its backslashes
+/// would hide.
+priv fn label_of(text: str) -> str { without_hidden_signatures(whole_label_of(text)) }
+
+/// `text` as one line that can be the label of a link.
+priv fn whole_label_of(text: str) -> str { tidy(text, std.u64.MAX, "").replace("[", "(").replace("]", ")") }
+
 /// The text of the link to `address` in a description. A file kept at Linear goes by its name if it has
 /// no title, or only its address as one, because `find_files` would take a cut-off address for another
 /// file. Backslashes are escaped, or the page would read one at the end and the `]` after it as a
 /// bracket in the text. Before that, the signatures go that this would hide.
-priv fn link_text(title: str, address: str) -> str {
-    let label = tidy(title, std.u64.MAX, "").replace("[", "(").replace("]", ")")
-    let (text, fallback) = (without_hidden_signatures(label), address.clone())
+priv fn link_text(title: str, address: str) -> str { link_text_by(label_of(title), label_of(address), title, address) }
+
+/// The same with every signature, for an issue where somebody put it on purpose.
+priv fn signed_link_text(title: str, address: str) -> str { link_text_by(whole_label_of(title), whole_label_of(address), title, address) }
+
+/// The text of the link to `address`: `label`, or `instead` if that is empty.
+priv fn link_text_by(label: str, instead: str, title: str, address: str) -> str {
+    let (text, fallback) = (label.clone(), instead.clone())
     if files_prefix(std.text.ascii_lower_str(address)) is .Some {
         let file = file_address(address)
         if is_start_of(title, file) { text = "" }
