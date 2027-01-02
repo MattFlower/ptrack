@@ -450,34 +450,69 @@ priv fn encoded_byte(text: str, at: u64) -> Option<u8> {
 }
 
 /// Where the path of a file stored by Linear starts, if its address is at `at` in `text`, and whether any
-/// punctuation before that has no backslash. Capitals make no difference there, and neither does
-/// percent-encoding in the host, such as `%2e` for a dot or `%75` for a `u`. Only if it `escapes` can
-/// punctuation have a backslash, also the `%` of an encoded letter.
+/// punctuation before that has no backslash. Only if it `escapes` can punctuation have one.
+///
+/// This reads what comes before the path as a browser does. The host can be percent-encoded, or have
+/// other characters that stand for its letters, such as `ｕ`. The port can start with zeros, and a
+/// backslash that escapes nothing is the `/` after the host.
 priv fn files_start(text: str, at: u64, escapes: bool) -> Option<(u64, bool)> {
-    for start in [LINEAR_FILES, "https://uploads.linear.app:443/"] {
-        let end = at
-        let same: u64 = 0
-        let plain = false
-        while same < start.len() && end < text.len() {
-            let c = start.byte(same)
-            let escaped = escapes && text.byte(end) == '\\' && end + 1 < text.len() && (is_punctuation(c) || text.byte(end + 1) == '%')
-            if escaped { end += 1 }
-            let given = text.byte(end)
-            let length: u64 = 1
-            // The port, which follows the host, has no letters or dots.
-            let host = same >= "https://".len() && (c == '.' || (c >= 'a' && c <= 'z'))
-            if host && encoded_byte(text, end) is .Some(byte) {
-                given = byte
-                length = "%2e".len()
-            }
-            if !escaped && (is_punctuation(c) || length > 1) { plain = true }
-            if given != c && !(given >= 'A' && given <= 'Z' && given + 32 == c) { break }
-            end += length
-            same += 1
+    let end = at
+    let plain = false
+    let scheme = "https://"
+    for i in 0..scheme.len() {
+        let c = scheme.byte(i)
+        if c == ':' || c == '/' {
+            if escapes && end < text.len() && text.byte(end) == '\\' { end += 1 } else { plain = true }
         }
-        if same == start.len() { return .Some((end, plain)) }
+        if end >= text.len() { return .None }
+        let given = text.byte(end)
+        if given != c && !(given >= 'A' && given <= 'Z' && given + 32 == c) { return .None }
+        end += 1
     }
-    .None
+    let host = ""
+    // This ends before the `:` of another address, so it reads each byte of a text only once.
+    while end < text.len() {
+        let escaped = escapes && text.byte(end) == '\\' && end + 1 < text.len() && (text.byte(end + 1) == '.' || text.byte(end + 1) == '%')
+        if escaped { end += 1 }
+        let next = std.text.decode_char(text, end)
+        let c = text.byte(end)
+        if c == '/' || c == ':' || c == '?' || c == '#' || ends_url(c) || (c >= 128 && is_gap(next.c)) { break }
+        if !escaped && is_punctuation(c) { plain = true }
+        host.push(text[end..end + next.len])
+        end += next.len
+    }
+    if !is_files_host(host) { return .None }
+    let colon = if escapes && text[end..].starts_with("\\:") { end + 1 } else { end }
+    if colon < text.len() && text.byte(colon) == ':' {
+        if colon == end { plain = true }
+        end = colon + 1
+        let from = end
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        let digit = from
+        while digit < end && text.byte(digit) == '0' { digit += 1 }
+        // Without a number, it is the port that `https` has anyway.
+        if end > from && text[digit..end] != "443" { return .None }
+    }
+    if end >= text.len() { return .None }
+    if text.byte(end) == '/' { return .Some((end + 1, true)) }
+    if text.byte(end) != '\\' { return .None }
+    if !escapes || end + 1 >= text.len() || !is_punctuation(text.byte(end + 1)) { return .Some((end + 1, true)) }
+    // Two backslashes are one that isn't Markdown's.
+    if text.byte(end + 1) == '/' || text.byte(end + 1) == '\\' { .Some((end + 2, plain)) } else { .None }
+}
+
+/// Whether a browser reads `host`, from an address, as the one where Linear stores files.
+priv fn is_files_host(host: str) -> bool {
+    let name = "uploads.linear.app"
+    if std.text.ascii_lower_str(host) == name { return true }
+    // Anything else that leads there has one of these.
+    let other = host.contains("%")
+    for i in 0..host.len() { if host.byte(i) >= 128 { other = true } }
+    if !other { return false }
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, host)
+    let read = std.url.domain_to_ascii(plain) catch { _ => return false }
+    read == name
 }
 
 /// Whether an address in a text can't go on past this byte. A backtick opens and closes code in
@@ -494,6 +529,8 @@ priv fn is_gap(c: u32) -> bool { is_wide_space(c) || (is_control(c) && !is_bidi(
 priv fn starts_after(text: str, at: u64) -> bool {
     let c = text.byte(at - 1)
     if c == '\\' && at < text.len() && is_punctuation(text.byte(at)) { return false }
+    // So is any after a `]` that closes nothing.
+    if c == '\\' && at > 1 && text.byte(at - 2) == ']' && label_start(text, at - 2) is .None { return false }
     // Only one right before the file ends what came before it. Further back the address went on, as
     // it does past a backtick that someone left unencoded in a query.
     if c == ')' || c == '`' { return files_path(text, at) is .Some }
@@ -709,7 +746,7 @@ priv fn url_end(text: str, at: u64) -> u64 {
     end = first ?? end
     // In running text, punctuation at the end belongs to the sentence. With a backslash, that is any
     // that a signature can't end with.
-    while end > at {
+    while end > (path ?? at) {
         let c = text.byte(end - 1)
         let start = escape_start(text, end - 1)
         let sentence = c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '*' || c == '_'
@@ -872,7 +909,7 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         if target && !is_whole(lower[..start], lower[url_end(lower, start)..]) { angled = false; target = false }
         let (open, square): (u64, u64) = (0, 0)
         // One before the address, as in `[address]`, isn't a part of it.
-        let slash = false
+        let (slash, ended) = (false, false)
         for i in start..at {
             let c = lower.byte(i)
             if c == '/' { slash = true }
@@ -881,6 +918,10 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
             if c == '[' { if slash { square += 1 }; continue }
             if c == ')' && open > 0 { open -= 1; continue }
             if c == ']' && square > 0 { square -= 1; continue }
+            // The page has one that closes nothing in the address, such as in a reference's.
+            // But not after the end of the address, as in `(address)]`.
+            if c == ']' && !ended && label_start(lower, i) is .None { continue }
+            if slash && !(if c == ')' { angled } else { target }) { ended = true; target = false }
             if lower.byte(i + 1) == '\\' && !(if c == ')' { angled } else { target }) {
                 start = i + 1
                 target = false
@@ -918,8 +959,10 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
 /// something in Markdown, so one file has one address.
 priv fn file_address(url: str) -> str {
     // What showed that this is a file can come after `url`, so it isn't asked again.
-    let path = if files_start(url, 0, true) is .Some((start, _)) { start } else { LINEAR_FILES.len() }
-    "$LINEAR_FILES${unescaped(url[path..escape_start(url, url.find("?") ?? url.len())])}"
+    let path = if files_start(url, 0, true) is .Some((start, _)) { start } else { files_prefix(std.text.ascii_lower_str(url)) ?? LINEAR_FILES.len() }
+    // A backslash right before the `?` can be the one that ends the host.
+    let end = std.num.max(path, escape_start(url, url.find("?") ?? url.len()))
+    "$LINEAR_FILES${unescaped(url[path..end])}"
 }
 
 /// Adds every file stored by Linear that `text` mentions to `into`, once.
@@ -1388,12 +1431,11 @@ priv struct TextRow { id: i64, text: str }
 @derive(sql.Row)
 priv struct AttachmentTextRow { id: i64, issue: i64, imported: bool, url: str, title: str, subtitle: Option<str> }
 
-/// Imported descriptions and comments that can still mention Linear. The dot can have a backslash before
-/// it, and any part of the host can be percent-encoded, as in an attachment's title and subtitle. So this
-/// has every text with a `%`, and what reads the text tells whether that is in such a host.
+/// Imported descriptions and comments that can still mention Linear, which are those with any address. Its
+/// host can be written in too many ways to look for here, as in an attachment, so what reads the text does.
 priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails { Error } {
-    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(replace(lower(c.body), '\\', ''), 'linear.app') > 0 OR instr(c.body, '%') > 0" }
-        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(replace(lower(i.description), '\\', ''), 'linear.app') > 0 OR instr(i.description, '%') > 0" }
+    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(lower(c.body), 'https') > 0" }
+        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(lower(i.description), 'https') > 0" }
     q.query_as<TextRow>() catch { e => fail storage(e) }
 }
 
@@ -1439,7 +1481,7 @@ priv fn rewrite_texts_in(copies: Map<str, str>, issues: Map<str, str>) needs { s
     // An attachment has plain text, which can't show a copy. So each address stays, without its signature.
     let none: Map<str, str> = Map.new()
     // An older version of ptrack kept the address of a file as a link if its host has encoded letters.
-    let rows = sql"SELECT a.id, a.issue_id AS issue, a.creator = 'Linear' AND a.creator_id IS NULL AS imported, a.url, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '') || ' ' || a.url), '\\', ''), 'uploads.linear.app') > 0 OR instr(a.title || COALESCE(a.subtitle, '') || a.url, '%') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
+    let rows = sql"SELECT a.id, a.issue_id AS issue, a.creator = 'Linear' AND a.creator_id IS NULL AS imported, a.url, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(lower(a.title || ' ' || COALESCE(a.subtitle, '') || ' ' || a.url), 'https') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
     for row in rows {
         let (id, title, subtitle) = (row.id, use_copies(row.title, none), row.subtitle.clone())
         if row.subtitle is .Some(s) { subtitle = .Some(use_copies(s, none)) }
