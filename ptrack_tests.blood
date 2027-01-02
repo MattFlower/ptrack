@@ -2015,6 +2015,9 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     two.insert("https://uploads.linear.app/w/two", "2")
     assert use_copies("`[a](https://uploads.linear.app/w/one?signature=A`\\*https://uploads.linear.app/w/two?signature=B)", two) == "`[a](/images/1`\\*/images/2)"
     assert use_copies("` [a](https://uploads.linear.app/w/one?size=small`source=https://uploads.linear.app/w/two)", two) == "` [a](/images/1`source=/images/2)"
+    assert use_copies("` [a](https://uploads.linear.app/w/one?size=small`signature=https://uploads.linear.app/w/two)", two) == "` [a](/images/1`signature=/images/2)"
+    assert use_copies("`[a](https://uploads.linear.app/w/one`signature=x#`https://uploads.linear.app/w/two?signature=B)", two) == "`[a](/images/1`signature=x#`/images/2)"
+    assert !use_copies("`[a](https://uploads.linear.app/w/a`b?signature=abc`https://uploads.linear.app/w/b)", none).contains("signature")
     // A backtick in a file's address can look like the end of code, or be that. The signature after it goes too.
     for before in ["note `open\n\u{a0}- ", "~~x\u{2028} [a](https://example.org/~~p`q) ", "<https://example.org/a)b`c> ", "```\nexample `name ", "example `name "] {
         assert use_copies("$before[file](https://uploads.linear.app/w/a`b?signature=abc)", none) == "$before[file](https://uploads.linear.app/w/a`b)"
