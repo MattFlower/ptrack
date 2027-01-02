@@ -898,7 +898,7 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         if target && !is_whole(lower[..start], lower[url_end(lower, start)..]) { angled = false; target = false }
         let (open, square): (u64, u64) = (0, 0)
         // One before the address, as in `[address]`, isn't a part of it.
-        let slash = false
+        let (slash, ended) = (false, false)
         for i in start..at {
             let c = lower.byte(i)
             if c == '/' { slash = true }
@@ -908,7 +908,9 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
             if c == ')' && open > 0 { open -= 1; continue }
             if c == ']' && square > 0 { square -= 1; continue }
             // The page has one that closes nothing in the address, such as in a reference's.
-            if c == ']' && label_start(lower, i) is .None { continue }
+            // But not after the end of the address, as in `(address)]`.
+            if c == ']' && !ended && label_start(lower, i) is .None { continue }
+            if slash && !(if c == ')' { angled } else { target }) { ended = true; target = false }
             if lower.byte(i + 1) == '\\' && !(if c == ')' { angled } else { target }) {
                 start = i + 1
                 target = false
