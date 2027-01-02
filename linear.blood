@@ -376,9 +376,26 @@ priv fn goes_on_plain(text: str, from: u64) -> bool {
     false
 }
 
+/// The value of a hexadecimal digit.
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// The ASCII character that is percent-encoded at `at` in `text`, such as `%75` for a `u`.
+priv fn encoded_byte(text: str, at: u64) -> Option<u8> {
+    if at + 2 >= text.len() || text.byte(at) != '%' { return .None }
+    let .Some(high) = hex_digit(text.byte(at + 1)) else { return .None }
+    let .Some(low) = hex_digit(text.byte(at + 2)) else { return .None }
+    if high < 8 { .Some(high * 16 + low) } else { .None }
+}
+
 /// Where the path of a file stored by Linear starts, if its address is at `at` in `text`, and whether any
-/// punctuation before that has no backslash. Capitals make no difference there, and a browser reads a
-/// `%2e` in the host as a dot. Only if it `escapes` can punctuation have a backslash.
+/// punctuation before that has no backslash. Capitals make no difference there, and neither does
+/// percent-encoding in the host, such as `%2e` for a dot or `%75` for a `u`. Only if it `escapes` can
+/// punctuation have a backslash, also the `%` of an encoded letter.
 priv fn files_start(text: str, at: u64, escapes: bool) -> Option<(u64, bool)> {
     for start in [LINEAR_FILES, "https://uploads.linear.app:443/"] {
         let end = at
@@ -386,13 +403,19 @@ priv fn files_start(text: str, at: u64, escapes: bool) -> Option<(u64, bool)> {
         let plain = false
         while same < start.len() && end < text.len() {
             let c = start.byte(same)
-            if is_punctuation(c) {
-                if escapes && text.byte(end) == '\\' && end + 1 < text.len() { end += 1 } else { plain = true }
-            }
+            let escaped = escapes && text.byte(end) == '\\' && end + 1 < text.len() && (is_punctuation(c) || text.byte(end + 1) == '%')
+            if escaped { end += 1 }
             let given = text.byte(end)
-            if c == '.' && (text[end..].starts_with("%2e") || text[end..].starts_with("%2E")) { end += "%2e".len() }
-            else if given == c || (given >= 'A' && given <= 'Z' && given + 32 == c) { end += 1 }
-            else { break }
+            let length: u64 = 1
+            // The port, which follows the host, has no letters or dots.
+            let host = same >= "https://".len() && (c == '.' || (c >= 'a' && c <= 'z'))
+            if host && encoded_byte(text, end) is .Some(byte) {
+                given = byte
+                length = "%2e".len()
+            }
+            if !escaped && (is_punctuation(c) || length > 1) { plain = true }
+            if given != c && !(given >= 'A' && given <= 'Z' && given + 32 == c) { break }
+            end += length
             same += 1
         }
         if same == start.len() { return .Some((end, plain)) }
@@ -409,14 +432,18 @@ priv fn ends_url(c: u8) -> bool { c <= ' ' || c == '(' || c == ')' || c == '<' |
 priv fn is_gap(c: u32) -> bool { is_wide_space(c) || (is_control(c) && !is_bidi(c)) }
 
 /// Whether what comes before `at` is no part of an address that goes on there. Square brackets can
-/// be, around an IPv6 host, and so can parentheses inside it. A space outside ASCII can't.
+/// be, around an IPv6 host, and so can parentheses inside it. A space outside ASCII can't. A backslash
+/// that escapes punctuation is part of the address too, because the page takes it out of where that leads.
 priv fn starts_after(text: str, at: u64) -> bool {
     let c = text.byte(at - 1)
+    if c == '\\' && at < text.len() && is_punctuation(text.byte(at)) { return false }
     // Only one right before the file ends what came before it. Further back the address went on, as
     // it does past a backtick that someone left unencoded in a query.
     if c == ')' || c == '`' { return files_path(text, at) is .Some }
     // One that opens a link in Markdown, or stands by itself, follows `]` or an end. So does one after
-    // the `?` of a question.
+    // the `?` of a question. With a backslash it is part of the address,
+    // unless that is a question.
+    if c == '(' && escape_start(text, at - 1) < at - 1 { return at > 2 && text.byte(at - 3) == '?' }
     if c == '(' { return at == 1 || text.byte(at - 2) == ']' || text.byte(at - 2) == '?' || ends_url(text.byte(at - 2)) }
     if c < 128 { return c != '[' && c != ']' && ends_url(c) }
     let first = at - 1
@@ -684,6 +711,18 @@ priv fn is_divider(line: str) -> bool {
     columns > 1
 }
 
+/// Whether the `://` of an address is at `at` in `text`. Each character can have a backslash before it.
+priv fn starts_host(text: str, at: u64) -> bool {
+    if text.byte(at) != ':' { return false }
+    let next = at + 1
+    for _ in 0..2 {
+        if next < text.len() && text.byte(next) == '\\' { next += 1 }
+        if next >= text.len() || text.byte(next) != '/' { return false }
+        next += 1
+    }
+    true
+}
+
 /// `line`, a row of a table in Markdown, with a line break for each `|` that ends a cell.
 ///
 /// One in the query of an address doesn't if the query goes on after it with another field, as in
@@ -705,7 +744,7 @@ priv fn split_cells(line: str) -> str {
                 let field = false
                 more = false
                 known = at + 1
-                while known < line.len() && !more && line.byte(known) != '#' && !starts_after(line, known + 1) && !(line.byte(known) == ':' && line[known..].starts_with("://")) {
+                while known < line.len() && !more && line.byte(known) != '#' && !starts_after(line, known + 1) && !starts_host(line, known) {
                     // The name of a field has no `|` in it, so this holds for each `|` on the way.
                     if line.byte(known) == '&' || line.byte(known) == '|' { field = line.byte(known) == '&' }
                     more = field && line.byte(known) == '='
@@ -717,7 +756,8 @@ priv fn split_cells(line: str) -> str {
             from = at + 1
         }
         else if c == '/' {
-            if at == word || line.byte(at - 1) == '/' { address = true }
+            let start = escape_start(line, at)
+            if start == word || line.byte(start - 1) == '/' { address = true }
             continue
         }
         else if c == '?' {
@@ -766,8 +806,30 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         search = path
         let start = at
         while start > next && !starts_after(lower, start) { start -= 1 }
-        // Before `next` is an address looked at already. Going back no further reads each byte once.
-        let joined = start == next && next > 0
+        // A bracket that closes none of the address ends it before a backslash, as in `(address)\*`, and so
+        // does the backtick after code. Where a link leads, only the parenthesis does, and between angle
+        // brackets nothing.
+        let angled = lower[..start].ends_with("<")
+        let target = angled || opens_link(lower[..start])
+        let (open, square): (u64, u64) = (0, 0)
+        // One before the address, as in `[address]`, isn't a part of it.
+        let slash = false
+        for i in start..at {
+            let c = lower.byte(i)
+            if c == '/' { slash = true }
+            if (c != '(' && c != ')' && c != '[' && c != ']' && c != '`') || escape_start(lower, i) < i { continue }
+            if c == '(' { open += 1; continue }
+            if c == '[' { if slash { square += 1 }; continue }
+            if c == ')' && open > 0 { open -= 1; continue }
+            if c == ']' && square > 0 { square -= 1; continue }
+            if lower.byte(i + 1) == '\\' && !(if c == ')' { angled } else { target }) {
+                start = i + 1
+                target = false
+            }
+        }
+        // Before `next` is an address looked at already. Going back no further reads each byte once. A
+        // file's address in running text ended at a backslash, so this isn't part of that.
+        let joined = start == next && next > 0 && !(next == from && lower.byte(from) == '\\')
         // At `from` a file's address ended. With a `|` after that, this is in another cell of a table,
         // which starts after the last one.
         if joined && next == from {
@@ -778,7 +840,7 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
                 joined = false
             }
         }
-        let before = lower[start..at].clone()
+        let before = unescaped(lower[start..at])
         // A link within a site has no `://`, but its query starts at a `?`. Not a query: a Makefile's
         // `NAME?=`, which sets a default, and a `?` in a Markdown reference's name. Such a name ends
         // in `]:`, and after a space in it, its `[` is no longer in `before`.
@@ -881,6 +943,20 @@ priv fn without_signature(url: str, whole: bool) -> (str, u64) {
     }
     out.push(url[hash..])
     (out, url.len())
+}
+
+/// `url`, which isn't in Markdown, without a `signature` in its query. Everything else stays as it is.
+priv fn without_url_signature(url: str) -> str {
+    let hash = url.find("#") ?? url.len()
+    let query = url[..hash].find("?") ?? hash
+    if query == hash { return url.clone() }
+    let kept: Vec<str> = []
+    for field in url[query + 1..hash].clone().split("&") {
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, field[..field.find("=") ?? field.len()])
+        if name != "signature" { kept.push(field.clone()) }
+    }
+    "${url[..query]}${if kept.is_empty() { "" } else { "?" }}${std.text.join(kept, "&")}${url[hash..]}"
 }
 
 /// Where the address from `at` to `end` in `text` ends with its signature. `url_end` leaves out an `_` at
@@ -1117,13 +1193,14 @@ priv fn use_identifiers_in(text: str, names: [str], own: Set<i64>) -> str needs 
 priv struct TextRow { id: i64, text: str }
 
 @derive(sql.Row)
-priv struct AttachmentTextRow { id: i64, title: str, subtitle: Option<str> }
+priv struct AttachmentTextRow { id: i64, issue: i64, imported: bool, url: str, title: str, subtitle: Option<str> }
 
-/// Imported descriptions and comments that still mention Linear. The dot can have a
-/// backslash before it or be percent-encoded, as in an attachment's title and subtitle.
+/// Imported descriptions and comments that can still mention Linear. The dot can have a backslash before
+/// it, and any part of the host can be percent-encoded, as in an attachment's title and subtitle. So this
+/// has every text with a `%`, and what reads the text tells whether that is in such a host.
 priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails { Error } {
-    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(replace(replace(lower(c.body), '\\', ''), '%2e', '.'), 'linear.app') > 0" }
-        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(replace(replace(lower(i.description), '\\', ''), '%2e', '.'), 'linear.app') > 0" }
+    let q = if comments { sql"SELECT c.id, c.body AS text FROM comments c JOIN imports m ON m.issue_id = c.issue_id WHERE instr(replace(lower(c.body), '\\', ''), 'linear.app') > 0 OR instr(c.body, '%') > 0" }
+        else { sql"SELECT i.id, i.description AS text FROM issues i JOIN imports m ON m.issue_id = i.id WHERE instr(replace(lower(i.description), '\\', ''), 'linear.app') > 0 OR instr(i.description, '%') > 0" }
     q.query_as<TextRow>() catch { e => fail storage(e) }
 }
 
@@ -1168,11 +1245,21 @@ priv fn rewrite_texts_in(copies: Map<str, str>, names: [str], own: Set<i64>) nee
     }
     // An attachment has plain text, which can't show a copy. So each address stays, without its signature.
     let none: Map<str, str> = Map.new()
-    let rows = sql"SELECT a.id, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '')), '\\', ''), '%2e', '.'), 'uploads.linear.app') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
+    // An older version of ptrack kept the address of a file as a link if its host has encoded letters.
+    let rows = sql"SELECT a.id, a.issue_id AS issue, a.creator = 'Linear' AND a.creator_id IS NULL AS imported, a.url, a.title, a.subtitle FROM attachments a JOIN imports m ON m.issue_id = a.issue_id WHERE instr(replace(lower(a.title || ' ' || COALESCE(a.subtitle, '') || ' ' || a.url), '\\', ''), 'uploads.linear.app') > 0 OR instr(a.title || COALESCE(a.subtitle, '') || a.url, '%') > 0".query_as<AttachmentTextRow>() catch { e => fail storage(e) }
     for row in rows {
         let (id, title, subtitle) = (row.id, use_copies(row.title, none), row.subtitle.clone())
         if row.subtitle is .Some(s) { subtitle = .Some(use_copies(s, none)) }
-        if title != row.title || subtitle != row.subtitle { run_in(sql"UPDATE attachments SET title = $title, subtitle = $subtitle, updated_at = ${sql.frag(NOW)} WHERE id = $id")? }
+        let (issue, url) = (row.issue, row.url.clone())
+        if row.imported && files_prefix(std.text.ascii_lower_str(url)) is .Some { url = without_url_signature(url) }
+        if title == row.title && subtitle == row.subtitle && url == row.url { continue }
+        // An issue has each address once. With a `#` at the end, it still leads to the same file.
+        while url != row.url {
+            let taken = sql"SELECT count(*) FROM attachments WHERE issue_id = $issue AND url = $url AND id <> $id".scalar<i64>() catch { e => fail storage(e) }
+            if taken == 0 { break }
+            url.push("#")
+        }
+        run_in(sql"UPDATE attachments SET url = $url, title = $title, subtitle = $subtitle, updated_at = ${sql.frag(NOW)} WHERE id = $id")?
     }
 }
 
