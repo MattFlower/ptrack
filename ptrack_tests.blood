@@ -746,6 +746,14 @@ test "a link that a Linear import adds to a description keeps the backslashes of
     assert link_text(" ", "See https://uploads\\.linear.app/w/b?signature=abc") == "See https://uploads\\\\.linear.app/w/b"
     assert link_text("", "https\\://uploads.linear.app/w/b?signature=abc") == "https\\\\://uploads.linear.app/w/b"
     assert link_text("", "https\\://uploads.linear.app/w/b?signature=abc(private") == "https\\\\://uploads.linear.app/w/b"
+    // An address in its query is a part of it.
+    assert link_text("", "https\\://uploads.linear.app/w/b).pdf?from=https://example.org/&signature=abc") == "https\\\\://uploads.linear.app/w/b).pdf?from=https://example.org/"
+    // Another address after it, without a space, isn't a part of it.
+    for (title, left) in [
+        ("https\\://uploads.linear.app/w/b#one<https\\://uploads.linear.app/w/c?signature=abc>", "https\\://uploads.linear.app/w/b#one<https\\://uploads.linear.app/w/c>"),
+        ("https\\://uploads.linear.app/w/b#one<br>https\\://uploads.linear.app/w/c?signature=abc", "https\\://uploads.linear.app/w/b#one<br>https\\://uploads.linear.app/w/c"),
+        ("https\\://uploads.linear.app/w/b<br>https://example.org/report?signature=keep", "https\\://uploads.linear.app/w/b<br>https://example.org/report?signature=keep"),
+    ] { assert link_text(title, file) == left.replace("\\", "\\\\") }
     let escaped = escape_markdown("https://uploads.linear.app/w/b")
     assert link_text("", "$escaped${escape_markdown("?signature=abc")} now") == "$escaped now".replace("\\", "\\\\")
     // A backslash in the path or query hides it too.

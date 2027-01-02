@@ -1102,7 +1102,7 @@ priv fn use_copies(text: str, copies: Map<str, str>) -> str { use_copies_by(text
 priv fn without_hidden_signatures(title: str) -> str {
     if !title.contains("\\") { return title.clone() }
     // If it is only an address, all of it is, also with a parenthesis that has no other.
-    if files_start(title, 0, true) is .Some(_) && is_one_word(title) {
+    if files_start(title, 0, true) is .Some(_) && is_one_address(title) {
         let (url, _) = without_signature(title.clone(), true)
         return url
     }
@@ -1111,8 +1111,17 @@ priv fn without_hidden_signatures(title: str) -> str {
     label["[".len()..label.len() - "](".len()].clone()
 }
 
-/// Whether `text` has no spaces.
-priv fn is_one_word(text: str) -> bool {
+/// Whether `text`, which starts with an address, has nothing else in it: no space, angle bracket or other
+/// address. One that is the value of a field in its query is a part of it.
+priv fn is_one_address(text: str) -> bool {
+    if text.contains("<") || text.contains(">") { return false }
+    let plain = std.text.ascii_lower_str(unescaped(text))
+    let next = "https://".len()
+    while (try plain.find_from("://", next)).ok() is .Some(colon) {
+        let before = plain[..colon]
+        if !before.contains("?") || before.contains("#") || !(before.ends_with("=https") || before.ends_with("=http")) { return false }
+        next = colon + "://".len()
+    }
     let at: u64 = 0
     while at < text.len() {
         let next = std.text.decode_char(text, at)
