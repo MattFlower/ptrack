@@ -745,6 +745,9 @@ test "a link that a Linear import adds to a description keeps the backslashes of
     // Without a title, the address is the label.
     assert link_text(" ", "See https://uploads\\.linear.app/w/b?signature=abc") == "See https://uploads\\\\.linear.app/w/b"
     assert link_text("", "https\\://uploads.linear.app/w/b?signature=abc") == "https\\\\://uploads.linear.app/w/b"
+    assert link_text("", "https\\://uploads.linear.app/w/b?signature=abc(private") == "https\\\\://uploads.linear.app/w/b"
+    let escaped = escape_markdown("https://uploads.linear.app/w/b")
+    assert link_text("", "$escaped${escape_markdown("?signature=abc")} now") == "$escaped now".replace("\\", "\\\\")
     // A backslash in the path or query hides it too.
     assert link_text("https://uploads.linear.app/w/a\\)?signature=abc", file) == "https://uploads.linear.app/w/a\\\\)"
     assert link_text("https://uploads.linear.app/w/b?signature\\=abc", file) == "https://uploads.linear.app/w/b"
@@ -1997,14 +2000,16 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     assert use_copies("See $full$signature.", none) == "See $full."
     assert use_copies("$full\\?signature=abc", none) == full
     // Also where the address ends at a space, or goes on with brackets or for long.
-    for (before, after) in [("[a](", " \"Title\")"), ("[a](", " )"), ("[a]( <", "> 'b')"), ("", " now"), ("See ", "\nnow")] {
+    for (before, after) in [("[a](", " \"Title\")"), ("[a](", " )"), ("[a]( <", "> 'b')"), ("", " now"), ("See ", "\nnow"), ("See\u{a0}", " now"), ("[plan]:", " \"Title\""), ("[", " now](/a)"), ("|", " text|"), ("a\n|b|", " text|")] {
         assert use_copies("$before$full$signature$after", none) == "$before$full$after"
         assert use_copies("$before$full$signature$after", copies) == "$before/images/42$after"
     }
     let long = "a".repeat(5000)
-    for (before, name, after) in [("[a](", "[1].pdf", ")"), ("(", "[1].pdf", ")"), ("[a](", long.clone(), ")"), ("(", long, ")")] {
+    for (before, name, after) in [("[a](", "[1].pdf", ")"), ("(", "[1].pdf", ")"), ("[a](", long.clone(), ")"), ("(", long.clone(), ")")] {
         assert use_copies("$before$full$name?signature=abc$after", none) == "$before$full$name$after"
     }
+    // The start of an address in a name isn't another file.
+    for before in ["(", "["] { assert use_copies("$before${full}https\\:$long?signature=abc)", none) == "$before${full}https\\:$long)" }
     assert use_copies("[$full$signature](<$full$signature>)", none) == "[$full](<$full>)"
     // A backslash before punctuation doesn't end the address around a file.
     for outer in ["https://example.org/r\\/", "https://example.org/r\\(v\\/", "https://example.org/r(a)\\/", "https://example.org/r\\\\/", "https\\:\\/\\/example\\.org\\/r\\/", "https://example.org/r\\_a/", "\\/\\/example.org\\/r\\/", "\\/r\\?u\\=", "https://example.org/?a=b|c\\&d=", "https\\:\\/\\/example.org\\/?a=b|c&d="] {
@@ -2830,7 +2835,7 @@ test "moving a link into the description when upgrading keeps no signature of a 
         run_in(sql"INSERT INTO imports(source, issue_id) VALUES('i1', 1)")?
         let url = "https://example.org/${"a".repeat(MAX_URL - 23)}\u{202e}"
         let file = "https://uploads.linear.app/w/plan"
-        let (title, note) = ("See $file?signature=abc", "At $file?signature=abc or https\\://uploads\\.linear.app/w/b?signature=def")
+        let (title, note) = ("See $file?signature=abc or https\\://uploads.linear.app/w/c?signature=ghi", "At $file?signature=abc or https\\://uploads\\.linear.app/w/b?signature=def")
         for issue in [1i64, 2] {
             let uid = "a-$issue"
             run_in(sql"INSERT INTO attachments(issue_id, url, title, subtitle, creator, created_at, updated_at, uid) VALUES($issue, $url, $title, $note, 'Sam', '2025', '2025', $uid)")?
@@ -2838,10 +2843,12 @@ test "moving a link into the description when upgrading keeps no signature of a 
         migrate()?
         let moved = get_issue("PT-1")?
         assert moved.attachments.is_empty()
-        assert moved.issue.description.starts_with("- [See $file](https://example.org/") && !moved.issue.description.contains("signature")
+        assert moved.issue.description.starts_with("- [See $file or https\\\\://uploads.linear.app/w/c](https://example.org/") && !moved.issue.description.contains("signature")
         assert moved.issue.description.ends_with(" — At [${escape_markdown(file)}](<$file>) or [${escape_markdown("https://uploads.linear.app/w/b")}](<https\\://uploads\\.linear.app/w/b>)")
         // Somebody put the signature into the other one on purpose.
-        assert get_issue("PT-2")?.issue.description.contains("signature=abc")
+        let own = get_issue("PT-2")?.issue.description
+        assert own.starts_with("- [See $file?signature=abc or https\\\\://uploads.linear.app/w/c?signature=ghi](https://example.org/")
+        assert own.ends_with(" — ${escape_markdown(note)}")
     }
 }
 

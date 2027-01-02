@@ -414,42 +414,49 @@ priv fn files_prefix(lower: str) -> Option<u64> {
 /// wrote, and no file.
 priv fn files_path(text: str, at: u64) -> Option<u64> {
     let .Some((path, plain)) = files_start(text, at, true) else { return .None }
-    if plain || stands_alone(text, at) || goes_on_plain(text, path) { .Some(path) } else { .None }
+    if plain || stands_alone(text, at) || goes_on_plain(text, at, path) { .Some(path) } else { .None }
 }
 
-/// Whether the address at `at` in `text` is where a link leads, or starts a word. `escape_around_files`
-/// makes a link of a file's address there, so it leaves none as text.
+/// Whether the character before `at` in `text` shows that `escape_markdown` didn't write the address there.
+/// It escapes any punctuation before that. At the start of a word, `escape_around_files` makes a link of a
+/// file's address. Only the `[` of that link can be before an escaped one.
 priv fn stands_alone(text: str, at: u64) -> bool {
     if at == 0 || text.byte(at - 1) <= ' ' { return true }
-    (text.byte(at - 1) == '<' && escape_start(text, at - 1) == at - 1) || opens_link(text[..at])
+    let c = text.byte(at - 1)
+    if c < 128 { return is_punctuation(c) && c != '[' && escape_start(text, at - 1) == at - 1 }
+    let first = at - 1
+    while first > 0 && text.byte(first) >= 128 && text.byte(first) < 192 { first -= 1 }
+    is_gap(std.text.decode_char(text, first).c)
 }
 
-/// Whether the word that goes on at `from` in `text` has punctuation that `escape_markdown` would have
-/// escaped. The square brackets that `escape_around_files` puts around a file's address don't count. That
-/// address has no query.
+/// Whether the word with the address at `at` in `text`, and its path at `from`, goes on in a way that
+/// `escape_markdown` wouldn't have written it: with punctuation that it would have escaped. After a `[`, it
+/// is the text of a link that `escape_around_files` made only if that ends with the address, which has no
+/// query.
 ///
-/// With another address in the word, this reads no further than the longest one can be after that. Else a
+/// With another file in the word, this reads no further than the longest address can be after that. Else a
 /// text full of them takes long to read.
-priv fn goes_on_plain(text: str, from: u64) -> bool {
-    let at = from
+priv fn goes_on_plain(text: str, at: u64, from: u64) -> bool {
+    let label = at > 0 && text.byte(at - 1) == '[' && escape_start(text, at - 1) == at - 1
+    let end = from
     let query = false
     let limit = text.len()
-    while at < limit {
-        let c = text.byte(at)
-        if c <= ' ' { return false }
-        if c == '\\' && at + 1 < text.len() && is_punctuation(text.byte(at + 1)) {
-            if text.byte(at + 1) == '?' { query = true }
-            at += 2
+    while end < limit {
+        let c = text.byte(end)
+        if c <= ' ' { return label }
+        if c == '\\' && end + 1 < text.len() && is_punctuation(text.byte(end + 1)) {
+            if text.byte(end + 1) == '?' { query = true }
+            end += 2
             continue
         }
-        if c == '[' { return !text[at + 1..].starts_with(escape_markdown(LINEAR_FILES)) }
-        if c == ']' { return query || !text[at..].starts_with("](<") }
+        if c == '[' { return label || !text[end + 1..].starts_with(escape_markdown(LINEAR_FILES)) }
+        if c == ']' { return query || !text[end..].starts_with("](<") }
         if is_punctuation(c) { return true }
-        if c >= 192 && is_gap(std.text.decode_char(text, at).c) { return false }
-        if c == 'h' && limit == text.len() && text[at..].starts_with("https\\:") { limit = std.num.min(limit, at + MAX_URL) }
-        at += 1
+        if c >= 192 && is_gap(std.text.decode_char(text, end).c) { return label }
+        if c == 'h' && limit == text.len() && files_start(text, end, true) is .Some(_) { limit = std.num.min(limit, end + MAX_URL) }
+        end += 1
     }
-    false
+    label
 }
 
 /// The value of a hexadecimal digit.
@@ -1093,9 +1100,26 @@ priv fn use_copies(text: str, copies: Map<str, str>) -> str { use_copies_by(text
 /// once backslashes are escaped: those of addresses with one. It sees any other address later, which still
 /// needs its signature then to show where it ends.
 priv fn without_hidden_signatures(title: str) -> str {
+    if !title.contains("\\") { return title.clone() }
+    // If it is only an address, all of it is, also with a parenthesis that has no other.
+    if files_start(title, 0, true) is .Some(_) && is_one_word(title) {
+        let (url, _) = without_signature(title.clone(), true)
+        return url
+    }
     let none: Map<str, str> = Map.new()
     let label = use_copies_by("[$title](", none, true)
     label["[".len()..label.len() - "](".len()].clone()
+}
+
+/// Whether `text` has no spaces.
+priv fn is_one_word(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if next.c <= 32 || is_gap(next.c) { return false }
+        at += next.len
+    }
+    true
 }
 
 /// Does what `use_copies` says, or only for addresses with a backslash if `hidden`.
@@ -1613,14 +1637,23 @@ priv fn is_start_of(title: str, file: str) -> bool {
 
 /// `text` as one line that can be the label of a link, without the signatures that escaping its backslashes
 /// would hide.
-priv fn label_of(text: str) -> str { without_hidden_signatures(tidy(text, std.u64.MAX, "").replace("[", "(").replace("]", ")")) }
+priv fn label_of(text: str) -> str { without_hidden_signatures(whole_label_of(text)) }
+
+/// `text` as one line that can be the label of a link.
+priv fn whole_label_of(text: str) -> str { tidy(text, std.u64.MAX, "").replace("[", "(").replace("]", ")") }
 
 /// The text of the link to `address` in a description. A file kept at Linear goes by its name if it has
 /// no title, or only its address as one, because `find_files` would take a cut-off address for another
 /// file. Backslashes are escaped, or the page would read one at the end and the `]` after it as a
 /// bracket in the text. Before that, the signatures go that this would hide.
-priv fn link_text(title: str, address: str) -> str {
-    let (text, fallback) = (label_of(title), label_of(address))
+priv fn link_text(title: str, address: str) -> str { link_text_by(label_of(title), label_of(address), title, address) }
+
+/// The same with every signature, for an issue where somebody put it on purpose.
+priv fn signed_link_text(title: str, address: str) -> str { link_text_by(whole_label_of(title), whole_label_of(address), title, address) }
+
+/// The text of the link to `address`: `label`, or `instead` if that is empty.
+priv fn link_text_by(label: str, instead: str, title: str, address: str) -> str {
+    let (text, fallback) = (label.clone(), instead.clone())
     if files_prefix(std.text.ascii_lower_str(address)) is .Some {
         let file = file_address(address)
         if is_start_of(title, file) { text = "" }
