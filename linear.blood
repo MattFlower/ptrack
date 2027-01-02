@@ -410,24 +410,43 @@ priv fn files_prefix(lower: str) -> Option<u64> {
 
 /// Where the path of a file stored by Linear starts, if its address is at `at` in the Markdown `text`.
 /// Any punctuation before that can have a backslash that escapes it, because the page takes that out of
-/// where a link leads. With one before all of it, also in the rest, this is text that `escape_markdown`
+/// where a link leads. With one before all of it, also in the rest, this can be text that `escape_markdown`
 /// wrote, and no file.
 priv fn files_path(text: str, at: u64) -> Option<u64> {
     let .Some((path, plain)) = files_start(text, at, true) else { return .None }
-    if plain || goes_on_plain(text, path) { .Some(path) } else { .None }
+    if plain || stands_alone(text, at) || goes_on_plain(text, path) { .Some(path) } else { .None }
+}
+
+/// Whether the address at `at` in `text` is where a link leads, or starts a word. `escape_around_files`
+/// makes a link of a file's address there, so it leaves none as text.
+priv fn stands_alone(text: str, at: u64) -> bool {
+    if at == 0 || text.byte(at - 1) <= ' ' { return true }
+    (text.byte(at - 1) == '<' && escape_start(text, at - 1) == at - 1) || opens_link(text[..at])
 }
 
 /// Whether the word that goes on at `from` in `text` has punctuation that `escape_markdown` would have
-/// escaped. A square bracket doesn't count, because `escape_around_files` puts those around such text.
-/// No address is longer than the limit, which keeps a text full of them from taking long to read.
+/// escaped. The square brackets that `escape_around_files` puts around a file's address don't count. That
+/// address has no query.
+///
+/// With another address in the word, this reads no further than the longest one can be after that. Else a
+/// text full of them takes long to read.
 priv fn goes_on_plain(text: str, from: u64) -> bool {
     let at = from
-    while at < text.len() && at - from < MAX_URL {
+    let query = false
+    let limit = text.len()
+    while at < limit {
         let c = text.byte(at)
-        if c <= ' ' || c == '[' || c == ']' { return false }
-        if c == '\\' && at + 1 < text.len() && is_punctuation(text.byte(at + 1)) { at += 2; continue }
+        if c <= ' ' { return false }
+        if c == '\\' && at + 1 < text.len() && is_punctuation(text.byte(at + 1)) {
+            if text.byte(at + 1) == '?' { query = true }
+            at += 2
+            continue
+        }
+        if c == '[' { return !text[at + 1..].starts_with(escape_markdown(LINEAR_FILES)) }
+        if c == ']' { return query || !text[at..].starts_with("](<") }
         if is_punctuation(c) { return true }
         if c >= 192 && is_gap(std.text.decode_char(text, at).c) { return false }
+        if c == 'h' && limit == text.len() && text[at..].starts_with("https\\:") { limit = std.num.min(limit, at + MAX_URL) }
         at += 1
     }
     false
@@ -1400,13 +1419,23 @@ priv fn linear_texts_in(comments: bool) -> Vec<TextRow> needs { sql.Db } fails {
 /// `text`, a stored description, with the file's name as the text of each link that an import added with
 /// a cut-off address there, as they did before `link_text`. `find_files` would take that for another file.
 /// Where the file was copied, the link leads to the image, which knows the address it came from.
+///
+/// The text of each such link also loses the signatures that an earlier import hid by escaping backslashes.
 priv fn name_cut_off_in(text: str) -> str needs { sql.Db } fails { Error } {
     let lines: Vec<str> = []
-    for line in text.split("\n") {
+    for stored in text.split("\n") {
+        let line = stored.clone()
         lines.push(line.clone())
         if !line.starts_with("- [") { continue }
         let .Some(close) = (try line.find("](")).ok() else { continue }
         let label = line["- [".len()..close].clone()
+        // `link_text` has only written backslashes in pairs.
+        if label.contains("\\") && !label.replace("\\\\", "").contains("\\") {
+            label = without_hidden_signatures(label.replace("\\\\", "\\")).replace("\\", "\\\\")
+            line = "- [$label${line[close..]}"
+            close = "- [".len() + label.len()
+            lines[lines.len() - 1] = line.clone()
+        }
         if files_prefix(std.text.ascii_lower_str(label)) is .None { continue }
         let at = close + "](".len()
         let address = line[at..url_end(line, at)].clone()
@@ -1582,13 +1611,16 @@ priv fn is_start_of(title: str, file: str) -> bool {
     files_prefix(std.text.ascii_lower_str(given)) is .Some && file.starts_with(file_address(given))
 }
 
+/// `text` as one line that can be the label of a link, without the signatures that escaping its backslashes
+/// would hide.
+priv fn label_of(text: str) -> str { without_hidden_signatures(tidy(text, std.u64.MAX, "").replace("[", "(").replace("]", ")")) }
+
 /// The text of the link to `address` in a description. A file kept at Linear goes by its name if it has
 /// no title, or only its address as one, because `find_files` would take a cut-off address for another
 /// file. Backslashes are escaped, or the page would read one at the end and the `]` after it as a
 /// bracket in the text. Before that, the signatures go that this would hide.
 priv fn link_text(title: str, address: str) -> str {
-    let label = tidy(title, std.u64.MAX, "").replace("[", "(").replace("]", ")")
-    let (text, fallback) = (without_hidden_signatures(label), address.clone())
+    let (text, fallback) = (label_of(title), label_of(address))
     if files_prefix(std.text.ascii_lower_str(address)) is .Some {
         let file = file_address(address)
         if is_start_of(title, file) { text = "" }
