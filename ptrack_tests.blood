@@ -706,6 +706,27 @@ test "a later Linear import names files whose cut-off address an earlier one use
     }
 }
 
+test "a later Linear import takes out signatures that an earlier one hid in a link's text" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { data.issues[i].description = .None }
+        data.comments = []
+        data.attachments = []
+        let _ = import_linear(data, ["ENG"], false)?
+        let link = "(https://uploads.linear.app/w/plan) — Draft"
+        let (colon, dot) = ("https\\\\://uploads.linear.app/w/b", "https://uploads\\\\.linear.app/w/b")
+        // Single backslashes aren't the import's.
+        let kept = "- [C:\\\\a]$link\n- [C:\\\\a \\* b]$link"
+        let old = "- [See $colon?signature=abc now]$link\n- [$dot?signature=abc]$link\n$kept"
+        let _ = sql"UPDATE issues SET description = $old WHERE id = (SELECT issue_id FROM imports WHERE source = 'i1')".exec()?
+        for _ in 0..2 {
+            let _ = import_linear(data, ["ENG"], false)?
+            assert get_issue("ENG-7")?.issue.description == "- [See $colon now]$link\n- [$dot]$link\n$kept"
+        }
+    }
+}
+
 test "a link that a Linear import adds to a description keeps the backslashes of its title" {
     let file = "https://uploads.linear.app/w/a"
     assert link_text("abc\\", file) == "abc\\\\"
@@ -721,6 +742,20 @@ test "a link that a Linear import adds to a description keeps the backslashes of
         // It is the whole label, so the signature can have any character.
         for rest in [",private", "~secret"] { assert link_text("$start/w/other?signature=abc$rest", file) == "$shown/w/other" }
     }
+    // Without a title, the address is the label.
+    assert link_text(" ", "See https://uploads\\.linear.app/w/b?signature=abc") == "See https://uploads\\\\.linear.app/w/b"
+    assert link_text("", "https\\://uploads.linear.app/w/b?signature=abc") == "https\\\\://uploads.linear.app/w/b"
+    assert link_text("", "https\\://uploads.linear.app/w/b?signature=abc(private") == "https\\\\://uploads.linear.app/w/b"
+    // An address in its query is a part of it.
+    assert link_text("", "https\\://uploads.linear.app/w/b).pdf?from=https://example.org/&signature=abc") == "https\\\\://uploads.linear.app/w/b).pdf?from=https://example.org/"
+    // Another address after it, without a space, isn't a part of it.
+    for (title, left) in [
+        ("https\\://uploads.linear.app/w/b#one<https\\://uploads.linear.app/w/c?signature=abc>", "https\\://uploads.linear.app/w/b#one<https\\://uploads.linear.app/w/c>"),
+        ("https\\://uploads.linear.app/w/b#one<br>https\\://uploads.linear.app/w/c?signature=abc", "https\\://uploads.linear.app/w/b#one<br>https\\://uploads.linear.app/w/c"),
+        ("https\\://uploads.linear.app/w/b<br>https://example.org/report?signature=keep", "https\\://uploads.linear.app/w/b<br>https://example.org/report?signature=keep"),
+    ] { assert link_text(title, file) == left.replace("\\", "\\\\") }
+    let escaped = escape_markdown("https://uploads.linear.app/w/b")
+    assert link_text("", "$escaped${escape_markdown("?signature=abc")} now") == "$escaped now".replace("\\", "\\\\")
     // A backslash in the path or query hides it too.
     assert link_text("https://uploads.linear.app/w/a\\)?signature=abc", file) == "https://uploads.linear.app/w/a\\\\)"
     assert link_text("https://uploads.linear.app/w/b?signature\\=abc", file) == "https://uploads.linear.app/w/b"
@@ -1752,9 +1787,16 @@ test "a Linear import takes signatures out of the title and subtitle of a link t
         for (url, creator, uid) in [("https://%75ploads.linear.app/w/old?signature=abc", "Linear", "old1"), ("https://%75ploads.linear.app/w/old?signature=def", "Linear", "old2"), ("https://%75ploads.linear.app/w/old\\?a=\\&amp;signature=b&%73ignature=abc#c", "Linear", "old3"), ("https://%75ploads.linear.app/w/old?signature=mine", "Somebody", "old4")] {
             run_in(sql"INSERT INTO attachments(issue_id, url, title, creator, created_at, updated_at, uid) SELECT issue_id, $url, 'Old', $creator, 'before', 'before', $uid FROM attachments LIMIT 1")?
         }
+        // Other spellings of the host, where nothing else in the row says that it is Linear's.
+        let starts = ["https://uploads.linear.app\\", "https://%EF%BD%95ploads.linear.app:0443/", "https://ｕploads.linear.app/"]
+        for i in 0..starts.len() {
+            let (url, uid) = ("${starts[i]}w/spelled?signature=abc", "spelled$i")
+            run_in(sql"INSERT INTO attachments(issue_id, url, title, creator, created_at, updated_at, uid) SELECT issue_id, $url, 'Old', 'Linear', 'before', 'before', $uid FROM attachments LIMIT 1")?
+        }
         // This is by somebody in ptrack with that name.
         run_in(sql"INSERT INTO attachments(issue_id, url, title, creator, creator_id, created_at, updated_at, uid) SELECT issue_id, 'https://uploads.linear.app/w/own?signature=mine', 'Old', 'Linear', 7, 'before', 'before', 'old5' FROM attachments LIMIT 1")?
         let _ = import_linear(data, ["ENG"], false)?
+        assert sql"SELECT count(*) FROM attachments WHERE uid LIKE 'spelled%' AND instr(url, 'signature') = 0".scalar<i64>()? == 3
         // No link goes, and one that somebody made in ptrack stays as it is.
         for (uid, url) in [("old1", "https://%75ploads.linear.app/w/old"), ("old2", "https://%75ploads.linear.app/w/old#"), ("old3", "https://%75ploads.linear.app/w/old\\?a=\\&amp;signature=b#c"), ("old4", "https://%75ploads.linear.app/w/old?signature=mine"), ("old5", "https://uploads.linear.app/w/own?signature=mine")] {
             assert sql"SELECT url FROM attachments WHERE uid = $uid".scalar<str>()? == url
@@ -1961,7 +2003,8 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     let copies: Map<str, str> = Map.new()
     copies.insert(plain.clone(), "42")
     let none: Map<str, str> = Map.new()
-    for start in ["https://uploads\\.linear.app/", "https://uploads\\.linear\\.app\\/", "HTTPS://Uploads.linear\\.app:443/", "https://uploads.linear.app\\:443/", "https\\://uploads.linear.app/", "https\\:\\/\\/uploads\\.linear.app/", "https://uploads%2elinear.app/", "https\\://uploads\\%2Elinear%2eapp:443/", "https://%75ploads.linear.app/", "https://%55pload%73%2e%6C%69near.ap%70:443/", "https\\://\\%75ploads\\.linear.app/", "https\\:\\/\\/uploads\\.linear\\.app\\/"] {
+    for start in ["https://uploads\\.linear.app/", "https://uploads\\.linear\\.app\\/", "HTTPS://Uploads.linear\\.app:443/", "https://uploads.linear.app\\:443/", "https\\://uploads.linear.app/", "https\\:\\/\\/uploads\\.linear.app/", "https://uploads%2elinear.app/", "https\\://uploads\\%2Elinear%2eapp:443/", "https://%75ploads.linear.app/", "https://%55pload%73%2e%6C%69near.ap%70:443/", "https\\://\\%75ploads\\.linear.app/",
+        "https://%EF%BD%95ploads.linear.app/", "https://ｕploads。linear.app/", "https\\://\\%ef\\%bd\\%95ploads\\.linear\\.app/", "https://up%C2%ADloads.linear.app/", "https://up${"%C2%AD".repeat(70)}loads.linear.app/", "https://uploads.linear.app:0443/", "https://uploads.linear.app\\:000443\\/", "https://uploads.linear.app:/", "https://uploads.linear.app\\", "https://uploads.linear.app\\\\", "https://%75ploads.linear.app:0443\\", "https\\:\\/\\/uploads\\.linear\\.app\\/"] {
         for (text, copied, left) in [
             ("[a](${start}w/shot?signature=abc)", "[a](/images/42)", "[a](${start}w/shot)"),
             ("[a]( <${start}w/shot?signature=abc> 'b')", "[a]( </images/42> 'b')", "[a]( <${start}w/shot> 'b')"),
@@ -1980,6 +2023,18 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     assert use_copies("[a]($full$signature)", none) == "[a]($full)" && use_copies("[a]($full$signature)", copies) == "[a](/images/42)"
     assert use_copies("See $full$signature.", none) == "See $full."
     assert use_copies("$full\\?signature=abc", none) == full
+    // Also where the address ends at a space, or goes on with brackets or for long.
+    for (before, after) in [("[a](", " \"Title\")"), ("[a](", " )"), ("[a]( <", "> 'b')"), ("", " now"), ("See ", "\nnow"), ("See\u{a0}", " now"), ("[plan]:", " \"Title\""), ("[", " now](/a)"), ("|", " text|"), ("a\n|b|", " text|")] {
+        assert use_copies("$before$full$signature$after", none) == "$before$full$after"
+        assert use_copies("$before$full$signature$after", copies) == "$before/images/42$after"
+    }
+    let long = "a".repeat(5000)
+    for (before, name, after) in [("[a](", "[1].pdf", ")"), ("(", "[1].pdf", ")"), ("[a](", long.clone(), ")"), ("(", long.clone(), ")")] {
+        assert use_copies("$before$full$name?signature=abc$after", none) == "$before$full$name$after"
+    }
+    // The start of an address in a name isn't another file.
+    for before in ["(", "["] { assert use_copies("$before${full}https\\:$long?signature=abc)", none) == "$before${full}https\\:$long)" }
+    assert use_copies("[$full$signature](<$full$signature>)", none) == "[$full](<$full>)"
     // A backslash before punctuation doesn't end the address around a file.
     for outer in ["https://example.org/r\\/", "https://example.org/r\\(v\\/", "https://example.org/r(a)\\/", "https://example.org/r\\\\/", "https\\:\\/\\/example\\.org\\/r\\/", "https://example.org/r\\_a/", "\\/\\/example.org\\/r\\/", "\\/r\\?u\\=", "https://example.org/?a=b|c\\&d=", "https\\:\\/\\/example.org\\/?a=b|c&d="] {
         for text in ["[a]($outer$plain?signature=abc)", "See $outer$plain?signature=abc.", "|$outer$plain?signature=abc|", "a|b\n-|-\n[a]($outer$plain?signature=abc)|c"] {
@@ -1990,9 +2045,9 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
         }
         assert use_copies("$outer$plain?signature=abc $plain?signature=abc", copies) == "$outer$plain?signature=abc /images/42"
     }
-    for text in ["[a]( https://example.org/r`\\/$plain?signature=abc)", "[a](https://example.org/r]\\/$plain?signature=abc)", "https://[::1]\\/$plain?signature=abc", "https://example.org/?u[]\\=$plain?signature=abc", "[a](https://example.org/r`\\/$plain?signature=abc)", "[a](<https://example.org/r)\\/$plain?signature=abc>)", "[a](<https://example.org/r`\\/$plain?signature=abc>)"] { assert use_copies(text, copies) == text }
+    for text in ["[r]: https://example.org/?a=]\\&b=$plain?signature=abc", "- [r]: https://example.org/?a=]\\&b=$plain?signature=abc", "> [r]:\n> https://example.org/?a=]\\&b=$plain?signature=abc", "[r]: https://example.org/r]\\$plain?signature=abc", "[a][r]\n\n> [r]:https://example.org/?a=]\\&b=$plain?signature=abc", "[a]( https://example.org/r`\\/$plain?signature=abc)", "[a](https://example.org/r]\\/$plain?signature=abc)", "https://[::1]\\/$plain?signature=abc", "https://example.org/?u[]\\=$plain?signature=abc", "[a](https://example.org/r`\\/$plain?signature=abc)", "[a](<https://example.org/r)\\/$plain?signature=abc>)", "[a](<https://example.org/r`\\/$plain?signature=abc>)"] { assert use_copies(text, copies) == text }
     // Without an address before it, and after a bracket with a backslash, it is a file.
-    for before in ["a\\/b\\_", "\\(", "\\<", "https://example.org/a\\ ", "\\*", "|a\\/b|", "`https://example.org`\\*", "`see https://example.org`\\*", "[https://example.org]\\_", "[see https://example.org]\\_", "Screenshot?\\(", "(https://example.org)\\*", "[a](https://example.org)\\*", "[a](https://example.org/b_(c))\\*", "|https://example.org/?a=b|", "`[a]( https://example.org`\\*", "`[a](https://example.org`\\*", "`[a](<https://example.org`\\*", "``[a]( https://example.org/`b``\\*", "`b` `[a]( https://example.org`\\*", "[b](https://example.org/r`) `[a]( https://example.org`\\*", "```\n`[a]( https://example.org`\\*", "- `b\n- `[a]( https://example.org`\\*", "`b\n+ [a]( https://example.org`\\*", "[b](word`x) [a]( https://example.org`\\*", "[a`b](https://example.net) `[a]( https://example.org`\\*", "# `b\n`[a]( https://example.org`\\*", "|a|b|\n|-|-|\n| `b | `[a]( https://example.org`\\*", "```[a]( https://example.org```\\*"] {
+    for before in ["a\\/b\\_", "\\(", "\\<", "https://example.org/a\\ ", "\\*", "|a\\/b|", "`https://example.org`\\*", "`see https://example.org`\\*", "[https://example.org]\\_", "[https://example.org]\\", "`https://example.org`]\\_", "[a](https://example.org)]\\", "(https://example.org)]\\_", "```\n[r]: `https://example.org`\\*", "`[a]( https://example.org`\\*", "[see https://example.org]\\_", "Screenshot?\\(", "(https://example.org)\\*", "[a](https://example.org)\\*", "[a](https://example.org/b_(c))\\*", "|https://example.org/?a=b|", "`[a]( https://example.org`\\*", "`[a](https://example.org`\\*", "`[a](<https://example.org`\\*", "``[a]( https://example.org/`b``\\*", "`b` `[a]( https://example.org`\\*", "[b](https://example.org/r`) `[a]( https://example.org`\\*", "```\n`[a]( https://example.org`\\*", "- `b\n- `[a]( https://example.org`\\*", "`b\n+ [a]( https://example.org`\\*", "[b](word`x) [a]( https://example.org`\\*", "[a`b](https://example.net) `[a]( https://example.org`\\*", "# `b\n`[a]( https://example.org`\\*", "|a|b|\n|-|-|\n| `b | `[a]( https://example.org`\\*", "```[a]( https://example.org```\\*"] {
         for file in [plain.clone(), "https\\:\\/\\/uploads.linear.app/w/shot"] {
             assert use_copies("$before$file?x=1&signature=abc", copies) == "$before/images/42"
         }
@@ -2030,7 +2085,7 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     assert use_copies("https://example.org/b\\`\\/$plain?signature=abc", copies) == "https://example.org/b\\`\\/$plain?signature=abc"
     assert use_copies("$plain\\*$plain?signature=abc [a]($plain)\\*$plain?signature=abc", copies) == "/images/42\\*/images/42 [a](/images/42)\\*/images/42"
     // Other hosts, and a file inside the address of one.
-    for text in ["https://uploads\\.linear.app.example.org/w/shot", "https://uploads\\.linear.app:444/w/shot", "https://uploads\\linear.app/w/shot", "https://uploads\\.linear.app", "https://example.org/?u=https://uploads\\.linear.app/w/shot", "https://uploads-linear.app/w/shot", "https://uploads%2dlinear.app/w/shot", "https://%76ploads.linear.app/w/shot", "https://%2575ploads.linear.app/w/shot", "https://%7ploads.linear.app/w/shot", "https://%f5ploads.linear.app/w/shot", "http%73://uploads.linear.app/w/shot", "https://uploads.linear.app%2fw/shot", "https://uploads.linear.app:%3443/w/shot", "https://%7", "https\\://example.org/?u=https\\://uploads.linear.app/w/shot", escape_markdown(plain), "[${escape_markdown(plain)}](</images/7>)", "${escape_markdown(plain)}\u{a0}!", escape_markdown("https://example.org/?u=https://uploads%2elinear.app:443/w/shot?signature=abc")] {
+    for text in ["https://uploads\\.linear.app.example.org/w/shot", "https://uploads\\.linear.app:444/w/shot", "https://uploads\\linear.app/w/shot", "https://uploads\\.linear.app", "https://example.org/?u=https://uploads\\.linear.app/w/shot", "https://uploads-linear.app/w/shot", "https://uploads%2dlinear.app/w/shot", "https://%76ploads.linear.app/w/shot", "https://%2575ploads.linear.app/w/shot", "https://%7ploads.linear.app/w/shot", "https://%f5ploads.linear.app/w/shot", "http%73://uploads.linear.app/w/shot", "https://uploads.linear.app%2fw/shot", "https://%EF%BD%96ploads.linear.app/w/shot", "https://%EF%BDploads.linear.app/w/shot", "https://uploads.linear.app:0/w/shot", "https://uploads.linear.app:04430/w/shot", "https://uploads.linear.app\\?w/shot", "https://uploads.linear.app.example.org\\w/shot", "https://uploads.linear.app:%3443/w/shot", "https://%7", "https\\://example.org/?u=https\\://uploads.linear.app/w/shot", escape_markdown("https://example.org/a($plain"), "[${escape_markdown(plain)}](</images/7>)", "${escape_markdown("https://example.org/a($plain")}\u{a0}!", escape_markdown("https://example.org/?u=$plain"), escape_markdown("https://example.org/?u=https://uploads%2elinear.app:443/w/shot?signature=abc")] {
         let files: Vec<str> = []
         find_files(text, mut files)
         assert files.is_empty()
@@ -2239,6 +2294,18 @@ test "a Linear import leaves the address of an issue inside another address alon
             "/login?a=(b)&next=$url",
             "[go](/login/$url) [a](https://example.org/`b`$url)",
         ] { assert identified(same)? == same }
+        // There, only the signature of a file from Linear goes.
+        let file = "https://uploads.linear.app/w/plan.pdf"
+        for (text, now) in [
+            ("https://example.org/?next=$url?file=$file?signature=abc", "https://example.org/?next=$url?file=$file"),
+            ("[a](https://example.org/?next=$url?file=$file?a=b\\&Signature=abc\\&mode=full)", "[a](https://example.org/?next=$url?file=$file?a=b\\&mode=full)"),
+            ("[a](https://example.org/?next=$url?file=$file?a=b\\&signature=abc)", "[a](https://example.org/?next=$url?file=$file?a=b)"),
+            ("[a](https://example.org/?next=$url?file=$file?a=b&amp;signature=abc#comment-1)", "[a](https://example.org/?next=$url?file=$file?a=b#comment-1)"),
+            ("https://example.org/?next=$url?file=https%253A%252F%252Fuploads.linear.app%252Fé%253F%25%37%33ignature%253Dabc%2526a%253Db", "https://example.org/?next=$url?file=https%253A%252F%252Fuploads.linear.app%252Fé%253F%2526a%253Db"),
+            ("https://example.org/$url?file=https://uploads.linear.app:443/w/plan?signature=abc&mode=full", "https://example.org/$url?file=https://uploads.linear.app:443/w/plan?&mode=full"),
+            ("https://example.org/?next=$url?ref=100%&note=uploads.linear.app.example&signature=abc", "https://example.org/?next=$url?ref=100%&note=uploads.linear.app.example&signature=abc"),
+            ("https://example.org/?next=$url?file=$file&requires_signature=yes", "https://example.org/?next=$url?file=$file&requires_signature=yes"),
+        ] { assert identified(text)? == now }
         // These follow another address, but aren't inside it.
         for (text, now) in [
             ("https://example.org/?a=b $url", "https://example.org/?a=b ENG-9"),
@@ -2340,6 +2407,10 @@ test "a Linear import never shows a reason from Linear that can have the address
         "https://example.org/plan.pdf?sv=1&sig=abc",
         "https://example.org/plan.pdf?abc",
         "plan.pdf?signature=abc",
+        "plan.pdf?token=abc",
+        "/w/plan.pdf? token=abc",
+        "plan.pdf?abc",
+        "plan.pdf?\n\t_tok\nen=abc",
         "plan.pdf?sv=1&sig=abc",
         "plan.pdf?signa\n\tture=abc",
         "plan.pdf?signa\n  ture=abc",
@@ -2354,8 +2425,9 @@ test "a Linear import never shows a reason from Linear that can have the address
 test "a Linear import stops if Linear doesn't say what the workspace is called" {
     for (answer, message) in [
         (r#"{"errors":[{"message":"No access"}]}"#, "Linear refused to list the workspace: No access"),
+        (r#"{"errors":[{"message":"Missing a field?\nUse the title field. Is x = 1?\nNo."}]}"#, "Linear refused to list the workspace: Missing a field? Use the title field. Is x = 1? No."),
         (r#"{"errors":[{"message":"Cannot query field \"signatureRequired\" at https://api.linear.app/graphql.\nDid you mean \"d\"?"}]}"#, "Linear refused to list the workspace: Cannot query field \"signatureRequired\" at https://api.linear.app/graphql. Did you mean \"d\"?"),
-        (r#"{"errors":[{"message":"Bad expression a?b=1:c=0, 100% wrong: signature = null"}]}"#, "Linear refused to list the workspace: Bad expression a?b=1:c=0, 100% wrong: signature = null"),
+        (r#"{"errors":[{"message":"No access (\"why?\"). Bad expression? b=1:c=0, 100% wrong: signature = null"}]}"#, "Linear refused to list the workspace: No access (\"why?\"). Bad expression? b=1:c=0, 100% wrong: signature = null"),
         // An error counts whatever it looks like, and beside an answer too.
         (r#"{"data":{"organization":{"id":"w1","urlKey":"acme"}},"errors":[null,{"message":"Incomplete"}]}"#, "Linear refused to list the workspace: Incomplete"),
         (r#"{"data":{"organization":{"id":"w1","urlKey":"acme"}},"errors":[{"message":7}]}"#, "Linear refused to list the workspace: it didn't say why"),
@@ -2800,6 +2872,31 @@ test "an import finds people who have had a \"(via\" in their name since before 
             assert worker(1)? == "Sam (via Slack)" && list_users()?.len() == 1
             assert found.guessed == (if stored { ["Sam (via Slack) in ptrack is taken to be SAM (via Slack) (display name sam) in Linear"] } else { [] })
         }
+    }
+}
+
+test "moving a link into the description when upgrading keeps no signature of a file in an imported issue" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = create_named(.User, "Sam", .None)?
+        for title in ["Imported", "Own"] { let _ = create_issue(Actor.of("Sam"), NewIssue { title: title.clone() })? }
+        run_in(sql"INSERT INTO imports(source, issue_id) VALUES('i1', 1)")?
+        let url = "https://example.org/${"a".repeat(MAX_URL - 23)}\u{202e}"
+        let file = "https://uploads.linear.app/w/plan"
+        let (title, note) = ("See $file?signature=abc or https\\://uploads.linear.app/w/c?signature=ghi", "At $file?signature=abc or https\\://uploads\\.linear.app/w/b?signature=def")
+        for issue in [1i64, 2] {
+            let uid = "a-$issue"
+            run_in(sql"INSERT INTO attachments(issue_id, url, title, subtitle, creator, created_at, updated_at, uid) VALUES($issue, $url, $title, $note, 'Sam', '2025', '2025', $uid)")?
+        }
+        migrate()?
+        let moved = get_issue("PT-1")?
+        assert moved.attachments.is_empty()
+        assert moved.issue.description.starts_with("- [See $file or https\\\\://uploads.linear.app/w/c](https://example.org/") && !moved.issue.description.contains("signature")
+        assert moved.issue.description.ends_with(" — At [${escape_markdown(file)}](<$file>) or [${escape_markdown("https://uploads.linear.app/w/b")}](<https\\://uploads\\.linear.app/w/b>)")
+        // Somebody put the signature into the other one on purpose.
+        let own = get_issue("PT-2")?.issue.description
+        assert own.starts_with("- [See $file?signature=abc or https\\\\://uploads.linear.app/w/c?signature=ghi](https://example.org/")
+        assert own.ends_with(" — ${escape_markdown(note)}")
     }
 }
 
@@ -4481,4 +4578,22 @@ test "a Linear import keeps issues that wait in triage there" {
             assert t.members == (if t.key == "PT" { [] } else { ["Ada", "Sam Lee"] })
         }
     }
+}
+
+test "a file's address at Linear is the same however its host ends" {
+    for url in ["https://uploads.linear.app/?signature=abc", "https://uploads.linear.app\\?signature=abc", "https://uploads.linear.app:0443\\?signature=abc"] {
+        assert files_prefix(url) is .Some && file_address(url) == "https://uploads.linear.app/"
+        assert !without_url_signature(url).contains("signature")
+    }
+    // Nor does the end of the text right after the host matter.
+    for text in ["https://uploads.linear.app\\", "https://uploads.linear.app\\\\", "See https://uploads.linear.app\\\\.", "https://uploads.linear.app:\\\\"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert files == ["https://uploads.linear.app/"]
+    }
+    // Reading many of them stays quick.
+    let many = "https://uploads%2".repeat(20000)
+    let files: Vec<str> = []
+    find_files("$many ${"]\\x".repeat(20000)}", mut files)
+    assert files.is_empty()
 }
