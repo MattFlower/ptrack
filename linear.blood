@@ -811,6 +811,8 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         // brackets nothing.
         let angled = lower[..start].ends_with("<")
         let target = angled || opens_link(lower[..start])
+        // Without its end, it is text that only looks like a link, such as in code.
+        if target && !is_whole(lower[..start], lower[url_end(lower, start)..]) { angled = false; target = false }
         let (open, square): (u64, u64) = (0, 0)
         // One before the address, as in `[address]`, isn't a part of it.
         let slash = false
