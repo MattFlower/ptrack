@@ -1347,10 +1347,13 @@ test "a Linear import keeps a `|` in the query of another site's address, also i
         let row = "|${part.repeat(50000)}"
         assert searchable(row).len() == row.len()
     }
-    // So does reading its code and links.
-    for part in ["`[a]( https://a.b`\\*", "[a](https://a.b ", "[a](https://a.b", "[", "[a](https://a.b 'c", "`` ` ", "[a](https://uploads.linear.app/w/a?b=", "](", "**a", "*a ", "~~", "`[a](<https://a.b"] {
+    // So does reading its code and links, and a field with one `=` after another.
+    let _ = use_copies("https://uploads.linear.app/w/a?x${"=".repeat(100000)}", copies)
+    for part in ["`[a]( https://a.b`\\*", "[a](https://a.b ", "[a](https://a.b", "[", "[a](https://a.b 'c", "`` ` ", "[a](https://uploads.linear.app/w/a?b=", "](", "**a", "*a ", "~~", "`[a](<https://a.b", "`https://uploads.linear.app/w/a`"] {
         let text = "`\\${part.repeat(20000)}"
         assert searchable(text).len() == text.len()
+        let files: Vec<str> = []
+        find_files(text, mut files)
     }
 }
 
@@ -2015,6 +2018,10 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     // A backtick in a file's address can look like the end of code, or be that. The signature after it goes too.
     for before in ["note `open\n\u{a0}- ", "~~x\u{2028} [a](https://example.org/~~p`q) ", "<https://example.org/a)b`c> ", "```\nexample `name ", "example `name "] {
         assert use_copies("$before[file](https://uploads.linear.app/w/a`b?signature=abc)", none) == "$before[file](https://uploads.linear.app/w/a`b)"
+        for query in ["?next=https://uploads.linear.app/w/b", "?a=b"] {
+            assert use_copies("$before[file](https://uploads.linear.app/w/a`b$query&signature=abc)", none) == "$before[file](https://uploads.linear.app/w/a`b$query)"
+        }
+        assert !use_copies("$before[file](https://uploads.linear.app/w/a?c=d`b&signature=abc\\*$plain)", none).contains("signature")
     }
     // Without code, a backtick with a backslash is a part of the address.
     assert use_copies("https://example.org/b\\`\\/$plain?signature=abc", copies) == "https://example.org/b\\`\\/$plain?signature=abc"

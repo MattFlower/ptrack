@@ -998,19 +998,16 @@ priv fn split_code(block: str) -> str {
 /// Where the address from `at` to `end` in `text` ends if it is in inline code and another file's comes
 /// after that. `lower` is the `searchable` form of `text`, or of one that starts with it.
 ///
-/// Without another one, it stays as it is. The code can end inside it, and what comes after that can have
-/// the signature.
+/// Without another one that `next_file` would find, it stays as it is, and with a signature before that too.
+/// The code can end inside the address, and the rest of it would keep its signature as text.
 priv fn end_in_code(text: str, lower: str, at: u64, end: u64) -> u64 {
-    let code: Option<u64> = .None
-    // Where the last field of a query starts.
-    let field = end
-    for i in at + 1..end {
-        if text.byte(i) == '`' && lower.byte(i) == '\n' { code = .Some(i) }
-        if text.byte(i) == '?' || text.byte(i) == '&' { field = i + 1 }
-        if text.byte(i) == '=' && field < i && is_signature(text[field..i + 1]) { code = .None }
-        if code is .Some(last) { if files_path(text, i) is .Some { return last } }
-    }
-    end
+    let code = at
+    while code < end && !(text.byte(code) == '`' && lower.byte(code) == '\n') { code += 1 }
+    if code == end { return end }
+    let .Some(next) = next_file(lower[..end], code) else { return end }
+    let between = text[code + 1..next].clone()
+    for field in between.split("&") { if is_signature(field) { return end } }
+    code
 }
 
 /// `text` as `next_file` reads it, with every byte in the same place. It is in lower case, because
