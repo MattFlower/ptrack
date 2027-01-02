@@ -1209,7 +1209,9 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         if next == from && start == from + 1 && lower.byte(from) == '\r' {
             let cell = at
             while cell > start && lower.byte(cell - 1) != '|' { cell -= 1 }
-            if !lower[start..cell].contains("://") { start = cell }
+            let other = start
+            while other < cell { other = page_address_end(lower, other, true) ?? other + 1 }
+            if other <= at { start = cell }
         }
         let before = unescaped(lower[start..at])
         // A link within a site has no `://`, but its query starts at a `?`. Not a query: a Makefile's
