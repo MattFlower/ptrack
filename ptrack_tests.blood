@@ -545,13 +545,9 @@ layer LinearApi.Sample: LinearApi {
     }
 }
 
-/// What an import from the workspace of `LinearApi.Sample` makes of `text`, if every issue that was
-/// imported so far is from there.
-priv fn identified(text: str) -> str needs { sql.Db } fails { Error } {
-    let own: Set<i64> = Set.new()
-    let rows = sql"SELECT source, issue_id FROM imports".query_as<ImportRow>() catch { e => fail storage(e) }
-    for r in rows { own.insert(r.issue_id) }
-    use_identifiers_in(text, ["acme", "acme-labs"], own)?
+/// What another import from the workspace of `LinearApi.Sample` makes of the links to issues in `text`.
+priv fn identified(text: str) -> str needs { LinearApi, sql.Db, std.sys.Stdio } fails { Error } {
+    use_identifiers(text, linked_issues_in(read_linear()?)?)
 }
 
 test "a Linear import keeps identifiers, dates, people, links and comments" {
@@ -2129,9 +2125,9 @@ test "a Linear import leaves links to issues of another workspace as they are" {
         }
 
         // No workspace has an empty name.
-        let own: Set<i64> = Set.new()
-        own.insert(issue_id_in("ENG-9")?)
-        assert use_identifiers_in("https://linear.app//issue/ENG-9", [""], own)? == "https://linear.app//issue/ENG-9"
+        let unnamed: Map<str, str> = Map.new()
+        unnamed.insert("/eng-9", "ENG-9")
+        assert use_identifiers("https://linear.app//issue/ENG-9", unnamed) == "https://linear.app//issue/ENG-9"
 
         for same in [
             "[ENG-9](https://linear.app/vendor/issue/ENG-9/report)",
@@ -2183,15 +2179,157 @@ test "a Linear import never takes an issue for one of another workspace with the
     }
 }
 
+test "a Linear import leaves the address of an issue inside another address alone" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let _ = import_linear(read_linear()?, ["ENG"], false)?
+        let url = "https://linear.app/acme/issue/ENG-9"
+        for same in [
+            "[report](https://example.org/view?target=$url)",
+            "[report](<https://example.org/view?a=b&target=$url/child> \"A title\")",
+            "https://web.archive.org/web/2025/$url/child",
+            "[go](/login?next=$url)",
+            "|https://example.org/?a=$url|b|",
+            "https://uploads.linear.app/w/plan?from=$url",
+            "https://linear.app/vendor/issue/ENG-9?from=$url",
+            // The identifier wouldn't lead to the comment.
+            "$url#comment-1 [a comment]($url/child#comment-1)",
+            "[preview](https://example.org/render?value=(draft)$url)",
+            "https://example.org/a_(b(c))$url",
+            "[go](https://example.org/?filter=(draft)($url))",
+            "[go](https://example.org/?(draft)$url)",
+            "[report](<https://example.org/view?a=b c&target=$url> \"A title\")",
+            "[report](<https://example.org/{view}$url>) <https://example.org/{view}$url>",
+            "https://LINEAR.app/acme/issue/ENG-9/#comment-1",
+            "<https://example.org/{view}$url\u{85}x>",
+            "~~$url#comment-1~~ https://example.org/?a=*$url [a](https://example.org/*b*$url)",
+            "<http-note:https://example.org/{view}$url> <https://example.org/a)$url>",
+            "/login?a=(b)&next=$url",
+            "[go](/login/$url) [a](https://example.org/`b`$url)",
+        ] { assert identified(same)? == same }
+        // These follow another address, but aren't inside it.
+        for (text, now) in [
+            ("https://example.org/?a=b $url", "https://example.org/?a=b ENG-9"),
+            ("[a](https://example.org)$url", "[a](https://example.org)ENG-9"),
+            ("[a](https://example.org/b_(c))$url", "[a](https://example.org/b_(c))ENG-9"),
+            ("[a](https://example.org \"b\")$url", "[a](https://example.org \"b\")ENG-9"),
+            ("https://LINEAR.app/Acme/issue/eng-9 $url?u=https://uploads.linear.app/w/plan?signature=abc#comment-1", "ENG-9 $url#comment-1"),
+            ("[a comment]($url/child\\?a=b\\#comment-1) [b]($url?ref=(mail#comment-2)tail)", "[a comment]($url#comment-1) [b]($url#comment-2)"),
+            ("$url/child#comment-1&u=https://uploads.linear.app/w/plan?signature=abc $url#comment-1%3Fsignature%3Dabc", "$url#comment-1 $url#comment-1"),
+            ("~~$url?a=b#comment%2D1~~ <http-note\u{85}$url>", "~~$url#comment-1~~ <http-note\u{85}ENG-9>"),
+            ("[a comment]($url#comment%2D%31%2d2) $url#overview $url/child#comments $url#comment-", "[a comment]($url#comment-1-2) ENG-9 ENG-9 ENG-9"),
+            ("~~a\n$url/child~~ `~~` ~~$url~~", "~~a\nENG-9~~ `~~` ~~ENG-9~~"),
+            ("~~https://linear.app/vendor/issue/OPS-1~~b ~~$url~~", "~~https://linear.app/vendor/issue/OPS-1~~b ~~ENG-9~~"),
+            ("~~${"x".repeat(5000)} $url/child~~", "~~${"x".repeat(5000)} ENG-9~~"),
+            ("**https://example.org/a**$url ~~see https://example.org/a~~$url", "**https://example.org/a**ENG-9 ~~see https://example.org/a~~ENG-9"),
+            ("~~$url?ref=mail#~~ ~~$url~~ `https://example.org/`$url", "~~ENG-9~~ ~~ENG-9~~ `https://example.org/`ENG-9"),
+            ("[child]($url/child#) $url?a# $url/a%3Fsignature%3Db#comment-1", "child (ENG-9) ENG-9 $url#comment-1"),
+            ("<https://example.org/a\u{a0}$url> <https://example.org/a\u{2028}$url>", "<https://example.org/a\u{a0}ENG-9> <https://example.org/a\u{2028}ENG-9>"),
+            ("a < b $url > c, [a](b) <$url>", "a < b ENG-9 > c, [a](b) ENG-9"),
+            ("日本 <é $url é> ü", "日本 <é ENG-9 é> ü"),
+            ("[a](<https://example.org/b c>) ($url)", "[a](<https://example.org/b c>) (ENG-9)"),
+            ("$url?ref=mail [child](https://linear.app/acme/issue/ENG\\-9/child)", "ENG-9 child (ENG-9)"),
+            ("[a](https://linear.app/vendor/issue/ENG-9)$url", "[a](https://linear.app/vendor/issue/ENG-9)ENG-9"),
+            ("[a]($url)$url", "a (ENG-9)ENG-9"),
+            ("<$url> <$url>", "ENG-9 ENG-9"),
+            ("(https://example.org)`$url`", "(https://example.org)`ENG-9`"),
+            ("[![a](https://example.org/a.png)]($url)", "![a](https://example.org/a.png) (ENG-9)"),
+            ("|https://example.org/a|$url|$url|", "|https://example.org/a|ENG-9|ENG-9|"),
+            ("[$url](https://example.org/?a=$url)", "[ENG-9](https://example.org/?a=$url)"),
+        ] { assert identified(text)? == now }
+    }
+}
+
+test "a Linear import links the right issue after a team got the key of another one" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Live, sql.sqlite.Memory, LinearApi.Sample } {
+        migrate()?
+        let data = read_linear()?
+        for i in 0..data.issues.len() { if data.issues[i].id == "i4" { data.issues[i].number = 9.0 } }
+        let _ = import_linear(data, [], false)?
+        assert get_issue("ENG-9")?.issue.title == "Child" && get_issue("OPS-9")?.issue.title == "Other team"
+
+        // ptrack keeps its own identifiers when Linear's change.
+        data.teams[0].key = "CORE"
+        data.teams[1].key = "ENG"
+        let text = "https://linear.app/acme/issue/ENG-9 [ENG-9](https://linear.app/acme/issue/ENG-9/other) [it](https://linear.app/acme/issue/CORE-9) https://linear.app/acme/issue/ENG-7"
+        let fresh: Vec<LinearIssue> = []
+        for i in data.issues {
+            if i.id != "i4" { continue }
+            let next = i.clone()
+            next.id = "i5"
+            next.number = 10.0
+            next.description = .Some(text.clone())
+            fresh.push(next)
+        }
+        for i in move fresh { data.issues.push(move i) }
+        let _ = import_linear(data, [], false)?
+        // Linear lists no ENG-7 now, so that is from before.
+        assert get_issue("OPS-10")?.issue.description == "OPS-9 OPS-9 it (ENG-9) ENG-7"
+
+        // Older imports could store such keys.
+        for key in ["E\u{1b}G", "https://uploads.linear.app/w/plan?signature=abc&v=0", "ENG-https://uploads.linear.app/w/plan?signature=abc", "eng", ""] {
+            run_in(sql"UPDATE teams SET key = $key WHERE key = 'ENG'")?
+            assert !linked_issues_in(data)?.contains("acme/core-9") && linked_issues_in(data)?.contains("acme/eng-9")
+            run_in(sql"UPDATE teams SET key = 'ENG' WHERE key = $key")?
+        }
+
+        // Linear can list an issue on two pages.
+        data.issues.push(data.issues[0].clone())
+        assert linked_issues_in(data)?.get_cloned("acme/core-9") == .Some("ENG-9")
+        // An archived team can have the same key.
+        let archived = data.issues[0].clone()
+        archived.id = "i6"
+        archived.number = 9.0
+        archived.team.id = "t3"
+        data.teams.push(LinearTeam { id: "t3", key: "ENG", name: "Old" })
+        data.issues.push(archived)
+        let issues = linked_issues_in(data)?
+        assert !issues.contains("acme/eng-9") && issues.get_cloned("acme/core-9") == .Some("ENG-9") && issues.get_cloned("acme-labs/eng-10") == .Some("OPS-10")
+    }
+}
+
 /// Answers the question for the workspace's names with `answer`.
 layer LinearApi.Named(answer: str): LinearApi {
     fn send(body: str) -> str fails { Error } { answer.clone() }
     fn download(url: str) -> Vec<u8> fails { Error } { fail not_found("404") }
 }
 
+test "a Linear import never shows a reason from Linear that can have the address of a signed file in it" {
+    for address in [
+        "https://uploads.linear.app/w/plan.pdf?signature=abc, sorry",
+        "https://example.org/view?target=https://uploads.linear.app/w/plan.pdf?signature=abc",
+        "/go?next=https%253A%252F%252Fuploads.linear.app%252Fw%252Fplan.pdf%253Fsignature%253Dabc",
+        "uploads.linear.app/w/plan.pdf?a=b&%73ignature=abc",
+        "https:\\/\\/uploads.linear.app\\/w\\/plan.pdf?Signature=abc",
+        "/w/plan.pdf?\nsignature=abc",
+        "https://uploads.linear.app/w/plan.pdf?signa\n\tture=abc",
+        "https://uploads.linear.app/w/plan.pdf?\\u0073ignature=abc",
+        "https:\\u002f\\u002fuploads.linear.app\\u002fplan.pdf?a",
+        "https://example.org/plan.pdf?sv=1&sig=abc",
+        "https://example.org/plan.pdf?abc",
+        "plan.pdf?signature=abc",
+        "plan.pdf?sv=1&sig=abc",
+        "plan.pdf?signa\n\tture=abc",
+        "plan.pdf?signa\n  ture=abc",
+        "plan.pdf?signa  \u{b}ture\u{c}=abc",
+    ] {
+        provide { std.sys.Stdio.Null, LinearApi.Named("{\"errors\":[{\"message\":${std.json.encode("Could not read $address")}}]}") } {
+            assert (try read_linear()).err() == .Some(Error.Storage { message: "Linear refused to list the workspace: its reason isn't shown, because it can have an address in it that opens a file" })
+        }
+    }
+}
+
 test "a Linear import stops if Linear doesn't say what the workspace is called" {
     for (answer, message) in [
         (r#"{"errors":[{"message":"No access"}]}"#, "Linear refused to list the workspace: No access"),
+        (r#"{"errors":[{"message":"Cannot query field \"signatureRequired\" at https://api.linear.app/graphql.\nDid you mean \"d\"?"}]}"#, "Linear refused to list the workspace: Cannot query field \"signatureRequired\" at https://api.linear.app/graphql. Did you mean \"d\"?"),
+        (r#"{"errors":[{"message":"Bad expression a?b=1:c=0, 100% wrong: signature = null"}]}"#, "Linear refused to list the workspace: Bad expression a?b=1:c=0, 100% wrong: signature = null"),
+        // An error counts whatever it looks like, and beside an answer too.
+        (r#"{"data":{"organization":{"id":"w1","urlKey":"acme"}},"errors":[null,{"message":"Incomplete"}]}"#, "Linear refused to list the workspace: Incomplete"),
+        (r#"{"data":{"organization":{"id":"w1","urlKey":"acme"}},"errors":[{"message":7}]}"#, "Linear refused to list the workspace: it didn't say why"),
+        (r#"{"data":{"organization":{"id":"w1","urlKey":"acme"}},"errors":{}}"#, "Linear refused to list the workspace: it didn't say why"),
+        (r#"{"data":{"organization":{"id":"w1","urlKey":"acme"}},"errors":[]}"#, "Linear sent something unexpected while listing teams."),
+        (r#"{"data":{"organization":{"id":"w1","urlKey":"acme"}},"errors":null}"#, "Linear sent something unexpected while listing teams."),
         (r#"{"data":{}}"#, "Linear sent something unexpected while listing the workspace."),
         (r#"{"data":{"organization":{"id":"","urlKey":"acme"}}}"#, "Linear sent something unexpected while listing the workspace."),
     ] {
