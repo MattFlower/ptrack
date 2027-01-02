@@ -2207,6 +2207,18 @@ test "a Linear import leaves the address of an issue inside another address alon
             "/login?a=(b)&next=$url",
             "[go](/login/$url) [a](https://example.org/`b`$url)",
         ] { assert identified(same)? == same }
+        // There, only the signature of a file from Linear goes.
+        let file = "https://uploads.linear.app/w/plan.pdf"
+        for (text, now) in [
+            ("https://example.org/?next=$url?file=$file?signature=abc", "https://example.org/?next=$url?file=$file"),
+            ("[a](https://example.org/?next=$url?file=$file?a=b\\&Signature=abc\\&mode=full)", "[a](https://example.org/?next=$url?file=$file?a=b\\&mode=full)"),
+            ("[a](https://example.org/?next=$url?file=$file?a=b\\&signature=abc)", "[a](https://example.org/?next=$url?file=$file?a=b)"),
+            ("[a](https://example.org/?next=$url?file=$file?a=b&amp;signature=abc#comment-1)", "[a](https://example.org/?next=$url?file=$file?a=b#comment-1)"),
+            ("https://example.org/?next=$url?file=https%253A%252F%252Fuploads.linear.app%252Fé%253F%25%37%33ignature%253Dabc%2526a%253Db", "https://example.org/?next=$url?file=https%253A%252F%252Fuploads.linear.app%252Fé%253F%2526a%253Db"),
+            ("https://example.org/$url?file=https://uploads.linear.app:443/w/plan?signature=abc&mode=full", "https://example.org/$url?file=https://uploads.linear.app:443/w/plan?&mode=full"),
+            ("https://example.org/?next=$url?ref=100%&note=uploads.linear.app.example&signature=abc", "https://example.org/?next=$url?ref=100%&note=uploads.linear.app.example&signature=abc"),
+            ("https://example.org/?next=$url?file=$file&requires_signature=yes", "https://example.org/?next=$url?file=$file&requires_signature=yes"),
+        ] { assert identified(text)? == now }
         // These follow another address, but aren't inside it.
         for (text, now) in [
             ("https://example.org/?a=b $url", "https://example.org/?a=b ENG-9"),
@@ -2308,6 +2320,10 @@ test "a Linear import never shows a reason from Linear that can have the address
         "https://example.org/plan.pdf?sv=1&sig=abc",
         "https://example.org/plan.pdf?abc",
         "plan.pdf?signature=abc",
+        "plan.pdf?token=abc",
+        "/w/plan.pdf? token=abc",
+        "plan.pdf?abc",
+        "plan.pdf?\n\t_tok\nen=abc",
         "plan.pdf?sv=1&sig=abc",
         "plan.pdf?signa\n\tture=abc",
         "plan.pdf?signa\n  ture=abc",
@@ -2322,8 +2338,9 @@ test "a Linear import never shows a reason from Linear that can have the address
 test "a Linear import stops if Linear doesn't say what the workspace is called" {
     for (answer, message) in [
         (r#"{"errors":[{"message":"No access"}]}"#, "Linear refused to list the workspace: No access"),
+        (r#"{"errors":[{"message":"Missing a field?\nUse the title field. Is x = 1?\nNo."}]}"#, "Linear refused to list the workspace: Missing a field? Use the title field. Is x = 1? No."),
         (r#"{"errors":[{"message":"Cannot query field \"signatureRequired\" at https://api.linear.app/graphql.\nDid you mean \"d\"?"}]}"#, "Linear refused to list the workspace: Cannot query field \"signatureRequired\" at https://api.linear.app/graphql. Did you mean \"d\"?"),
-        (r#"{"errors":[{"message":"Bad expression a?b=1:c=0, 100% wrong: signature = null"}]}"#, "Linear refused to list the workspace: Bad expression a?b=1:c=0, 100% wrong: signature = null"),
+        (r#"{"errors":[{"message":"No access (\"why?\"). Bad expression? b=1:c=0, 100% wrong: signature = null"}]}"#, "Linear refused to list the workspace: No access (\"why?\"). Bad expression? b=1:c=0, 100% wrong: signature = null"),
         // An error counts whatever it looks like, and beside an answer too.
         (r#"{"data":{"organization":{"id":"w1","urlKey":"acme"}},"errors":[null,{"message":"Incomplete"}]}"#, "Linear refused to list the workspace: Incomplete"),
         (r#"{"data":{"organization":{"id":"w1","urlKey":"acme"}},"errors":[{"message":7}]}"#, "Linear refused to list the workspace: it didn't say why"),

@@ -204,6 +204,14 @@ priv fn unwrapped(text: str) -> str {
     out
 }
 
+/// Whether `text` has anything but spaces and punctuation.
+priv fn has_words(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) > ' ' && !is_punctuation(text.byte(i)) { return true }
+    }
+    false
+}
+
 /// Whether `text` can have an address with a query in it. A query can have the signature that opens a file.
 /// There are too many ways to write one to take only that out: in another address, encoded more than once,
 /// without the host or broken into lines.
@@ -213,12 +221,15 @@ priv fn may_have_query(text: str) -> bool {
     // A line break can be inside the field's name too.
     let joined = std.text.ascii_lower_str(unwrapped(text))
     if decoded != text || text.contains("\\u") || joined.contains("signature=") || joined.contains("sig=") { return true }
-    if !text.contains("/") { return false }
     // At the end of a question, nothing follows the `?` but punctuation.
-    let at = text.find("?") ?? text.len()
-    while at < text.len() {
-        if text.byte(at) > ' ' && !is_punctuation(text.byte(at)) { return true }
-        at += 1
+    if text.contains("/") { return has_words(text[text.find("?") ?? text.len()..]) }
+    // Without a `/`, an address is one word, such as `plan.pdf?token=abc`, and another sentence can follow a
+    // question. In the next line, that is one unless it starts with a field.
+    for word in spaced(text).split(" ") {
+        if has_words(word[word.find("?") ?? word.len()..]) { return true }
+    }
+    for word in joined.split(" ") {
+        if word[word.find("?") ?? word.len()..].contains("=") { return true }
     }
     false
 }
@@ -1251,6 +1262,62 @@ priv fn comment_address(url: str) -> Option<str> {
     .Some("$LINEAR_SITE${parts[3]}/issue/${parts[5]}#$comment")
 }
 
+/// `text`, a part of an address in Markdown, in lower case and without percent-encoding, and where in `text`
+/// each byte of that comes from. Each address around it can have encoded it again, so this decodes it up to
+/// eight times.
+priv fn decoded(text: str) -> (str, Vec<u64>) {
+    let out = std.text.ascii_lower_str(text)
+    let starts: Vec<u64> = []
+    for i in 0..=text.len() { starts.push(i) }
+    for _ in 0..8 {
+        if !out.contains("%") && !out.contains("\\") { break }
+        let next = ""
+        let from: Vec<u64> = []
+        let at: u64 = 0
+        while at < out.len() {
+            from.push(starts[at])
+            if out.byte(at) == '\\' && at + 1 < out.len() && is_punctuation(out.byte(at + 1)) { at += 1 }
+            if encoded_byte(out, at) is .Some(c) {
+                std.text.push_scalar(mut next, c.to_u32())
+                at += "%2e".len()
+                continue
+            }
+            let length = std.text.decode_char(out, at).len
+            next.push(out[at..at + length])
+            for i in 1..length { from.push(starts[at + i]) }
+            at += length
+        }
+        from.push(text.len())
+        out = std.text.ascii_lower_str(next)
+        starts = move from
+    }
+    (out, starts)
+}
+
+/// `url`, an address that can have the one of a file stored by Linear in it, without that one's signature.
+priv fn without_inner_signature(url: str) -> str {
+    let (plain, starts) = decoded(url)
+    let out = ""
+    let from: u64 = 0
+    let at = std.num.min(plain.find(LINEAR_FILES) ?? plain.len(), plain.find("https://uploads.linear.app:443/") ?? plain.len())
+    while (try plain[at..].find("signature=")).ok() is .Some(skip) {
+        let name = at + skip
+        at = name + "signature=".len()
+        let field = name
+        // HTML writes a `&` like this.
+        while plain[..field].ends_with("amp;") { field -= "amp;".len() }
+        let first = field == name && plain[..field].ends_with("?")
+        if !first && !plain[..field].ends_with("&") { continue }
+        while at < plain.len() && in_signature(plain.byte(at)) { at += 1 }
+        // The next field can belong to any of the addresses, so the `?` stays before it.
+        let start = if first && plain[at..].starts_with("&") { field } else { field - 1 }
+        out.push(url[from..starts[start]])
+        from = starts[at]
+    }
+    out.push(url[from..])
+    out
+}
+
 /// Turns links to the issues at Linear that `issues` has into plain identifiers, which ptrack links itself.
 /// `issues` comes from `linked_issues_in`. A link's label stays, unless it only says which issue it is. Its
 /// title doesn't, because that only shows when somebody points at the link. A link to a comment stays one.
@@ -1267,8 +1334,12 @@ priv fn use_identifiers(text: str, issues: Map<str, str>) -> str {
         from = end
         let url = text[at..end].clone()
         let target = linear_issue(url) ?? ""
-        if !issues.contains(target) || is_inside_address(lower, at) {
+        if !issues.contains(target) {
             out.push(url)
+            continue
+        }
+        if is_inside_address(lower, at) {
+            out.push(without_inner_signature(url))
             continue
         }
         if comment_address(url) is .Some(comment) {
