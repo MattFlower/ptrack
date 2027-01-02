@@ -2076,6 +2076,7 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     // Nothing is inline code in a block of code.
     let block = "```\nsample `https://example.org/?q=`prefix=$plain?signature=abc\n```"
     assert use_copies(block, copies) == block
+    assert use_copies("`https://uploads.linear.app/w/one`https://example.org/view?u=a|https://uploads.linear.app/w/two?signature=B", two) == "`/images/1`https://example.org/view?u=a|https://uploads.linear.app/w/two?signature=B"
     // Only what would be removed as a part of the first address is a signature of it.
     for between in ["`#note?signature=x`", "?note=x`y?signature=x`", "#a?b`&signature=x`"] {
         assert use_copies("`[a](https://uploads.linear.app/w/one${between}https://uploads.linear.app/w/two?signature=B)", none) == "`[a](https://uploads.linear.app/w/one${between}https://uploads.linear.app/w/two)"
