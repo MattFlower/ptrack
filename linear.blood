@@ -1079,10 +1079,12 @@ priv fn end_in_code(text: str, lower: str, at: u64, end: u64) -> u64 {
     while code < end && !(text.byte(code) == '`' && lower.byte(code) == '\n') { code += 1 }
     if code == end { return end }
     let .Some(next) = next_file(lower[..end], code) else { return end }
-    let between = text[code + 1..next].clone()
-    // What comes before the first `?` or `&` is no field.
-    let fields = between.replace("?", "&").split("&")
-    for i in 1..fields.len() { if is_signature(fields[i]) { return end } }
+    // Whether what comes before the next one has a signature that only goes as a part of this address.
+    let (first, _) = without_signature(text[at..code].clone(), true)
+    if text[at..code].contains("?") && !first.contains("?") && !first.contains("#") { first.push("?") }
+    let rest = "$first${text[code..next]}"
+    let (clean, _) = without_signature(rest.clone(), true)
+    if clean != rest { return end }
     code
 }
 
