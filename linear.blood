@@ -1002,9 +1002,12 @@ priv fn split_code(block: str) -> str {
 /// the signature.
 priv fn end_in_code(text: str, lower: str, at: u64, end: u64) -> u64 {
     let code: Option<u64> = .None
+    // Where the last field of a query starts.
+    let field = end
     for i in at + 1..end {
         if text.byte(i) == '`' && lower.byte(i) == '\n' { code = .Some(i) }
-        if text.byte(i) == '=' { code = .None }
+        if text.byte(i) == '?' || text.byte(i) == '&' { field = i + 1 }
+        if text.byte(i) == '=' && field < i && is_signature(text[field..i + 1]) { code = .None }
         if code is .Some(last) { if files_path(text, i) is .Some { return last } }
     }
     end
