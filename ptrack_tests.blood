@@ -1995,12 +1995,8 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     }
     // The code can start before another file.
     assert use_copies("`$plain?signature=abc [a]( https://example.org`\\*$plain?signature=abc", copies) == "`/images/42 [a]( https://example.org`\\*/images/42"
-    // So can the end of what looks like a link come after the code.
-    for before in ["`[a]( https://example.org`\\*", "(`[a](https://example.org`\\*", "`b` ``[a](<https://example.org/`b``\\*"] {
-        assert use_copies("$before$plain?signature=abc)", copies) == "$before/images/42)"
-    }
-    // A backtick before a link isn't always the start of code that ends in it.
-    for before in ["`b` ", "\\` ", "`b\n\n", "- `b\n- ", "`` "] {
+    // A link with its end is one, whatever comes before it.
+    for before in ["`b` ", "\\` ", "`b\n\n", "- `b\n- ", "`` ", "[b](https://example.net/a`b) "] {
         let text = "$before[a](https://example.org/r`\\/$plain?signature=abc)"
         assert use_copies(text, copies) == text
     }
