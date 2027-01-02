@@ -1961,7 +1961,7 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     copies.insert(plain.clone(), "42")
     let none: Map<str, str> = Map.new()
     for start in ["https://uploads\\.linear.app/", "https://uploads\\.linear\\.app\\/", "HTTPS://Uploads.linear\\.app:443/", "https://uploads.linear.app\\:443/", "https\\://uploads.linear.app/", "https\\:\\/\\/uploads\\.linear.app/", "https://uploads%2elinear.app/", "https\\://uploads\\%2Elinear%2eapp:443/", "https://%75ploads.linear.app/", "https://%55pload%73%2e%6C%69near.ap%70:443/", "https\\://\\%75ploads\\.linear.app/",
-        "https://%EF%BD%95ploads.linear.app/", "https://ｕploads。linear.app/", "https\\://\\%ef\\%bd\\%95ploads\\.linear\\.app/", "https://up%C2%ADloads.linear.app/", "https://uploads.linear.app:0443/", "https://uploads.linear.app\\:000443\\/", "https://uploads.linear.app:/", "https://uploads.linear.app\\", "https://uploads.linear.app\\\\", "https://%75ploads.linear.app:0443\\", "https\\:\\/\\/uploads\\.linear\\.app\\/"] {
+        "https://%EF%BD%95ploads.linear.app/", "https://ｕploads。linear.app/", "https\\://\\%ef\\%bd\\%95ploads\\.linear\\.app/", "https://up%C2%ADloads.linear.app/", "https://up${"%C2%AD".repeat(70)}loads.linear.app/", "https://uploads.linear.app:0443/", "https://uploads.linear.app\\:000443\\/", "https://uploads.linear.app:/", "https://uploads.linear.app\\", "https://uploads.linear.app\\\\", "https://%75ploads.linear.app:0443\\", "https\\:\\/\\/uploads\\.linear\\.app\\/"] {
         for (text, copied, left) in [
             ("[a](${start}w/shot?signature=abc)", "[a](/images/42)", "[a](${start}w/shot)"),
             ("[a]( <${start}w/shot?signature=abc> 'b')", "[a]( </images/42> 'b')", "[a]( <${start}w/shot> 'b')"),
@@ -1990,9 +1990,9 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
         }
         assert use_copies("$outer$plain?signature=abc $plain?signature=abc", copies) == "$outer$plain?signature=abc /images/42"
     }
-    for text in ["[r]: https://example.org/?a=]\\&b=$plain?signature=abc", "[a][r]\n\n> [r]:https://example.org/?a=]\\&b=$plain?signature=abc", "[a]( https://example.org/r`\\/$plain?signature=abc)", "[a](https://example.org/r]\\/$plain?signature=abc)", "https://[::1]\\/$plain?signature=abc", "https://example.org/?u[]\\=$plain?signature=abc", "[a](https://example.org/r`\\/$plain?signature=abc)", "[a](<https://example.org/r)\\/$plain?signature=abc>)", "[a](<https://example.org/r`\\/$plain?signature=abc>)"] { assert use_copies(text, copies) == text }
+    for text in ["[r]: https://example.org/?a=]\\&b=$plain?signature=abc", "- [r]: https://example.org/?a=]\\&b=$plain?signature=abc", "> [r]:\n> https://example.org/?a=]\\&b=$plain?signature=abc", "[r]: https://example.org/r]\\$plain?signature=abc", "[a][r]\n\n> [r]:https://example.org/?a=]\\&b=$plain?signature=abc", "[a]( https://example.org/r`\\/$plain?signature=abc)", "[a](https://example.org/r]\\/$plain?signature=abc)", "https://[::1]\\/$plain?signature=abc", "https://example.org/?u[]\\=$plain?signature=abc", "[a](https://example.org/r`\\/$plain?signature=abc)", "[a](<https://example.org/r)\\/$plain?signature=abc>)", "[a](<https://example.org/r`\\/$plain?signature=abc>)"] { assert use_copies(text, copies) == text }
     // Without an address before it, and after a bracket with a backslash, it is a file.
-    for before in ["a\\/b\\_", "\\(", "\\<", "https://example.org/a\\ ", "\\*", "|a\\/b|", "`https://example.org`\\*", "`see https://example.org`\\*", "[https://example.org]\\_", "See [r]: https://example.org]\\_", "`[a]( https://example.org`\\*", "[see https://example.org]\\_", "Screenshot?\\(", "(https://example.org)\\*", "[a](https://example.org)\\*", "[a](https://example.org/b_(c))\\*", "|https://example.org/?a=b|", "`[a]( https://example.org`\\*", "`[a](https://example.org`\\*", "`[a](<https://example.org`\\*", "``[a]( https://example.org/`b``\\*", "`b` `[a]( https://example.org`\\*", "[b](https://example.org/r`) `[a]( https://example.org`\\*", "```\n`[a]( https://example.org`\\*", "- `b\n- `[a]( https://example.org`\\*", "`b\n+ [a]( https://example.org`\\*", "[b](word`x) [a]( https://example.org`\\*", "[a`b](https://example.net) `[a]( https://example.org`\\*", "# `b\n`[a]( https://example.org`\\*", "|a|b|\n|-|-|\n| `b | `[a]( https://example.org`\\*", "```[a]( https://example.org```\\*"] {
+    for before in ["a\\/b\\_", "\\(", "\\<", "https://example.org/a\\ ", "\\*", "|a\\/b|", "`https://example.org`\\*", "`see https://example.org`\\*", "[https://example.org]\\_", "[https://example.org]\\", "```\n[r]: `https://example.org`\\*", "`[a]( https://example.org`\\*", "[see https://example.org]\\_", "Screenshot?\\(", "(https://example.org)\\*", "[a](https://example.org)\\*", "[a](https://example.org/b_(c))\\*", "|https://example.org/?a=b|", "`[a]( https://example.org`\\*", "`[a](https://example.org`\\*", "`[a](<https://example.org`\\*", "``[a]( https://example.org/`b``\\*", "`b` `[a]( https://example.org`\\*", "[b](https://example.org/r`) `[a]( https://example.org`\\*", "```\n`[a]( https://example.org`\\*", "- `b\n- `[a]( https://example.org`\\*", "`b\n+ [a]( https://example.org`\\*", "[b](word`x) [a]( https://example.org`\\*", "[a`b](https://example.net) `[a]( https://example.org`\\*", "# `b\n`[a]( https://example.org`\\*", "|a|b|\n|-|-|\n| `b | `[a]( https://example.org`\\*", "```[a]( https://example.org```\\*"] {
         for file in [plain.clone(), "https\\:\\/\\/uploads.linear.app/w/shot"] {
             assert use_copies("$before$file?x=1&signature=abc", copies) == "$before/images/42"
         }
@@ -4464,4 +4464,15 @@ test "a file's address at Linear is the same however its host ends" {
         assert files_prefix(url) is .Some && file_address(url) == "https://uploads.linear.app/"
         assert !without_url_signature(url).contains("signature")
     }
+    // Nor does the end of the text right after the host matter.
+    for text in ["https://uploads.linear.app\\", "https://uploads.linear.app\\\\", "See https://uploads.linear.app\\\\.", "https://uploads.linear.app:\\\\"] {
+        let files: Vec<str> = []
+        find_files(text, mut files)
+        assert files == ["https://uploads.linear.app/"]
+    }
+    // Reading many of them stays quick.
+    let many = "https://uploads%2".repeat(20000)
+    let files: Vec<str> = []
+    find_files("$many ${"]\\x".repeat(20000)}", mut files)
+    assert files.is_empty()
 }

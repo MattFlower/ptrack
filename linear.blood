@@ -459,9 +459,8 @@ priv fn files_start(text: str, at: u64, escapes: bool) -> Option<(u64, bool)> {
         end += 1
     }
     let host = ""
-    // No spelling of the host that anybody uses is longer, and this keeps a long text quick to read.
-    let last = std.num.min(text.len(), end + 400)
-    while end < last {
+    // This ends before the `:` of another address, so it reads each byte of a text only once.
+    while end < text.len() {
         let escaped = escapes && text.byte(end) == '\\' && end + 1 < text.len() && (text.byte(end + 1) == '.' || text.byte(end + 1) == '%')
         if escaped { end += 1 }
         let next = std.text.decode_char(text, end)
@@ -519,6 +518,8 @@ priv fn is_gap(c: u32) -> bool { is_wide_space(c) || (is_control(c) && !is_bidi(
 priv fn starts_after(text: str, at: u64) -> bool {
     let c = text.byte(at - 1)
     if c == '\\' && at < text.len() && is_punctuation(text.byte(at)) { return false }
+    // So is any after a `]` that closes nothing.
+    if c == '\\' && at > 1 && text.byte(at - 2) == ']' && label_start(text, at - 2) is .None { return false }
     // Only one right before the file ends what came before it. Further back the address went on, as
     // it does past a backtick that someone left unencoded in a query.
     if c == ')' || c == '`' { return files_path(text, at) is .Some }
@@ -592,18 +593,6 @@ priv fn opens_link(before: str) -> bool {
     while end > 0 && (before.byte(end - 1) == ' ' || before.byte(end - 1) == '\t' || before.byte(end - 1) == '\r' || before.byte(end - 1) == '\n') { end -= 1 }
     if !before[..end].ends_with("](") || past_spaces(before, end) != before.len() { return false }
     end == before.len() || label_start(before, end - "](".len()) is .Some
-}
-
-/// Whether what comes right after `before` is where a reference in Markdown leads, as in `[name]: address`.
-/// That starts its line, also in a quote.
-priv fn opens_reference(before: str) -> bool {
-    let end = before.len()
-    while end > 0 && (before.byte(end - 1) == ' ' || before.byte(end - 1) == '\t' || before.byte(end - 1) == '\r' || before.byte(end - 1) == '\n') { end -= 1 }
-    if !before[..end].ends_with("]:") || past_spaces(before, end) != before.len() { return false }
-    let .Some(start) = label_start(before, end - "]:".len()) else { return false }
-    let line = start
-    while line > 0 && (before.byte(line - 1) == ' ' || before.byte(line - 1) == '\t' || before.byte(line - 1) == '>') { line -= 1 }
-    line == 0 || before.byte(line - 1) == '\n'
 }
 
 /// Whether a link in Markdown has an address between `before` and `after` that is whole as it stands:
@@ -746,7 +735,7 @@ priv fn url_end(text: str, at: u64) -> u64 {
     end = first ?? end
     // In running text, punctuation at the end belongs to the sentence. With a backslash, that is any
     // that a signature can't end with.
-    while end > at {
+    while end > (path ?? at) {
         let c = text.byte(end - 1)
         let start = escape_start(text, end - 1)
         let sentence = c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '*' || c == '_'
@@ -907,7 +896,6 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         let target = angled || opens_link(lower[..start])
         // Without its end, it is text that only looks like a link, such as in code.
         if target && !is_whole(lower[..start], lower[url_end(lower, start)..]) { angled = false; target = false }
-        if opens_reference(lower[..start]) { target = true }
         let (open, square): (u64, u64) = (0, 0)
         // One before the address, as in `[address]`, isn't a part of it.
         let slash = false
@@ -919,8 +907,8 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
             if c == '[' { if slash { square += 1 }; continue }
             if c == ')' && open > 0 { open -= 1; continue }
             if c == ']' && square > 0 { square -= 1; continue }
-            // A reference doesn't need a space before its address.
-            if c == ']' && lower.byte(i + 1) == ':' && opens_reference(lower[..i + 2]) { target = true; continue }
+            // The page has one that closes nothing in the address, such as in a reference's.
+            if c == ']' && label_start(lower, i) is .None { continue }
             if lower.byte(i + 1) == '\\' && !(if c == ')' { angled } else { target }) {
                 start = i + 1
                 target = false
