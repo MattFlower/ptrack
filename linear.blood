@@ -820,9 +820,109 @@ priv fn split_cells(line: str) -> str {
     out
 }
 
+/// Where the run of backticks at `at` in `text` ends.
+priv fn ticks_end(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() && text.byte(end) == '`' { end += 1 }
+    end
+}
+
+/// Whether the page reads `line` by itself: an empty one, a heading, an item in a list, or the start or end
+/// of a block of code. Code that has its end in the same line doesn't start a block.
+priv fn is_block(line: str) -> bool {
+    if line.trim().is_empty() { return true }
+    if line.starts_with("```") { return !line[ticks_end(line, 0)..].contains("`") }
+    let hashes: u64 = 0
+    while hashes < line.len() && line.byte(hashes) == '#' { hashes += 1 }
+    if hashes > 0 { return hashes <= 6 && hashes < line.len() && line.byte(hashes) == ' ' }
+    let item = line.trim()
+    if item.starts_with("- ") || item.starts_with("* ") { return true }
+    let digits: u64 = 0
+    while digits < item.len() && item.byte(digits) >= '0' && item.byte(digits) <= '9' { digits += 1 }
+    digits > 0 && (item[digits..].starts_with(". ") || item[digits..].starts_with(") "))
+}
+
+/// Whether an address of a website is at `at` in `lower`.
+priv fn starts_website(lower: str, at: u64) -> bool { lower[at..].starts_with("https://") || lower[at..].starts_with("http://") }
+
+/// Where a bare address of a website ends for the page, which starts at `at` in `text`.
+priv fn bare_end(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() && text.byte(end) > ' ' && text.byte(end) != '<' && text.byte(end) != '>' && text.byte(end) != ')' { end += 1 }
+    end
+}
+
+/// Where the link ends for the page whose label ends right before `at` in `lower`, if it is one. `at` is
+/// after the `](`. This reads what `destination` does there.
+priv fn page_link_end(lower: str, at: u64) -> Option<u64> {
+    let start = past_spaces(lower, at)
+    let angled = start < lower.len() && lower.byte(start) == '<'
+    if angled { start += 1 }
+    if !starts_website(lower, start) && !lower[start..].starts_with("/images/") { return .None }
+    let end = url_end(lower, start)
+    if angled && lower[end..].starts_with(">") {
+        if link_end(lower[end + 1..]) is .Some(length) { return .Some(end + 1 + length) }
+    }
+    if !angled {
+        if link_end(lower[end..]) is .Some(length) { return .Some(end + length) }
+    }
+    // The page still takes one that ends at the first `)`.
+    end = bare_end(lower, start)
+    if lower[end..].starts_with(">") { end += 1 }
+    if lower[end..].starts_with(")") { .Some(end + 1) } else { .None }
+}
+
+/// `block`, one that the page reads by itself, with a line break for the last backtick of each inline code
+/// that has a backslash right after it. That ends an address in the code, also if the code has the start
+/// of a link before it or a backslash at its end. A backtick in an address or a link doesn't start code.
+priv fn split_code(block: str) -> str {
+    if !block.contains("`\\") { return block.clone() }
+    let out = ""
+    let from: u64 = 0
+    // How many backticks have no other half. Looking for each only once keeps a text full of them from
+    // taking long to read, and so does looking for the end of a label only after the last one found.
+    let single: Vec<u64> = []
+    let close: u64 = 0
+    let at: u64 = 0
+    while at < block.len() {
+        let c = block.byte(at)
+        if c == '\\' && at + 1 < block.len() && is_punctuation(block.byte(at + 1)) { at += 2; continue }
+        if c == '[' {
+            if close <= at { close = at + 1 }
+            while close < block.len() && block.byte(close) != ']' { close += if block.byte(close) == '\\' { 2 } else { 1 } }
+            if close + 1 < block.len() && block.byte(close + 1) == '(' {
+                if page_link_end(block, close + "](".len()) is .Some(end) { at = end; continue }
+            }
+        }
+        if c == 'h' && starts_website(block, at) { at = bare_end(block, at); continue }
+        if c != '`' { at += 1; continue }
+        let start = ticks_end(block, at)
+        let length = start - at
+        at = start
+        if single.contains(length) { continue }
+        let end = start
+        let found = false
+        while end < block.len() && !found {
+            if block.byte(end) != '`' { end += 1; continue }
+            let next = ticks_end(block, end)
+            found = next - end == length
+            end = next
+        }
+        if !found { single.push(length); continue }
+        at = end
+        if at < block.len() && block.byte(at) == '\\' {
+            out.push("${block[from..at - 1]}\n")
+            from = at
+        }
+    }
+    out.push(block[from..])
+    out
+}
+
 /// `text` as `next_file` reads it, with every byte in the same place. It is in lower case, because
 /// capitals make no difference in the start of a file's address. In a row of a table in Markdown, each
-/// `|` that ends a cell is a line break, because it ends the address in the cell too.
+/// `|` that ends a cell is a line break, because it ends the address in the cell too. So is the end of
+/// inline code before a backslash, as `split_code` says.
 ///
 /// A row is a line that starts with a `|`, also in a quote, or one from a table's header to the next empty
 /// line. In any other line, a `|` can be in an address of another site.
@@ -830,13 +930,25 @@ priv fn searchable(text: str) -> str {
     // A carriage return ends a line too. With a line feed after it, both end the same one.
     let lines = std.text.ascii_lower_str(text).replace("\r\n", " \n").replace("\r", "\n").split("\n")
     let table = false
+    let out: Vec<str> = []
+    // The lines that the page reads together, as a paragraph or a quote.
+    let block: Vec<str> = []
     for i in 0..lines.len() {
         let line = lines[i].replace(">", "").trim().clone()
         if line.is_empty() { table = false }
         else if i + 1 < lines.len() && is_divider(lines[i + 1]) { table = true }
-        if table || line.starts_with("|") { lines[i] = split_cells(lines[i]) }
+        let row = table || line.starts_with("|")
+        let alone = row || is_block(lines[i])
+        if !block.is_empty() && (alone || block[0].starts_with(">") != lines[i].starts_with(">")) {
+            out.push(split_code(std.text.join(block, "\n")))
+            block = []
+        }
+        if row { for cell in split_cells(lines[i]).split("\n") { out.push(split_code(cell)) } }
+        else if alone { out.push(split_code(lines[i])) }
+        else { block.push(lines[i].clone()) }
     }
-    std.text.join(lines, "\n")
+    if !block.is_empty() { out.push(split_code(std.text.join(block, "\n"))) }
+    std.text.join(out, "\n")
 }
 
 /// Where the next file stored by Linear starts in the text that `lower` is the `searchable` form of.
