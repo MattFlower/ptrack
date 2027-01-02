@@ -1348,7 +1348,7 @@ test "a Linear import keeps a `|` in the query of another site's address, also i
         assert searchable(row).len() == row.len()
     }
     // So does reading its code and links.
-    for part in ["`[a]( https://a.b`\\*", "[a](https://a.b ", "[a](https://a.b", "[", "[a](https://a.b 'c", "`` ` ", "[a](https://uploads.linear.app/w/a?b=", "]("] {
+    for part in ["`[a]( https://a.b`\\*", "[a](https://a.b ", "[a](https://a.b", "[", "[a](https://a.b 'c", "`` ` ", "[a](https://uploads.linear.app/w/a?b=", "](", "**a", "*a ", "~~", "`[a](<https://a.b"] {
         let text = "`\\${part.repeat(20000)}"
         assert searchable(text).len() == text.len()
     }
@@ -1997,15 +1997,20 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     // The code can start before another file.
     assert use_copies("`$plain?signature=abc [a]( https://example.org`\\*$plain?signature=abc", copies) == "`/images/42 [a]( https://example.org`\\*/images/42"
     // So can the end of what looks like a link come after the code, and a backslash at the end of code is a part of it.
-    for before in ["(`[a]( https://example.org`\\*", "(`[a](https://example.org`\\*", "(`[a](<https://example.org`\\*", "(`b` ``[a]( https://example.org/`b``\\*", "([b](https://example.net/r`) `[a]( https://example.org`\\*", "([b](word`x) [a]( https://example.org`\\*", "([a`b](https://example.net) `[a]( https://example.org`\\*", "(``one ` two`` `[a](https://example.org`\\*", "(`b\n[a]( https://example.org`\\*", "(`b\n+ [a]( https://example.org`\\*", "> (`b\n> [a]( https://example.org`\\*", "# `b\n(`[a]( https://example.org`\\*", "- `b\n(`[a]( https://example.org`\\*", "> `b\n(`[a]( https://example.org`\\*", "```\n(`[a]( https://example.org`\\*", "```[a]( https://example.org```\\*", "|a|b|\n|-|-|\n| `b | (`[a]( https://example.org`\\*", "(`https://example.org/b\\`\\*", "(`[a]( https://example.org/b\\`\\*", "(`$plain,https://example.net [a]( https://example.org`\\*"] {
+    for before in ["(`[a]( https://example.org`\\*", "(`[a](https://example.org`\\*", "(`[a](<https://example.org`\\*", "(`b` ``[a]( https://example.org/`b``\\*", "([b](https://example.net/r`) `[a]( https://example.org`\\*", "([b](word`x) [a]( https://example.org`\\*", "([a`b](https://example.net) `[a]( https://example.org`\\*", "(`b\n[a]( https://example.org`\\*", "(`b\n+ [a]( https://example.org`\\*", "> (`b\n> [a]( https://example.org`\\*", "# `b\n(`[a]( https://example.org`\\*", "- `b\n(`[a]( https://example.org`\\*", "> `b\n(`[a]( https://example.org`\\*", "```\n(`[a]( https://example.org`\\*", "```[a]( https://example.org```\\*", "|a|b|\n|-|-|\n| `b | (`[a]( https://example.org`\\*", "(`https://example.org/b\\`\\*", "(`[a]( https://example.org/b\\`\\*", "(`` [a](https://example.org/r`\\*", "https://example.net/p (`[a]( https://example.org`\\*", "(`$plain,https://example.net [a]( https://example.org`\\*", "(`[a](https://uploads.linear.app/w/one`\\*", "https://example.net/p\u{a0}(`[a]( https://example.org`\\*", "(``[a]( https://example.org`\\*", "([x`y](/images/no) [a]( https://example.org`\\*", "([x`y](https://) [a]( https://example.org`\\*", "([x`y]( https://example.net/(x) [a]( https://example.org`\\*", "([x\\\ny`z](https://example.net) [a]( https://example.org`\\*", "`b\n---\n(`[a]( https://example.org`\\*", "**`b** (`[a]( https://example.org`\\*"] {
         let clean = before.replace(plain, "/images/42")
         assert use_copies("${before.replace(plain, "$plain?signature=abc")}$plain?signature=abc)", copies) == "$clean/images/42)"
     }
     // A link with its end is one, unless code that started before it ends in it.
-    for before in ["`b` ", "\\` ", "`b\n\n", "- `b\n- ", "`` ", "[b](https://example.net/a`b) ", "[b](<https://example.net/a`b> 'c') ", "[b](https://example.net/(a`b) ", "[a`b](https://example.net) ", "https://example.net/a`b ", "# `b\n", "> `b\n", "1. `b\n", "```\n`b\n```\n"] {
+    for before in ["`b` ", "\\` ", "`b\n\n", "- `b\n- ", "[b](https://example.net/a`b) ", "[b](<https://example.net/a`b> 'c') ", "[b](https://example.net/(a`b) ", "[a`b](https://example.net) ", "https://example.net/a`b ", "# `b\n", "> `b\n", "1. `b\n", "```\n`b\n```\n", "`b\n---\n", "`b\n***\n", "**`b** ", "*`b* ", "~~`b~~ ", "[a`b](/images/0f) "] {
         let text = "$before[a](https://example.org/r`\\/$plain?signature=abc)"
         assert use_copies(text, copies) == text
     }
+    // A file in such code ends with it too, so the one after the code has its own copy.
+    let two: Map<str, str> = Map.new()
+    two.insert("https://uploads.linear.app/w/one", "1")
+    two.insert("https://uploads.linear.app/w/two", "2")
+    assert use_copies("`[a](https://uploads.linear.app/w/one?signature=A`\\*https://uploads.linear.app/w/two?signature=B)", two) == "`[a](/images/1`\\*/images/2)"
     // Without code, a backtick with a backslash is a part of the address.
     assert use_copies("https://example.org/b\\`\\/$plain?signature=abc", copies) == "https://example.org/b\\`\\/$plain?signature=abc"
     assert use_copies("$plain\\*$plain?signature=abc [a]($plain)\\*$plain?signature=abc", copies) == "/images/42\\*/images/42 [a](/images/42)\\*/images/42"

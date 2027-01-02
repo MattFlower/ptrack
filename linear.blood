@@ -820,109 +820,170 @@ priv fn split_cells(line: str) -> str {
     out
 }
 
-/// Where the run of backticks at `at` in `text` ends.
-priv fn ticks_end(text: str, at: u64) -> u64 {
-    let end = at
-    while end < text.len() && text.byte(end) == '`' { end += 1 }
-    end
-}
-
-/// Whether the page reads `line` by itself: an empty one, a heading, an item in a list, or the start or end
-/// of a block of code. Code that has its end in the same line doesn't start a block.
+/// Whether the page reads `line` by itself: an empty one, a heading, a rule, an item in a list, or the start
+/// or end of a block of code.
 priv fn is_block(line: str) -> bool {
-    if line.trim().is_empty() { return true }
-    if line.starts_with("```") { return !line[ticks_end(line, 0)..].contains("`") }
+    let item = line.trim()
+    if item.is_empty() || line.starts_with("```") { return true }
+    for mark in ["-", "*", "_"] { if item.len() >= 3 && line.starts_with(mark) && item.replace(mark, "").is_empty() { return true } }
     let hashes: u64 = 0
     while hashes < line.len() && line.byte(hashes) == '#' { hashes += 1 }
     if hashes > 0 { return hashes <= 6 && hashes < line.len() && line.byte(hashes) == ' ' }
-    let item = line.trim()
-    if item.starts_with("- ") || item.starts_with("* ") { return true }
-    let digits: u64 = 0
-    while digits < item.len() && item.byte(digits) >= '0' && item.byte(digits) <= '9' { digits += 1 }
-    digits > 0 && (item[digits..].starts_with(". ") || item[digits..].starts_with(") "))
+    let start: u64 = 0
+    while start < line.len() && (line.byte(start) == ' ' || line.byte(start) == '\t') { start += 1 }
+    if line[start..].starts_with("- ") || line[start..].starts_with("* ") { return true }
+    let digits = start
+    while digits < line.len() && line.byte(digits) >= '0' && line.byte(digits) <= '9' { digits += 1 }
+    digits > start && (line[digits..].starts_with(". ") || line[digits..].starts_with(") "))
 }
 
-/// Whether an address of a website is at `at` in `lower`.
-priv fn starts_website(lower: str, at: u64) -> bool { lower[at..].starts_with("https://") || lower[at..].starts_with("http://") }
-
-/// Where a bare address of a website ends for the page, which starts at `at` in `text`.
-priv fn bare_end(text: str, at: u64) -> u64 {
-    let end = at
-    while end < text.len() && text.byte(end) > ' ' && text.byte(end) != '<' && text.byte(end) != '>' && text.byte(end) != ')' { end += 1 }
-    end
+/// Whether a space starts at `at` in `text` for the page, in ASCII or outside it.
+priv fn is_any_space(text: str, at: u64) -> bool {
+    let c = text.byte(at)
+    c == ' ' || (c >= 9 && c <= 13) || is_page_space(text, at)
 }
 
-/// Where the link ends for the page whose label ends right before `at` in `lower`, if it is one. `at` is
-/// after the `](`. This reads what `destination` does there.
-priv fn page_link_end(lower: str, at: u64) -> Option<u64> {
-    let start = past_spaces(lower, at)
-    let angled = start < lower.len() && lower.byte(start) == '<'
-    if angled { start += 1 }
-    if !starts_website(lower, start) && !lower[start..].starts_with("/images/") { return .None }
-    let end = url_end(lower, start)
-    if angled && lower[end..].starts_with(">") {
-        if link_end(lower[end + 1..]) is .Some(length) { return .Some(end + 1 + length) }
+/// Where an address ends that the page sees at `at` in `text`, if one is there: of a website, up to a space,
+/// a `>`, a `)` or also a `<` if `bare`, or of an image in ptrack.
+priv fn page_address_end(text: str, at: u64, bare: bool) -> Option<u64> {
+    let image = text[at..].starts_with("/images/")
+    if (bare || !image) && !is_web(text[at..]) { return .None }
+    let from = at + if image { "/images/".len() } else { (text[at..].find("://") ?? 0) + "://".len() }
+    let end = from
+    while end < text.len() {
+        let c = text.byte(end)
+        if image { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { break } }
+        else if c == '>' || c == ')' || (bare && c == '<') || is_any_space(text, end) { break }
+        end += 1
     }
-    if !angled {
-        if link_end(lower[end..]) is .Some(length) { return .Some(end + length) }
-    }
-    // The page still takes one that ends at the first `)`.
-    end = bare_end(lower, start)
-    if lower[end..].starts_with(">") { end += 1 }
-    if lower[end..].starts_with(")") { .Some(end + 1) } else { .None }
+    if end > from { .Some(end) } else { .None }
 }
 
-/// `block`, one that the page reads by itself, with a line break for the last backtick of each inline code
-/// that has a backslash right after it. That ends an address in the code, also if the code has the start
-/// of a link before it or a backslash at its end. A backtick in an address or a link doesn't start code.
-priv fn split_code(block: str) -> str {
-    if !block.contains("`\\") { return block.clone() }
-    let out = ""
-    let from: u64 = 0
-    // How many backticks have no other half. Looking for each only once keeps a text full of them from
-    // taking long to read, and so does looking for the end of a label only after the last one found.
-    let single: Vec<u64> = []
-    let close: u64 = 0
+/// Where a link ends that leads to what is at `at` in `text`, after the `](`, if the page makes one of it.
+/// This is what `destination` does there.
+priv fn page_link_end(text: str, at: u64) -> Option<u64> {
+    let start = past_spaces(text, at)
+    let angled = false
+    if text[start..].starts_with("<") {
+        start += 1
+        let end = start
+        while end < text.len() && text.byte(end) != '<' && text.byte(end) != '>' && !is_any_space(text, end) { end += 1 }
+        angled = end > start && text[end..].starts_with(">")
+    }
+    if page_address_end(text, start, false) is .Some(first) {
+        let image = text[start..].starts_with("/images/")
+        let end = if image { first } else { start }
+        let open: u64 = 0
+        while !image && end < text.len() {
+            let c = text.byte(end)
+            if c == '>' || (angled && c == '<') || is_any_space(text, end) { break }
+            if c == '\\' && end + 1 < text.len() && is_punctuation(text.byte(end + 1)) && text.byte(end + 1) != '<' && text.byte(end + 1) != '>' { end += 2; continue }
+            if !angled && c == '(' { if open == 32 { break }; open += 1 }
+            if !angled && c == ')' { if open == 0 { break }; open -= 1 }
+            end += 1
+        }
+        if open == 0 && (!angled || text[end..].starts_with(">")) {
+            let after = if angled { end + 1 } else { end }
+            if link_end(text[after..]) is .Some(length) { return .Some(after + length) }
+        }
+    }
+    // The page still takes one that ends at the first `)`, without spaces.
+    let from = if text[at..].starts_with("<") { at + 1 } else { at }
+    let .Some(end) = page_address_end(text, from, false) else { return .None }
+    if text[end..].starts_with(">") { end += 1 }
+    if text[end..].starts_with(")") { .Some(end + 1) } else { .None }
+}
+
+/// Where the text in `text` ends that `mark` at `at` makes bold or strikes out, if it does.
+priv fn marked_end(text: str, at: u64, mark: str) -> Option<u64> {
+    let end = at + mark.len()
+    while end < text.len() && text.byte(end) != '\n' {
+        if end > at + mark.len() && text.byte(end) == mark.byte(0) && text[end..].starts_with(mark) { return .Some(end) }
+        end += 1
+    }
+    .None
+}
+
+/// Adds where each inline code ends in `text`, which the page reads by itself, to `ends`. `text` starts at
+/// `offset` in what `ends` is about. This takes what `inline` does, in the same order.
+priv fn code_ends(text: str, offset: u64, mut ends: Vec<u64>) {
+    // Where the label ends that starts at the last `[`, and whether that turned out to be no link. Looking
+    // for both only once keeps a text full of them from taking long to read.
+    let (close, failed): (u64, bool) = (0, false)
     let at: u64 = 0
-    while at < block.len() {
-        let c = block.byte(at)
-        if c == '\\' && at + 1 < block.len() && is_punctuation(block.byte(at + 1)) { at += 2; continue }
-        if c == '[' {
-            if close <= at { close = at + 1 }
-            while close < block.len() && block.byte(close) != ']' { close += if block.byte(close) == '\\' { 2 } else { 1 } }
-            if close + 1 < block.len() && block.byte(close + 1) == '(' {
-                if page_link_end(block, close + "](".len()) is .Some(end) { at = end; continue }
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '\\' && at + 1 < text.len() && is_punctuation(text.byte(at + 1)) { at += 2; continue }
+        if c == '`' {
+            let end = at + 1
+            while end < text.len() && text.byte(end) != '`' { end += 1 }
+            if end == at + 1 || end == text.len() { at += 1; continue }
+            ends.push(offset + end)
+            at = end + 1
+            continue
+        }
+        if c == '*' || c == '~' {
+            let mark = if c == '*' { "**" } else { "~~" }
+            if text[at..].starts_with(mark) {
+                if marked_end(text, at, mark) is .Some(end) {
+                    code_ends(text[at + mark.len()..end], offset + at + mark.len(), mut ends)
+                    at = end + mark.len()
+                    continue
+                }
+            }
+            if c == '*' && at + 1 < text.len() && text.byte(at + 1) != '*' && !is_any_space(text, at + 1) {
+                let end = at + 1
+                while end < text.len() && text.byte(end) != '*' { end += 1 }
+                if end < text.len() {
+                    code_ends(text[at + 1..end], offset + at + 1, mut ends)
+                    at = end + 1
+                    continue
+                }
             }
         }
-        if c == 'h' && starts_website(block, at) { at = bare_end(block, at); continue }
-        if c != '`' { at += 1; continue }
-        let start = ticks_end(block, at)
-        let length = start - at
-        at = start
-        if single.contains(length) { continue }
-        let end = start
-        let found = false
-        while end < block.len() && !found {
-            if block.byte(end) != '`' { end += 1; continue }
-            let next = ticks_end(block, end)
-            found = next - end == length
-            end = next
+        if c == '[' {
+            if close <= at {
+                close = at + 1
+                failed = false
+                // A backslash at the end of a line isn't a part of a label.
+                while close < text.len() && text.byte(close) != ']' && !(text.byte(close) == '\\' && close + 1 < text.len() && text.byte(close + 1) == '\n') { close += if text.byte(close) == '\\' { 2 } else { 1 } }
+            }
+            if !failed && close + 1 < text.len() && text.byte(close) == ']' && text.byte(close + 1) == '(' {
+                if page_link_end(text, close + "](".len()) is .Some(end) { at = end; continue }
+            }
+            failed = true
         }
-        if !found { single.push(length); continue }
-        at = end
-        if at < block.len() && block.byte(at) == '\\' {
-            out.push("${block[from..at - 1]}\n")
-            from = at
-        }
+        if c == 'h' && page_address_end(text, at, true) is .Some(end) { at = end; continue }
+        at += 1
+    }
+}
+
+/// `block`, lines that the page reads together, with a line break for the last backtick of each inline code.
+/// That ends an address in the code, also if the code has the start of a link or a backslash at its end.
+priv fn split_code(block: str) -> str {
+    let ends: Vec<u64> = []
+    code_ends(block, 0, mut ends)
+    let out = ""
+    let from: u64 = 0
+    for end in ends {
+        out.push("${block[from..end]}\n")
+        from = end + 1
     }
     out.push(block[from..])
     out
 }
 
+/// Where the address from `at` to `end` in `text` ends if it is in inline code, which can be before `end`.
+/// `lower` is the `searchable` form of `text`, or of one that starts with it.
+priv fn end_in_code(text: str, lower: str, at: u64, end: u64) -> u64 {
+    for i in at..end { if text.byte(i) == '`' && lower.byte(i) == '\n' { return i } }
+    end
+}
+
 /// `text` as `next_file` reads it, with every byte in the same place. It is in lower case, because
 /// capitals make no difference in the start of a file's address. In a row of a table in Markdown, each
 /// `|` that ends a cell is a line break, because it ends the address in the cell too. So is the end of
-/// inline code before a backslash, as `split_code` says.
+/// inline code, as `split_code` says.
 ///
 /// A row is a line that starts with a `|`, also in a quote, or one from a table's header to the next empty
 /// line. In any other line, a `|` can be in an address of another site.
@@ -1028,7 +1089,7 @@ priv fn find_files(text: str, mut into: Vec<str>) {
     let lower = searchable(text)
     let from: u64 = 0
     while next_file(lower, from) is .Some(at) {
-        let end = url_end(text, at)
+        let end = end_in_code(text, lower, at, url_end(text, at))
         let file = file_address(text[at..end])
         if !into.contains(file) { into.push(file) }
         from = end
@@ -1189,7 +1250,7 @@ priv fn use_copies_by(text: str, copies: Map<str, str>, hidden: bool) -> str {
     while next_file(lower, from) is .Some(at) {
         // What comes before `rest` can be the label of a link that leads to this file.
         let start = text.len() - rest.len() + at
-        let end = url_end(text, start) - start + at
+        let end = end_in_code(rest, lower, at, url_end(text, start) - start + at)
         out.push(rest[from..at])
         let copy = copies.get_cloned(file_address(rest[at..end]))
         from = if copy is .None { signed_end(rest, at, end) } else { end }
@@ -1524,7 +1585,7 @@ priv fn cut_off_file(whole: str, line: str) -> Option<(u64, Option<u64>)> {
     let found = next_file(lower[..none], 0) ?? none
     while at < none || found < none {
         if at != found { return .Some((std.num.min(at, found), .None)) }
-        let (end, left) = (url_end(whole, at), url_end(line, at))
+        let (end, left) = (end_in_code(whole, lower, at, url_end(whole, at)), end_in_code(line, lower, at, url_end(line, at)))
         if file_address(line[at..left]) != file_address(whole[at..end]) { return .Some((at, .None)) }
         if left < end && left < none { return .Some((left, .Some(end))) }
         at = next_file(lower, end) ?? none
@@ -1562,7 +1623,7 @@ priv fn escape_around_files(text: str) -> str {
     let from: u64 = 0
     while next_file(lower, from) is .Some(at) {
         let start = text.len() - rest.len() + at
-        let end = url_end(text, start) - start + at
+        let end = end_in_code(rest, lower, at, url_end(text, start) - start + at)
         let file = file_address(rest[at..end])
         let whole = is_whole(text[..start], rest[end..])
         let before = escape_markdown(rest[from..at])
