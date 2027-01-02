@@ -793,6 +793,24 @@ priv fn searchable(text: str) -> str {
     std.text.join(lines, "\n")
 }
 
+/// Whether the backtick at `last` in `text` ends code that started before `start` in the same line. That is
+/// so if an odd number of runs of as many backticks comes before `start`.
+priv fn closes_code(text: str, start: u64, last: u64) -> bool {
+    let first = last
+    while first > start && text.byte(first - 1) == '`' { first -= 1 }
+    let length = last + 1 - first
+    let odd = false
+    let at = start
+    while at > 0 && text.byte(at - 1) != '\n' {
+        at -= 1
+        if text.byte(at) != '`' { continue }
+        let end = at + 1
+        while at > 0 && text.byte(at - 1) == '`' { at -= 1 }
+        if end - at == length && escape_start(text, at) == at { odd = !odd }
+    }
+    odd
+}
+
 /// Where the next file stored by Linear starts in the text that `lower` is the `searchable` form of.
 ///
 /// One inside another address, such as in its query, is part of that address and not a file.
@@ -811,6 +829,8 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
         // brackets nothing.
         let angled = lower[..start].ends_with("<")
         let target = angled || opens_link(lower[..start])
+        // Without its end, it is text that only looks like a link, such as in code.
+        if target && !is_whole(lower[..start], lower[url_end(lower, start)..]) { angled = false; target = false }
         let (open, square): (u64, u64) = (0, 0)
         // One before the address, as in `[address]`, isn't a part of it.
         let slash = false
@@ -822,7 +842,7 @@ priv fn next_file(lower: str, from: u64) -> Option<u64> {
             if c == '[' { if slash { square += 1 }; continue }
             if c == ')' && open > 0 { open -= 1; continue }
             if c == ']' && square > 0 { square -= 1; continue }
-            if lower.byte(i + 1) == '\\' && !(if c == ')' { angled } else { target }) {
+            if lower.byte(i + 1) == '\\' && (!(if c == ')' { angled } else { target }) || (c == '`' && closes_code(lower, start, i))) {
                 start = i + 1
                 target = false
             }

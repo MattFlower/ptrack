@@ -1988,10 +1988,21 @@ test "a Linear import recognizes its files with a backslash or an encoded charac
     }
     for text in ["[a]( https://example.org/r`\\/$plain?signature=abc)", "[a](https://example.org/r]\\/$plain?signature=abc)", "https://[::1]\\/$plain?signature=abc", "https://example.org/?u[]\\=$plain?signature=abc", "[a](https://example.org/r`\\/$plain?signature=abc)", "[a](<https://example.org/r)\\/$plain?signature=abc>)", "[a](<https://example.org/r`\\/$plain?signature=abc>)"] { assert use_copies(text, copies) == text }
     // Without an address before it, and after a bracket with a backslash, it is a file.
-    for before in ["a\\/b\\_", "\\(", "\\<", "https://example.org/a\\ ", "\\*", "|a\\/b|", "`https://example.org`\\*", "`see https://example.org`\\*", "[https://example.org]\\_", "[see https://example.org]\\_", "Screenshot?\\(", "(https://example.org)\\*", "[a](https://example.org)\\*", "[a](https://example.org/b_(c))\\*", "|https://example.org/?a=b|"] {
+    for before in ["a\\/b\\_", "\\(", "\\<", "https://example.org/a\\ ", "\\*", "|a\\/b|", "`https://example.org`\\*", "`see https://example.org`\\*", "[https://example.org]\\_", "[see https://example.org]\\_", "Screenshot?\\(", "(https://example.org)\\*", "[a](https://example.org)\\*", "[a](https://example.org/b_(c))\\*", "|https://example.org/?a=b|", "`[a]( https://example.org`\\*", "`[a](https://example.org`\\*", "`[a](<https://example.org`\\*", "``[a]( https://example.org/`b``\\*", "`b` `[a]( https://example.org`\\*", "[b](https://example.org/r`) `[a]( https://example.org`\\*", "```\n`[a]( https://example.org`\\*", "- `b\n- `[a]( https://example.org`\\*", "`b\n+ [a]( https://example.org`\\*", "[b](word`x) [a]( https://example.org`\\*", "[a`b](https://example.net) `[a]( https://example.org`\\*", "# `b\n`[a]( https://example.org`\\*", "|a|b|\n|-|-|\n| `b | `[a]( https://example.org`\\*", "```[a]( https://example.org```\\*"] {
         for file in [plain.clone(), "https\\:\\/\\/uploads.linear.app/w/shot"] {
             assert use_copies("$before$file?x=1&signature=abc", copies) == "$before/images/42"
         }
+    }
+    // The code can start before another file.
+    assert use_copies("`$plain?signature=abc [a]( https://example.org`\\*$plain?signature=abc", copies) == "`/images/42 [a]( https://example.org`\\*/images/42"
+    // So can the end of what looks like a link come after the code.
+    for before in ["`[a]( https://example.org`\\*", "(`[a](https://example.org`\\*", "`b` ``[a](<https://example.org/`b``\\*"] {
+        assert use_copies("$before$plain?signature=abc)", copies) == "$before/images/42)"
+    }
+    // A backtick before a link isn't always the start of code that ends in it.
+    for before in ["`b` ", "\\` ", "`b\n\n", "- `b\n- ", "`` "] {
+        let text = "$before[a](https://example.org/r`\\/$plain?signature=abc)"
+        assert use_copies(text, copies) == text
     }
     assert use_copies("$plain\\*$plain?signature=abc [a]($plain)\\*$plain?signature=abc", copies) == "/images/42\\*/images/42 [a](/images/42)\\*/images/42"
     // Other hosts, and a file inside the address of one.
